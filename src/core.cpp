@@ -398,7 +398,9 @@ void graphics(Context &c, Pipeline &result, VkPipelineLayout layout, VkFormat fo
               bool fullscreen, bool depthless) {
     Handle<VkShaderModule, vkDestroyShaderModule> modules[2];
     VkPipelineShaderStageCreateInfo stages[2]{};
-    for (int i = 0; i < 2; i++) {
+    // Depth-only geometry that needs no coverage test can omit the fragment stage.
+    const int stageCount = frag.bytes.empty() ? 1 : 2;
+    for (int i = 0; i < stageCount; i++) {
         auto s = i ? frag : first;
         VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mc.codeSize = s.bytes.size_bytes();
@@ -440,7 +442,7 @@ void graphics(Context &c, Pipeline &result, VkPipelineLayout layout, VkFormat fo
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
-    ci.stageCount = 2;
+    ci.stageCount = uint32_t(stageCount);
     ci.pStages = stages;
     ci.layout = layout;
     ci.pVertexInputState = mesh ? nullptr : (vertex ? vertex : &vi);

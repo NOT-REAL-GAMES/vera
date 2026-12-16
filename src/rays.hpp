@@ -23,6 +23,10 @@ class Rays final {
     // Empty means use the original order. Upload the same order for drawing,
     // culling and ray queries, keeping the streaming snapshot immutable.
     static std::vector<std::uint32_t> partition(const assets::Scene &scene);
+    // One flag per material, nonzero when every sample is proven to pass the
+    // coverage test and none is transmissive. Raster passes may then draw it
+    // without a coverage shader. Unproven materials keep the exact test.
+    static std::vector<std::uint8_t> solidMaterials(const assets::Scene &scene);
 
     enum class MeshletProfile { none, night, sparse };
 
