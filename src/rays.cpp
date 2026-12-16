@@ -381,6 +381,8 @@ void dependency(VkCommandBuffer cmd, VkPipelineStageFlags2 stages, VkAccessFlags
 #endif
 } // namespace
 
+std::vector<std::uint8_t> Rays::solidMaterials(const assets::Scene &scene) { return opacityTable(scene); }
+
 std::vector<std::uint32_t> Rays::partition(const assets::Scene &scene) {
     using M = assets::Material;
     const auto count = scene.indices.size() / 3;

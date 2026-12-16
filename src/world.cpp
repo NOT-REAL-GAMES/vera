@@ -34,6 +34,7 @@
 #include "vsFull.hpp"
 #include "vsVisibility.hpp"
 #include "fsVisibility.hpp"
+#include "fsSolidVisibility.hpp"
 #include "vsCutoutVisibility.hpp"
 #include "fsCutoutVisibility.hpp"
 #include "vsTileVisibility.hpp"
@@ -195,6 +196,9 @@ struct Batch {
     std::unique_ptr<Culler> cull;
     std::unique_ptr<CutoutCache> cutouts;
     bool pending = true, simple = false, compactHits = false, meshletHits = false;
+    // Uploaded index range whose materials never reject a sample. It is set
+    // only when it is a prefix or a suffix, so the rest is one range too.
+    uint32_t solidBegin = 0, solidEnd = 0;
     size_t bytes() const {
         size_t result = vb.size + glassIB.size + ib.size + materials.size + texture->size +
                         (cull ? cull->allocatedBytes() : 0) + (cutouts ? cutouts->bytes() : 0);
@@ -213,8 +217,32 @@ struct Batch {
         : scene(std::move(src)), texture(std::move(reuse)) {
         auto &s = *scene;
         require(!s.vertices.empty() && !s.indices.empty() && !s.materials.empty(), "empty asset");
-        auto ordered = rt ? Rays::partition(s) : std::vector<uint32_t>{};
+        // Grouping solid triangles ahead of cutouts also lets raster passes
+        // draw them without a coverage shader, so order raster-only scenes too.
+        // VERA_SOLID_DRAWS=0 restores one coverage-tested draw list for comparisons.
+        const bool separate = enabledByDefault("VERA_SOLID_DRAWS");
+        auto ordered = rt || separate ? Rays::partition(s) : std::vector<uint32_t>{};
         const auto &indices = ordered.empty() ? s.indices : ordered;
+        auto solid = separate ? Rays::solidMaterials(s) : std::vector<uint8_t>{};
+        if (std::ranges::none_of(solid, [](auto flag) { return flag != 0; }))
+            solid.clear();
+        if (std::getenv("VERA_TRACE_PROFILE"))
+            std::fprintf(stderr, "Vera solid draws materials=%zu of %zu ordered=%d\n",
+                         size_t(std::ranges::count_if(solid, [](auto flag) { return flag != 0; })),
+                         s.materials.size(), int(!ordered.empty()));
+        if (!solid.empty()) {
+            const auto isSolid = [&](size_t i) { return solid[s.vertices[indices[i]].material] != 0; };
+            size_t runs = 1;
+            for (size_t i = 3; i < indices.size() && runs < 3; i += 3)
+                runs += isSolid(i) != isSolid(i - 3);
+            if (runs < 3) {
+                size_t change = 3;
+                while (change < indices.size() && isSolid(change) == isSolid(0))
+                    change += 3;
+                solidBegin = isSolid(0) ? 0u : uint32_t(change);
+                solidEnd = isSolid(0) ? uint32_t(change) : uint32_t(indices.size());
+            }
+        }
         atlasData = AtlasClusters(s, indices);
         // Specialize only when all optional lobes and live programs are absent.
         simple = std::all_of(s.materials.begin(), s.materials.end(), [](const auto &m) {
@@ -305,7 +333,7 @@ struct Batch {
         auto makeCuller = [&](std::span<const assets::Material> materials) {
             return std::make_unique<Culler>(
                 c.physical, c.device, spv::cullCS, s.vertices, indices, indirectCount, primitiveBase,
-                cache && coherent && simple ? depthExtent : VkExtent2D{}, materials);
+                cache && coherent && simple ? depthExtent : VkExtent2D{}, materials, solid);
         };
         if (culling && !orderCutouts)
             cull = makeCuller({});
@@ -519,6 +547,9 @@ struct World::Impl {
     VkDescriptorSet sets[VERA_IN_FLIGHT]{};
     Buffer globals[VERA_IN_FLIGHT];
     Pipeline opaque, fullDay, glass, shadow, probe, pre, visibilityPipe;
+    // Same passes for geometry that needs no coverage test. Without a discard
+    // the driver can resolve and write depth before any fragment work.
+    Pipeline shadowSolid, preSolid, visibilitySolid;
     Handle<VkSampler, vkDestroySampler> linear, nearest;
     Image opaqueColor, opaqueDepth, sunMap, visibility, incident;
     Layout computeLayout, rayLayout;
@@ -1016,6 +1047,8 @@ struct World::Impl {
             }
             graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {vertex, "vsVisibility"},
                      {coverage, "fsVisibility"}, false, &vis);
+            graphics(ctx, visibilitySolid, layout, VK_FORMAT_R32_UINT, {vertex, "vsVisibility"},
+                     {spv::fsSolidVisibility, "fsSolidVisibility"}, false, &vis);
         } else
             graphics(ctx, opaque, layout, targetFormat, {spv::vsMain, "vsMain"},
                      {rt ? std::span<const uint32_t>(spv::fsMainRT) : std::span<const uint32_t>(spv::fsMain),
@@ -1028,11 +1061,14 @@ struct World::Impl {
         graphics(ctx, probe, layout, colorFormat, {spv::vsMain, "vsMain"}, {spv::fsProbe, "fsProbe"}, false,
                  &vi);
         vi.vertexAttributeDescriptionCount = 3;
-        if (!visibilityPipe.h && (config.flags & VERA_PREPASS))
+        if (!visibilityPipe.h && (config.flags & VERA_PREPASS)) {
             graphics(ctx, pre, layout, VK_FORMAT_UNDEFINED, {spv::vsAtlas, "vsAtlas"},
                      {spv::fsDepth, "fsDepth"}, false, &vi);
+            graphics(ctx, preSolid, layout, VK_FORMAT_UNDEFINED, {spv::vsAtlas, "vsAtlas"}, {}, false, &vi);
+        }
         graphics(ctx, shadow, layout, VK_FORMAT_UNDEFINED, {spv::vsShadow, "vsShadow"},
                  {spv::fsShadow, "fsShadow"}, false, &vi);
+        graphics(ctx, shadowSolid, layout, VK_FORMAT_UNDEFINED, {spv::vsShadow, "vsShadow"}, {}, false, &vi);
     }
     void updateSet(uint32_t slot, const Image &depth, const Image &color) {
         VkWriteDescriptorSet w[31]{};
@@ -1202,12 +1238,53 @@ struct World::Impl {
         else if (&p == &glass) {
             vkCmdBindIndexBuffer(cmd, active->glassIB.buffer, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, uint32_t(active->glassIB.size / 4), 1, 0, 0, 0);
-        } else if (main && active->cull)
-            active->cull->draw(cmd, slot);
-        else if (!(config.flags & VERA_NO_CULL) && (&p == &probe || &p == &shadow))
-            active->atlasData.drawFrustum(cmd, &p == &probe ? cam.vp : shadowVP);
-        else
-            vkCmdDrawIndexed(cmd, uint32_t(active->scene->indices.size()), 1, 0, 0, 0);
+        } else {
+            // Coverage-only passes have a variant without a fragment discard.
+            // Solid geometry goes first so it can also hide cutouts early.
+            const Pipeline *solid = &p == &visibilityPipe ? &visibilitySolid
+                                    : &p == &pre          ? &preSolid
+                                    : &p == &shadow       ? &shadowSolid
+                                                          : nullptr;
+            if (solid && !solid->h)
+                solid = nullptr;
+            const auto bind = [&](const Pipeline &next) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, next.h);
+            };
+            const uint32_t total = uint32_t(active->scene->indices.size());
+            const uint32_t begin = active->solidBegin, end = active->solidEnd;
+            // The other class is the rest of the buffer on one side.
+            const uint32_t restBegin = begin ? 0 : end, restEnd = begin ? begin : total;
+            const bool ranges = solid && end > begin;
+            if (main && active->cull) {
+                using Part = Culler::Part;
+                if (solid && active->cull->split()) {
+                    if (active->cull->solidClusters()) {
+                        bind(*solid);
+                        active->cull->draw(cmd, slot, Part::solid);
+                        bind(p);
+                    }
+                    active->cull->draw(cmd, slot, Part::masked);
+                } else
+                    active->cull->draw(cmd, slot);
+            } else if (!(config.flags & VERA_NO_CULL) && (&p == &probe || &p == &shadow)) {
+                const auto &matrix = &p == &probe ? cam.vp : shadowVP;
+                if (ranges) {
+                    bind(*solid);
+                    active->atlasData.drawFrustum(cmd, matrix, begin, end);
+                    bind(p);
+                    active->atlasData.drawFrustum(cmd, matrix, restBegin, restEnd);
+                } else
+                    active->atlasData.drawFrustum(cmd, matrix);
+            } else if (ranges) {
+                // The visibility pass rebuilds triangle IDs from the first instance.
+                bind(*solid);
+                vkCmdDrawIndexed(cmd, end - begin, 1, begin, 0, begin / 3);
+                bind(p);
+                if (restEnd > restBegin)
+                    vkCmdDrawIndexed(cmd, restEnd - restBegin, 1, restBegin, 0, restBegin / 3);
+            } else
+                vkCmdDrawIndexed(cmd, total, 1, 0, 0, 0);
+        }
         vkCmdEndRendering(cmd);
     }
     void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color,

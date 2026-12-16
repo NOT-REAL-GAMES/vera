@@ -88,6 +88,15 @@ uint fsVisibility(VisibilityVarying a, uint primitive : SV_PrimitiveID) : SV_Tar
     return primitive;
 }
 
+#if VERA_CLUSTER_IDS
+// For draws limited to materials that never reject a sample. With no discard
+// the depth test and write can complete before this shader runs.
+[shader("fragment")]
+uint fsSolidVisibility(VisibilityVarying a, uint primitive : SV_PrimitiveID) : SV_Target0 {
+    return primitive + a.primitiveBase;
+}
+#endif
+
 [shader("vertex")]
 float4 vsFull(uint vertex : SV_VulkanVertexID) : SV_Position {
     float2 uv = float2((vertex<<1)&2u, vertex&2u);

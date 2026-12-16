@@ -82,6 +82,7 @@ set(lighting -DVERA_SHADOW_MAP=1 -DVERA_PROBE=1 -DVERA_REFRACTION=1 -DVERA_VIRTU
 vera_shader(vsFull deferred vsFull vertex)
 vera_shader(vsVisibility deferred vsVisibility vertex -DVERA_CLUSTER_IDS=1)
 vera_shader(fsVisibility deferred fsVisibility fragment -DVERA_CLUSTER_IDS=1)
+vera_shader(fsSolidVisibility deferred fsSolidVisibility fragment -DVERA_CLUSTER_IDS=1)
 vera_shader(vsCutoutVisibility deferred vsVisibility vertex -DVERA_CLUSTER_IDS=1 -DVERA_GATHER_COVERAGE=1 -DVERA_TEXTURE_ARRAY=1)
 vera_shader(fsCutoutVisibility deferred fsVisibility fragment -DVERA_CLUSTER_IDS=1 -DVERA_GATHER_COVERAGE=1 -DVERA_TEXTURE_ARRAY=1)
 vera_shader(vsTileVisibility deferred vsVisibility vertex -DVERA_CLUSTER_IDS=1 -DVERA_TILE_COVERAGE=1)

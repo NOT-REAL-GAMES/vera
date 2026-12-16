@@ -21,7 +21,9 @@ class AtlasClusters final {
     AtlasClusters() = default;
     explicit AtlasClusters(const assets::Scene &scene, std::span<const std::uint32_t> uploadedIndices = {});
     void draw(VkCommandBuffer cmd, glm::vec3 origin, unsigned face) const;
-    void drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp) const;
+    // Optionally restrict the draws to uploaded indices in [begin, end).
+    void drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp, std::uint32_t begin = 0,
+                     std::uint32_t end = UINT32_MAX) const;
 
   private:
     struct Node {
@@ -32,7 +34,9 @@ class AtlasClusters final {
         bool visible(glm::vec3 eye, unsigned face) const;
     };
     enum class Action { Skip, Descend, Draw };
-    template <class Classify> void traverse(VkCommandBuffer cmd, const Classify &classify) const;
+    template <class Classify>
+    void traverse(VkCommandBuffer cmd, const Classify &classify, std::uint32_t begin = 0,
+                  std::uint32_t end = UINT32_MAX) const;
     std::vector<Node> nodes_;
 };
 

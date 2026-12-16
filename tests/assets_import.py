@@ -20,7 +20,8 @@ except ImportError:
     sys.exit(77)
 
 from asset_import import import_tiles
-from asset_pack import pack, profile_tiles
+from asset_pack import Mesh, material, pack, profile_tiles
+from asset_pack import texture as profile_texture
 
 try:
     from pxr import Usd
@@ -131,6 +132,25 @@ class ImportTests(unittest.TestCase):
             doc['buffers'][0]['uri'] = 'data:;base64,' + base64.b64encode(buf).decode()
             path.write_text(json.dumps(doc))
         return path
+
+    def test_settled_cutoff(self):
+        # Cutoff 0 promises that no sample is rejected. Only provable cases may claim it.
+        solid, holes = (1,1,bytes([9,9,9,255])), (2,1,bytes([9,9,9,255,9,9,9,254]))
+        cases = [(dict(), None, 0), (dict(), solid, 0), (dict(), holes, -1),
+                 (dict(alpha_cutoff=.5), solid, 0), (dict(alpha_cutoff=.5), holes, .5),
+                 (dict(alpha_cutoff=.5), None, 0), (dict(geometry_opacity=.4), None, -1),
+                 (dict(alpha_cutoff=.5,geometry_opacity=.4), solid, .5),
+                 (dict(alpha_cutoff=.25,geometry_opacity=.4), solid, 0),
+                 (dict(transmission_weight=.75), solid, 0)]
+        for params,image,expected in cases:
+            mesh = Mesh()
+            mesh.add(material(**params),image)
+            self.assertEqual(struct.unpack_from('<72f',mesh.materials)[67],expected,(params,image))
+        # The large profile texture arrives as a strided view of 32-bit texels.
+        for leaves,expected in [(False,0),(True,.5)]:
+            mesh = Mesh()
+            mesh.add(material(alpha_cutoff=.5),profile_texture(1024,3,leaves))
+            self.assertEqual(struct.unpack_from('<72f',mesh.materials)[67],expected)
 
     def test_gltf_glb(self):
         for glb in [True, False]:

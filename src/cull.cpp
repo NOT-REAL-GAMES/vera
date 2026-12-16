@@ -18,7 +18,9 @@ constexpr uint32_t commandSize = sizeof(VkDrawIndexedIndirectCommand);
 static_assert(commandSize == 20);
 constexpr VkDeviceSize countSize = sizeof(uint32_t);
 constexpr uint32_t depthBins = 16; // VERA_DEPTH_BINS in cullOrdered
-constexpr VkDeviceSize histogramBytes = depthBins * countSize;
+// One histogram per draw class. A rank shares its word with a five-bit bin.
+constexpr VkDeviceSize histogramBytes = 2 * depthBins * countSize;
+constexpr uint32_t maxRanked = 1u << 27;
 
 struct Bounds {
     glm::vec3 low;
@@ -29,18 +31,22 @@ struct Bounds {
 
 struct Frustum {
     glm::vec4 planes[6];
-    uint32_t clusters, indexCount, groupsX, compact, clusterStride, primitiveStride;
+    uint32_t clusters, solid, groupsX, compact, unused, primitiveStride;
     uint32_t reserved[2];
 };
 static_assert(sizeof(Bounds) == 32 && offsetof(Bounds, first) == 12 && offsetof(Bounds, count) == 28);
 static_assert(sizeof(Frustum) == 128 && offsetof(Frustum, clusters) == 96);
 
+// With solidMaterials, clusters made only of those materials move to the
+// front in their original order. Returns that count, or every cluster.
 std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices, std::span<const uint32_t> indices,
-                                  std::span<const assets::Material> materials) {
+                                  std::span<const assets::Material> materials,
+                                  std::span<const uint8_t> solidMaterials, uint32_t &solidClusters) {
     require(!indices.empty() && indices.size() % 3 == 0 && indices.size() <= UINT32_MAX,
             "Culling requires a nonempty uint32 triangle list");
     std::vector<Bounds> result;
     result.reserve(1 + (indices.size() - 1) / stride);
+    std::vector<uint8_t> masked;
     for (size_t first = 0; first < indices.size();) {
         // The RT partition groups cutouts together. A mixed cluster at a
         // boundary only affects ordering granularity, never coverage.
@@ -64,8 +70,25 @@ std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices, std:
             low = glm::min(low, point);
             high = glm::max(high, point);
         }
+        if (!solidMaterials.empty()) {
+            bool solid = true;
+            for (uint32_t i = 0; i < count && solid; i += 3) {
+                const auto material = vertices[indices[first + i]].material;
+                solid = material < solidMaterials.size() && solidMaterials[material];
+            }
+            masked.push_back(!solid);
+        }
         result.push_back({low, uint32_t(first), high, count});
         first += count;
+    }
+    solidClusters = uint32_t(result.size());
+    if (!masked.empty()) {
+        std::vector<Bounds> grouped(result.size());
+        solidClusters = uint32_t(std::ranges::count(masked, 0));
+        size_t next[2] = {0, solidClusters};
+        for (size_t i = 0; i < result.size(); ++i)
+            grouped[next[masked[i]]++] = result[i];
+        result = std::move(grouped);
     }
     return result;
 }
@@ -135,8 +158,8 @@ void barrier(VkCommandBuffer cmd, VkBuffer buffer, VkPipelineStageFlags2 srcStag
 } // namespace
 
 struct Culler::Impl {
-    uint32_t count{}, indexCount{}, maxDraws{}, groupsX{}, groupsY{}, primitiveStride{};
-    bool compact = false, ordered = false;
+    uint32_t count{}, solid{}, maxDraws{}, groupsX{}, groupsY{}, primitiveStride{};
+    bool compact = false, ordered = false, split = false;
     Storage bounds, commands[slots];
     VkDeviceSize commandBytes{}, total{};
     SetLayout setLayout;
@@ -156,7 +179,7 @@ struct Culler::Impl {
 Culler::Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint32_t> spirv,
                std::span<const assets::Vertex> vertices, std::span<const uint32_t> indices,
                bool useIndirectCount, bool primitiveBase, [[maybe_unused]] VkExtent2D depthExtent,
-               std::span<const assets::Material> materials)
+               std::span<const assets::Material> materials, std::span<const uint8_t> solidMaterials)
     : impl_(std::make_unique<Impl>()) {
     require(physical && device && !spirv.empty(), "Invalid culling configuration");
     auto &p = *impl_;
@@ -165,26 +188,27 @@ Culler::Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint3
     const auto &limits = props.limits;
     p.maxDraws = limits.maxDrawIndirectCount;
     p.ordered = useIndirectCount && primitiveBase && !materials.empty();
-    auto boxes =
-        clusterBounds(vertices, indices, p.ordered ? materials : std::span<const assets::Material>{});
-    if (p.ordered &&
-        (boxes.size() > p.maxDraws || boxes.size() * sizeof(Bounds) > limits.maxStorageBufferRange ||
-         countSize + boxes.size() * (commandSize + countSize) + histogramBytes >
-             limits.maxStorageBufferRange)) {
+    p.split = !solidMaterials.empty();
+    auto boxes = clusterBounds(vertices, indices, p.ordered ? materials : std::span<const assets::Material>{},
+                               solidMaterials, p.solid);
+    if (p.ordered && (boxes.size() > p.maxDraws || boxes.size() >= maxRanked ||
+                      boxes.size() * sizeof(Bounds) > limits.maxStorageBufferRange ||
+                      2 * countSize + boxes.size() * (commandSize + countSize) + histogramBytes >
+                          limits.maxStorageBufferRange)) {
         p.ordered = false;
-        boxes = clusterBounds(vertices, indices, {});
+        boxes = clusterBounds(vertices, indices, {}, solidMaterials, p.solid);
     }
     p.count = static_cast<uint32_t>(boxes.size());
-    p.indexCount = static_cast<uint32_t>(indices.size());
     p.compact = useIndirectCount && p.count <= p.maxDraws;
     p.primitiveStride = primitiveBase ? trianglesPerCluster : 0u;
     const uint32_t groups = (p.count + groupSize - 1) / groupSize;
     p.groupsX = std::min(groups, limits.maxComputeWorkGroupCount[0]);
     p.groupsY = 1 + (groups - 1) / p.groupsX;
     p.commandBytes = countSize + VkDeviceSize(p.count) * commandSize;
-    // Keep the public readback layout. The histogram and one bin/rank word
-    // per cluster live after the commands and are private to this frame slot.
-    auto bufferBytes = p.commandBytes;
+    // Keep the public readback layout. The second class count, the histograms
+    // and one bin/rank word per cluster live after the commands and are
+    // private to this frame slot.
+    auto bufferBytes = p.commandBytes + countSize;
     if (p.ordered) {
         bufferBytes += histogramBytes + countSize * p.count;
         spirv = spv::cullOrdered;
@@ -291,6 +315,8 @@ Culler::~Culler() = default;
 uint32_t Culler::clusters() const noexcept { return impl_->count; }
 VkDeviceSize Culler::allocatedBytes() const noexcept { return impl_->total; }
 bool Culler::compact() const noexcept { return impl_->compact; }
+bool Culler::split() const noexcept { return impl_->split; }
+uint32_t Culler::solidClusters() const noexcept { return impl_->split ? impl_->solid : 0; }
 bool Culler::hierarchical() const noexcept { return impl_->pyramid != nullptr; }
 
 void Culler::record(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, VkImageView depth) {
@@ -334,10 +360,13 @@ void Culler::dispatch(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, b
     const auto &p = *impl_;
     const VkBuffer out = p.commands[slot].buffer;
     if (p.compact) {
+        // The ordered scatter writes both counts after reading the histograms.
         if (p.ordered)
-            vkCmdFillBuffer(cmd, out, p.commandBytes, histogramBytes, 0);
-        else
+            vkCmdFillBuffer(cmd, out, p.commandBytes + countSize, histogramBytes, 0);
+        else {
             vkCmdFillBuffer(cmd, out, 0, countSize, 0);
+            vkCmdFillBuffer(cmd, out, p.commandBytes, countSize, 0);
+        }
         barrier(cmd, out, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -345,10 +374,10 @@ void Culler::dispatch(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, b
     const glm::mat4 r = glm::transpose(vp);
     Frustum constants{{r[3] + r[0], r[3] - r[0], r[3] + r[1], r[3] - r[1], r[2], r[3] - r[2]},
                       p.count,
-                      p.indexCount,
+                      p.solid,
                       p.groupsX,
                       uint32_t(p.compact),
-                      stride,
+                      0,
                       p.primitiveStride,
                       {}};
     if (p.pyramid) {
@@ -373,15 +402,22 @@ void Culler::dispatch(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, b
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 }
 
-void Culler::draw(VkCommandBuffer cmd, uint32_t slot) const {
+void Culler::draw(VkCommandBuffer cmd, uint32_t slot, Part part) const {
     require(cmd && slot < slots, "Invalid culling draw");
     const auto &p = *impl_;
     const VkBuffer out = p.commands[slot].buffer;
+    // Without a classification every cluster belongs to the first range.
+    const uint32_t begin = part == Part::masked ? p.solid : 0;
+    const uint32_t end = part == Part::solid ? p.solid : p.count;
     if (p.compact) {
-        vkCmdDrawIndexedIndirectCount(cmd, out, countSize, out, 0, p.count, commandSize);
+        if (begin < p.solid)
+            vkCmdDrawIndexedIndirectCount(cmd, out, countSize, out, 0, p.solid, commandSize);
+        if (end > p.solid)
+            vkCmdDrawIndexedIndirectCount(cmd, out, countSize + VkDeviceSize(p.solid) * commandSize, out,
+                                          p.commandBytes, p.count - p.solid, commandSize);
     } else {
-        for (uint32_t first = 0; first < p.count;) {
-            const uint32_t count = std::min(p.count - first, p.maxDraws);
+        for (uint32_t first = begin; first < end;) {
+            const uint32_t count = std::min(end - first, p.maxDraws);
             vkCmdDrawIndexedIndirect(cmd, out, countSize + VkDeviceSize(first) * commandSize, count,
                                      commandSize);
             first += count;
@@ -391,7 +427,7 @@ void Culler::draw(VkCommandBuffer cmd, uint32_t slot) const {
 
 void Culler::copyCommands(VkCommandBuffer cmd, uint32_t slot, VkBuffer target) const {
     require(cmd && slot < slots && target, "Invalid culling readback");
-    const VkBufferCopy copy{0, 0, impl_->commandBytes};
+    const VkBufferCopy copy{0, 0, impl_->commandBytes + (impl_->split ? countSize : 0)};
     vkCmdCopyBuffer(cmd, impl_->commands[slot].buffer, target, 1, &copy);
 }
 } // namespace vera
