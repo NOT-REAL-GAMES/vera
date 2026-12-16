@@ -88,8 +88,8 @@ Sequence run(const VeraConfig &cfg, float start) {
     f.budget_ms = 0;
 
     Sequence images;
-    const auto columns = (cfg.flags & VERA_SPARSE_2X4) ? (w + 1) / 2 : (w + 4) / 5;
-    const float rate = float(columns * ((h + 3) / 4)) / float(w * h);
+    const uint32_t sx = (cfg.flags & VERA_SPARSE_5X4) ? 5 : 2, sy = (cfg.flags & VERA_SPARSE_2X2) ? 2 : 4;
+    const float rate = float(((w + sx - 1) / sx) * ((h + sy - 1) / sy)) / float(w * h);
     std::vector<float> depth(w * h);
     for (size_t i = 0; i < images.size(); ++i) {
         f.camera_cut = i == 0 || i == cut;
@@ -122,7 +122,8 @@ Sequence run(const VeraConfig &cfg, float start) {
             check(r > 0 && r <= rate && r == m.rates[0], "sparse effects used inconsistent grids");
         return m.rates[0];
     };
-    const float floor = float(((w + 7) / 8) * ((h + 7) / 8)) / float(w * h);
+    // The 5x4 grid is the overload fallback.
+    const float floor = float(((w + 4) / 5) * ((h + 3) / 4)) / float(w * h);
     for (int i = 0; i < 34; ++i)
         advance(.00001f, false);
     check(advance(.00001f, false) == floor, "sparse overload failed to lower ray density");
@@ -194,13 +195,21 @@ int main(int argc, char **argv) try {
     cfg.temporal = cfg.jitter = 1;
     if (std::getenv("VERA_TEST_VALIDATE"))
         cfg.flags |= VERA_VALIDATE;
+    // Bare VERA_SPARSE_RT starts at 2x4, the same as the explicit flag.
     testOptions(cfg);
     const auto baseline = checkReplay(cfg);
     checkColdFill(cfg);
-    cfg.flags |= VERA_SPARSE_2X4;
-    testOptions(cfg);
-    check(checkReplay(cfg) != baseline, "2x4 and 5x4 produced identical shading");
+    for (auto grid : {VERA_SPARSE_2X2, VERA_SPARSE_5X4}) {
+        auto other = cfg;
+        other.flags |= grid;
+        testOptions(other);
+        check(checkReplay(other) != baseline, "a different sparse grid produced identical shading");
+    }
+    auto both = cfg;
+    both.flags |= VERA_SPARSE_2X2 | VERA_SPARSE_5X4;
+    reject(both);
     cfg.flags &= ~VERA_SPARSE_RT;
+    cfg.flags |= VERA_SPARSE_2X4;
     reject(cfg);
     return 0;
 } catch (const Unsupported &) {

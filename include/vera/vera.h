@@ -59,10 +59,14 @@ typedef enum VeraFlags {
     VERA_SER_SURFACE = 1u << 25,
     VERA_DENOISE_RT = 1u << 26, /* filter coherent full-rate RT lighting before KRU */
     // Trace a grid of shadow, reflection and shared AO/GI queries. Requires
-    // resident deferred daylight RT, KRU and mask 15. A positive frame budget
-    // adapts this shared grid up to 8x8 instead of using per-effect limits.
+    // resident deferred daylight RT, KRU and mask 15. The grid starts at one
+    // site per 2x4 block. A positive frame budget adapts this shared grid
+    // between 2x2 (densest) and 5x4 (fallback) instead of using per-effect limits.
     VERA_SPARSE_RT = 1u << 27,
-    VERA_SPARSE_2X4 = 1u << 28 /* use with VERA_SPARSE_RT for one site per 2x4 block instead of 5x4 */
+    /* Optional starting grid for VERA_SPARSE_RT. Choose at most one. */
+    VERA_SPARSE_2X4 = 1u << 28, /* the default, kept for existing callers */
+    VERA_SPARSE_2X2 = 1u << 29, /* start at the densest grid */
+    VERA_SPARSE_5X4 = 1u << 30  /* start at the fallback grid */
 } VeraFlags;
 typedef struct VeraPointLight {
     float position[3], radius; /* world units, finite range */

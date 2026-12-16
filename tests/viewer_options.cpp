@@ -162,8 +162,8 @@ int main() {
               !(day.config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_FAST | VERA_SPARSE_RT)),
           "specialized defaults leaked into a daylight launch");
     for (const auto &sparse :
-         {parse({"viewer", "--scene", scene, "--sparse-rt"}),
-          parse({"viewer", "--scene", scene, "--sparse-rt", "5x4"}),
+         {parse({"viewer", "--scene", scene}), parse({"viewer", "--scene", scene, "--sparse-rt"}),
+          parse({"viewer", "--scene", scene, "--sparse-rt", "2x4"}),
           parse({"viewer", "--sparse-rt", "--rt", "15", "--scene", scene, "--deferred"})}) {
         const auto &cfg = sparse.config;
         check(cfg.flags == (VERA_PRESENT | VERA_SPARSE_RT | VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT |
@@ -174,18 +174,36 @@ int main() {
                   cfg.jitter,
               "expected jittered KRU Performance at 1280x800");
         const auto &f = sparse.frame;
-        check(f.work == VERA_WORLD && f.effects == 15 && f.budget_ms == 0 && sparse.initialPose &&
+        check(f.work == VERA_WORLD && f.effects == 15 && f.budget_ms == 16.67f && sparse.initialPose &&
                   f.manual_camera && std::ranges::equal(f.eye, full.frame.eye) &&
                   std::ranges::equal(f.target, full.frame.target),
               "wrong sparse RT mask or Bistro camera");
     }
     const auto denser = parse({"viewer", "--sparse-rt", "2x4", "--scene", scene});
     const auto baseline = parse({"viewer", "--scene", scene, "--sparse-rt"});
-    check(denser.config.flags == (baseline.config.flags | VERA_SPARSE_2X4) &&
-              denser.config.scale_percent == 33 && denser.config.temporal == 1 &&
-              denser.frame.effects == 15 && std::string_view(vera::sparseGrid(denser.config)) == "2x4" &&
-              std::string_view(vera::sparseGrid(baseline.config)) == "5x4",
-          "2x4 should only change the sparse sampling grid");
+    check(std::string_view(vera::sparseGrid(baseline.config)) == "2x4" &&
+              std::string_view(vera::sparseGrid(parse({"viewer", "--scene", scene}).config)) == "2x4",
+          "sparse RT should start at 2x4");
+    for (auto [name, flag] : {std::pair{"2x2", VERA_SPARSE_2X2}, {"5x4", VERA_SPARSE_5X4}}) {
+        const auto grid = parse({"viewer", "--sparse-rt", name, "--scene", scene});
+        check(grid.config.flags == (baseline.config.flags | flag) && grid.config.scale_percent == 33 &&
+                  grid.config.temporal == 1 && grid.frame.effects == 15 &&
+                  grid.frame.budget_ms == baseline.frame.budget_ms &&
+                  std::string_view(vera::sparseGrid(grid.config)) == name,
+              "the grid option should only change the starting sparse grid");
+    }
+    const auto pinned = parse({"viewer", "--scene", scene, "--budget", "0"});
+    check((pinned.config.flags & VERA_SPARSE_RT) && pinned.frame.budget_ms == 0, "--budget 0 should pin the grid");
+    check(parse({"viewer", "--budget", "8", "--scene", scene}).frame.budget_ms == 8, "custom sparse budget");
+    for (const auto &raster : {parse({"viewer", "--scene", scene, "--no-sparse-rt"}),
+                               parse({"viewer", "--scene", scene, "--forward"}),
+                               parse({"viewer", "--scene", scene, "--preset", "off"}),
+                               parse({"viewer", "--scene", scene, "--rt", "7"})})
+        check(!(raster.config.flags & VERA_SPARSE_RT) && raster.frame.budget_ms == 0 &&
+                  raster.config.height == 720,
+              "an explicit pipeline should replace the sparse default");
+    check(!(parse({"viewer"}).config.flags & VERA_SPARSE_RT), "sparse RT needs a scene");
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--no-sparse-rt"});
     const auto sparseCustom =
         parse({"viewer", "--gpu", "1", "--height", "900", "--preset", "quality", "--scene", "other.vera",
                "--sparse-rt", "--width", "1440", "--scale", "60", "--no-denoise"});

@@ -609,7 +609,7 @@ struct World::Impl {
     vec4 current{1};
     bool rt, discardPending = false;
     Impl(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
-        : ctx(c), config(cfg), input(in), sampling(in, cfg.flags & VERA_SPARSE_2X4),
+        : ctx(c), config(cfg), input(in), sampling(in, cfg.flags),
           rt(cfg.flags & VERA_ENABLE_RT) {
         if (cfg.ram_bytes)
             budget.ram = cfg.ram_bytes;
@@ -621,7 +621,7 @@ struct World::Impl {
         // All HDR variants need a valid descriptor, even when the shader skips writes.
         auto guideExtent = (cfg.flags & VERA_DENOISE_RT) ? input : VkExtent2D{1, 1};
         if (cfg.flags & VERA_SPARSE_RT) {
-            const auto sparseExtent = sampling.active().extent;
+            const auto sparseExtent = sampling.densest().extent;
             // Alternate image halves so no trace reads its own dispatch.
             guideExtent = {sparseExtent.width, 2 * sparseExtent.height};
         }

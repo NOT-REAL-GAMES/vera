@@ -20,9 +20,10 @@ struct SparseGrid {
     }
 };
 
+// Grids from densest to coarsest: 2x2 is the ceiling, 2x4 the default start
+// and 5x4 the fallback when a frame budget cannot be met.
 class SparseSampling {
-    static constexpr VkExtent2D steps[] = {{2, 4}, {3, 4}, {4, 4}, {5, 4}, {5, 5},
-                                           {6, 5}, {6, 6}, {8, 6}, {8, 8}};
+    static constexpr VkExtent2D steps[] = {{2, 2}, {2, 4}, {5, 4}};
     VkExtent2D input;
     uint32_t first, level;
     uint32_t settling{}, over{}, spare{};
@@ -40,8 +41,13 @@ class SparseSampling {
     }
 
   public:
-    SparseSampling(VkExtent2D size, bool dense) : input(size), first(dense ? 0u : 3u), level(first) {}
+    static uint32_t start(uint32_t flags) {
+        return (flags & VERA_SPARSE_2X2) ? 0u : (flags & VERA_SPARSE_5X4) ? 2u : 1u;
+    }
+    SparseSampling(VkExtent2D size, uint32_t flags) : input(size), first(start(flags)), level(first) {}
     SparseGrid active() const { return grid(level); }
+    // Size the guide and lighting field for this grid. Adaptation never exceeds it.
+    SparseGrid densest() const { return grid(0); }
 
     void update(double budget, double gpu, double trace, bool reset) {
         if (budget == 0 || reset) {
@@ -68,7 +74,7 @@ class SparseSampling {
             select(next);
         } else {
             over = 0;
-            if (level > first && predicted(level - 1) < .86 * budget) {
+            if (level > 0 && predicted(level - 1) < .86 * budget) {
                 if (++spare >= 12)
                     select(level - 1);
             } else

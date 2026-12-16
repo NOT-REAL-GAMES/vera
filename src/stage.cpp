@@ -242,13 +242,13 @@ struct Stage::Impl {
     mat4 previous{1};
     Impl(Context&ctx,const VeraConfig&cfg,VkExtent2D in,VkExtent2D out,const char*dest,const char*camera)
         :ctx(ctx),cfg(cfg),input(in),rt(cfg.flags&VERA_ENABLE_RT),sparse(cfg.flags&VERA_SPARSE_RT),
-         compact(ctx.enabled&VERA_CAP_INDIRECT_COUNT),sampling(input,cfg.flags&VERA_SPARSE_2X4){
+         compact(ctx.enabled&VERA_CAP_INDIRECT_COUNT),sampling(input,cfg.flags){
         require(ctx.enabled&VERA_CAP_MULTIDRAW,"USD requires multiDrawIndirect and drawIndirectFirstInstance");
         require(!(cfg.flags&(VERA_POINT_LIGHTS|VERA_RESTIR_GI|VERA_RESTIR_FAST|raygenFlags)),"USD uses its authored lighting and shared ray path");
         auto budget=cfg.vram_bytes?cfg.vram_bytes:4096*MiB;
         auto ram=cfg.ram_bytes?cfg.ram_bytes:8192*MiB;
         auto limit=ctx.props.limits.maxStorageBufferRange;
-        auto site=sampling.active().sites();
+        auto site=sampling.densest().sites();
         uint64_t fieldBytes=rt?32ull*(sparse?site:in.width*in.height):32;
         require(fieldBytes<=limit,"stage lighting exceeds storage buffer limit");
         require(budget>=256*MiB,"USD needs at least 256 MiB of scene memory");
