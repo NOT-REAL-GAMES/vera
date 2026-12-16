@@ -79,6 +79,18 @@ To inspect the [Balanced and Performance motion update](../results/night/kru-mot
 
 ## Controls
 
+Steam Deck and other SDL3 gamepads work automatically. If the sticks act like a mouse or keyboard in Desktop Mode, launch the viewer through Steam with a **Gamepad** layout. The viewer accepts gamepad input while its window has focus.
+
+| Steam Deck | Action |
+| --- | --- |
+| Left stick | Fly forward, backward or strafe |
+| Right stick | Look around |
+| L2 / R2 | Descend / ascend |
+| Hold L3 (click the left stick) | Move faster |
+| Options ☰ (Start) | Quit the viewer |
+
+Moving either stick or squeezing a trigger switches from the automatic route to fly mode at the current camera position. Press **Tab** to return to the route.
+
 | Control | Action |
 | --- | --- |
 | Escape | Quit |

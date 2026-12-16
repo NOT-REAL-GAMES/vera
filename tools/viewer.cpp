@@ -1,4 +1,5 @@
 #include "point_lights.hpp"
+#include "viewer_input.hpp"
 #include "viewer_options.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -8,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <memory>
@@ -245,68 +245,22 @@ struct Display {
 };
 
 struct Navigation {
-    float yaw{}, pitch{};
-    bool paused = false, frozen = false;
-    bool turned = false;
+    vera::viewer::FlyCamera camera;
+    bool frozen = false;
     uint32_t savedEffects = 15;
-    void takeControl(VeraFrame &f, bool keepPose = false) {
-        if (!keepPose) {
-            auto c = vera::assets::route(f.seconds);
-            std::copy_n(c.eye, 3, f.eye);
-            std::copy_n(c.target, 3, f.target);
-        }
-        const float x = f.target[0] - f.eye[0], y = f.target[1] - f.eye[1], z = f.target[2] - f.eye[2];
-        yaw = std::atan2(x, -z);
-        pitch = std::atan2(y, std::hypot(x, z));
-        turned = false;
-        f.manual_camera = 1;
-        f.camera_cut = 1;
-    }
-    void step(VeraFrame &f, float dt) {
-        if (!paused) {
-            f.seconds += dt;
-            if (f.work == VERA_WORLD && f.seconds >= 50) {
-                f.seconds = std::fmod(f.seconds, 50.0f);
-                if (!f.manual_camera)
-                    f.camera_cut = 1;
-            }
-        }
-        if (!f.manual_camera)
-            return;
-        const bool *key = SDL_GetKeyboardState(nullptr);
-        float step = dt * (key[SDL_SCANCODE_LSHIFT] ? 24.0f : 5.0f);
-        float forward = step * (key[SDL_SCANCODE_W] - key[SDL_SCANCODE_S]);
-        float right = step * (key[SDL_SCANCODE_D] - key[SDL_SCANCODE_A]);
-        float up = step * (key[SDL_SCANCODE_E] - key[SDL_SCANCODE_Q]);
-        // Keep the exact supplied target until the user moves or looks around.
-        if (!turned && !forward && !right && !up)
-            return;
-        turned = false;
-        float look[] = {std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
-        f.eye[0] += std::cos(yaw) * right;
-        f.eye[1] += up;
-        f.eye[2] += std::sin(yaw) * right;
-        for (int i = 0; i < 3; ++i) {
-            f.eye[i] += forward * look[i];
-            f.target[i] = f.eye[i] + look[i];
-        }
-    }
     void event(SDL_Window *window, const SDL_Event &e, Options &o, Display *display) {
         auto &f = o.frame;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT &&
             f.work == VERA_WORLD) {
             if (!f.manual_camera)
-                takeControl(f);
+                camera.takeControl(f);
             SDL_SetWindowRelativeMouseMode(window, true);
         }
         if ((e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_RIGHT) ||
             e.type == SDL_EVENT_WINDOW_FOCUS_LOST)
             SDL_SetWindowRelativeMouseMode(window, false);
-        if (e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(window)) {
-            yaw += .003f * e.motion.xrel;
-            pitch = std::clamp(pitch - .003f * e.motion.yrel, -1.55f, 1.55f);
-            turned = true;
-        }
+        if (e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(window))
+            camera.turn(.003f * e.motion.xrel, .003f * e.motion.yrel);
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat)
             return;
         auto key = e.key.scancode;
@@ -343,7 +297,7 @@ struct Navigation {
             std::fflush(stdout);
         }
         if (key == SDL_SCANCODE_SPACE)
-            paused = !paused;
+            camera.paused = !camera.paused;
         if (key == SDL_SCANCODE_TAB) {
             SDL_SetWindowRelativeMouseMode(window, false);
             if (f.work != VERA_WORLD)
@@ -351,7 +305,7 @@ struct Navigation {
             else if (f.manual_camera)
                 f.manual_camera = 0;
             else
-                takeControl(f);
+                camera.takeControl(f);
             f.camera_cut = 1;
         }
         if ((o.config.flags & (VERA_POINT_LIGHTS | VERA_SPARSE_RT)) &&
@@ -399,6 +353,9 @@ int main(int argc, char **argv) try {
     auto lights = opts.lights.empty() ? std::vector<VeraPointLight>{} : readPointLights(opts.lights.c_str());
     Window window;
     sdl(SDL_Init(SDL_INIT_VIDEO));
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+        std::cerr << "Gamepad input unavailable: " << SDL_GetError() << '\n';
+    vera::viewer::Gamepads gamepads;
     auto &cfg = opts.config;
     auto &frame = opts.frame;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -414,7 +371,7 @@ int main(int argc, char **argv) try {
     std::unique_ptr<Display> display;
     Navigation nav;
     if (frame.manual_camera)
-        nav.takeControl(frame, opts.initialPose);
+        nav.camera.takeControl(frame, opts.initialPose);
     auto last = Clock::now(), lastTitle = last, lastSubmit = last;
     double activeSeconds = 0;
     unsigned shown = 0, sinceTitle = 0, errors = 0;
@@ -429,8 +386,8 @@ int main(int argc, char **argv) try {
         bool done = false;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
-                (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE))
+            gamepads.deviceEvent(event);
+            if (vera::viewer::quitRequested(event, SDL_GetKeyboardFocus() == window.handle))
                 done = true;
             else
                 nav.event(window.handle, event, opts, display.get());
@@ -466,7 +423,8 @@ int main(int argc, char **argv) try {
             frame.camera_cut = 1;
         }
         auto now = Clock::now();
-        nav.step(frame, std::min(.1f, std::chrono::duration<float>(now - last).count()));
+        const float dt = std::min(.1f, std::chrono::duration<float>(now - last).count());
+        nav.camera.step(frame, dt, gamepads.poll(SDL_GetKeyboardFocus() == window.handle));
         last = now;
         auto result = display->show(frame);
         if (result == Display::Result::Rebuild)

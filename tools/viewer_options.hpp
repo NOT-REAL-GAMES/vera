@@ -50,6 +50,7 @@ template <typename T> T number(std::string_view s) {
 inline constexpr const char *controls =
     "Esc quit     Space pause time     Tab switch route / fly camera\n"
     "Fly with right mouse, WASD, Q/E down/up and Shift to move faster.\n"
+    "Gamepad: left stick move, right stick look, L2/R2 down/up, hold L3 to boost, Options/Start quit.\n"
     "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
     "Sparse RT and night lighting keep all four effects enabled.\n"
     "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate.\n"
