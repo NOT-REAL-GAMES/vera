@@ -1,0 +1,2 @@
+view,window,width,height,x,y,lights,frames,mae,rmse,signed_mean,any_gt2_pct,any_gt4_pct,any_gt8_pct,di_temporal_rms,fast_temporal_rms
+travel,film,768,640,848,216,427,240,0.360779631,0.795966675,0.047822082,2.27031793,0.522136264,0.099041409,7.29670605,7.23198489

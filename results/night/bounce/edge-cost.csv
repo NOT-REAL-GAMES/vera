@@ -1,0 +1,5 @@
+variant,fps,lighting_median_ms,gpu_median_ms,p99_ms
+original1,121.2,6.5884,8.0268,10.8283
+rotated1,120.5,6.7398,8.0693,11.1354
+rotated2,122.2,6.5280,7.9626,10.1708
+original2,120.8,6.7399,8.0707,11.0748

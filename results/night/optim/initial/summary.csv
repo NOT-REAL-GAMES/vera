@@ -1,0 +1,2 @@
+view,variant,pair,order,warmup,frames,fps,p99,hit_5ms,vram,as_bytes,gpu_ms,lighting_ms,visibility_ms,reconstruction_ms,cpu_ms
+corner,base,0,0,240,1000,121.877,10.887456,0,2040547512,360419584,7.9584,6.501456,1.134896,0.176128,0.026224

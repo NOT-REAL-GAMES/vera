@@ -1,0 +1,59 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace vera {
+
+namespace assets {
+struct Scene;
+}
+
+// One immutable residency snapshot. The caller owns the scene buffers, enables
+// bufferDeviceAddress, synchronization2, accelerationStructure and rayQuery,
+// and keeps this object and its inputs alive through the last query.
+class Rays final {
+  public:
+    // For deterministic mixtures of opaque and cutout materials, group the
+    // larger class first so two BLAS geometries share one primitive stride.
+    // Empty means use the original order. Upload the same order for drawing,
+    // culling and ray queries, keeping the streaming snapshot immutable.
+    static std::vector<std::uint32_t> partition(const assets::Scene &scene);
+
+    // Pass the matching CPU snapshot to let the builder classify opaque runs.
+    // A null snapshot keeps the entire geometry available for alpha testing.
+    Rays(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::uint32_t vertexCount,
+         VkBuffer indices, std::uint32_t indexCount, const assets::Scene *scene = nullptr,
+         std::span<const std::uint32_t> uploadedIndices = {}, bool opacityMicromap = false,
+         bool meshletHits = false);
+    ~Rays();
+    Rays(const Rays &) = delete;
+    Rays &operator=(const Rays &) = delete;
+
+    // Record once on a graphics + compute queue after the scene upload barrier.
+    // Includes the build-to-build and build-to-fragment dependencies. No submit.
+    void record(VkCommandBuffer commands, bool raygen = false);
+    // Call after the build submission completes. Future frames only read the AS.
+    void releaseBuildInputs(uint32_t slot) noexcept;
+#if VERA_HAS_HITCOMPACT
+    void tryCompact(VkCommandBuffer commands, uint32_t slot);
+#endif
+    [[nodiscard]] VkAccelerationStructureKHR tlas() const;
+    [[nodiscard]] VkDeviceSize allocatedBytes() const;
+#if VERA_OPT_CLASLOCAL || VERA_OPT_HITORDER
+    [[nodiscard]] std::vector<uint32_t> takeClusterOrder();
+#endif
+#if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
+    [[nodiscard]] VkDescriptorBufferInfo sourceMap() const;
+#endif
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace vera

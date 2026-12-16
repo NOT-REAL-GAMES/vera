@@ -1,0 +1,273 @@
+#pragma once
+#include <vera/vera.h>
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace vera::viewer {
+
+// FIFO is mandatory for ordinary swapchains. Only an explicit immediate
+// request allows tearing. Re-evaluate the preference for each new surface.
+inline VkPresentModeKHR selectPresentMode(VkPresentModeKHR preferred,
+                                          std::span<const VkPresentModeKHR> modes) {
+    auto supports = [&](VkPresentModeKHR mode) { return std::ranges::find(modes, mode) != modes.end(); };
+    if (preferred == VK_PRESENT_MODE_IMMEDIATE_KHR && supports(VK_PRESENT_MODE_IMMEDIATE_KHR))
+        return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (preferred != VK_PRESENT_MODE_FIFO_KHR && supports(VK_PRESENT_MODE_MAILBOX_KHR))
+        return VK_PRESENT_MODE_MAILBOX_KHR;
+    if (supports(VK_PRESENT_MODE_FIFO_KHR))
+        return VK_PRESENT_MODE_FIFO_KHR;
+    throw std::runtime_error("Surface has no compatible presentation mode");
+}
+
+inline uint32_t swapchainImageCount(VkPresentModeKHR mode, const VkSurfaceCapabilitiesKHR &caps) {
+    // Mailbox can hold a scanning image and a pending replacement. Request
+    // headroom for drawing the next frame, subject to the surface limits.
+    const uint32_t desired = mode == VK_PRESENT_MODE_MAILBOX_KHR ? 4u : 3u;
+    const uint32_t count = std::max(caps.minImageCount, desired);
+    return caps.maxImageCount ? std::min(caps.maxImageCount, count) : count;
+}
+
+template <typename T> T number(std::string_view s) {
+    T value{};
+    auto end = s.data() + s.size();
+    auto result = std::from_chars(s.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value))
+        throw std::invalid_argument("Invalid number " + std::string(s));
+    return value;
+}
+
+inline constexpr const char *controls =
+    "Esc quit     Space pause time     Tab switch route / fly camera\n"
+    "Fly with right mouse, WASD, Q/E down/up and Shift to move faster.\n"
+    "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
+    "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate.\n"
+    "F1-F5 jump to route segments. P pauses streaming. X evicts detail.\n"
+    "Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.\n";
+
+struct Options {
+    VeraConfig config = vera_default_config();
+    VeraFrame frame = vera_default_frame();
+    VkPresentModeKHR preferredMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    uint32_t limit = 0;
+    std::string lights;
+    bool initialPose = false, reuseDirect = false;
+    Options(int argc, const char *const *argv) {
+        config.flags |= VERA_PRESENT;
+        bool eyeSet = false, targetSet = false;
+        bool scaleSet = false, night = false, widthSet = false, heightSet = false, presetSet = false,
+             pathSet = false;
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            auto value = [&]() {
+                if (++i >= argc)
+                    throw std::invalid_argument("Missing value after " + std::string(arg));
+                return argv[i];
+            };
+            if (arg == "--help" || arg == "-h") {
+                std::cout
+                    << "vera-viewer [--scene path.vera] [--frames N] [--validate] [--gpu N]\n"
+                       "            [--width N] [--height N] [--patches] [--start seconds]\n"
+                       "            [--vsync | --no-vsync | --present auto|mailbox|immediate|fifo]\n"
+                       "            [--rt [0..15]] [--budget ms] [--jitter] [--scale 25..100]\n"
+                       "            [--reference-rt | --independent-ao | --restir-gi | --restir-fast]\n"
+                       "            [--preset performance|balanced|quality|native|off] [--fly]\n"
+                       "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
+                       "            [--night] [--lights FILE [--restir-di]]\n"
+                       "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
+                       "--night loads night.lights beside the scene unless --lights is supplied.\n"
+                       "It enables fixed --rt 15, resident deferred rendering, compact draws, ReSTIR DI\n"
+                       "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
+                       "KRU presets default to 1/3, 50%, 75%, and 100% per axis. --scale overrides.\n"
+                       "Auto prefers mailbox, then FIFO. --vsync selects FIFO. --no-vsync tries\n"
+                       "immediate (can tear), then mailbox, then FIFO. The title shows the active mode.\n"
+                    << controls;
+                std::exit(0);
+            } else if (arg == "--scene")
+                config.scene = value();
+            else if (arg == "--frames")
+                limit = number<uint32_t>(value());
+            else if (arg == "--gpu")
+                config.gpu = number<uint32_t>(value());
+            else if (arg == "--vsync")
+                preferredMode = VK_PRESENT_MODE_FIFO_KHR;
+            else if (arg == "--no-vsync")
+                preferredMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (arg == "--present") {
+                std::string_view mode(value());
+                if (mode == "auto" || mode == "mailbox")
+                    preferredMode = VK_PRESENT_MODE_MAILBOX_KHR;
+                else if (mode == "fifo")
+                    preferredMode = VK_PRESENT_MODE_FIFO_KHR;
+                else if (mode == "immediate")
+                    preferredMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                else
+                    throw std::invalid_argument("Unknown presentation mode " + std::string(mode));
+            } else if (arg == "--width") {
+                config.width = number<uint32_t>(value());
+                widthSet = true;
+            } else if (arg == "--height") {
+                config.height = number<uint32_t>(value());
+                heightSet = true;
+            } else if (arg == "--validate")
+                config.flags |= VERA_VALIDATE;
+            else if (arg == "--resident")
+                config.flags |= VERA_RESIDENT;
+            else if (arg == "--reference-rt")
+                config.flags |= VERA_REFERENCE_RT;
+            else if (arg == "--independent-ao")
+                config.flags |= VERA_INDEPENDENT_AO;
+            else if (arg == "--restir-gi")
+                config.flags |= VERA_RESTIR_GI;
+            else if (arg == "--restir-fast")
+                config.flags |= VERA_RESTIR_FAST;
+            else if (arg == "--night")
+                night = true;
+            else if (arg == "--lights") {
+                lights = value();
+                config.flags |= VERA_POINT_LIGHTS;
+            } else if (arg == "--restir-di")
+                config.flags |= VERA_RESTIR_DI;
+            else if (arg == "--daylight")
+                config.flags |= VERA_DAYLIGHT;
+            else if (arg == "--compact")
+                config.flags |= VERA_COMPACT;
+            else if (arg == "--forward" || arg == "--prepass" || arg == "--deferred") {
+                pathSet = true;
+                config.flags &= ~(VERA_PREPASS | VERA_DEFERRED);
+                if (arg == "--prepass")
+                    config.flags |= VERA_PREPASS;
+                if (arg == "--deferred")
+                    config.flags |= VERA_DEFERRED;
+            } else if (arg == "--patches")
+                frame.work = VERA_PATCHES;
+            else if (arg == "--fly")
+                frame.manual_camera = 1;
+            else if (arg == "--eye" || arg == "--target") {
+                const bool eye = arg == "--eye";
+                float *xyz = eye ? frame.eye : frame.target;
+                for (int axis = 0; axis < 3; ++axis)
+                    xyz[axis] = number<float>(value());
+                (eye ? eyeSet : targetSet) = true;
+            } else if (arg == "--start")
+                frame.seconds = number<float>(value());
+            else if (arg == "--rt") {
+                config.flags |= VERA_ENABLE_RT;
+                frame.effects = (i + 1 < argc && argv[i + 1][0] != '-') ? number<uint32_t>(value()) : 15u;
+            } else if (arg == "--budget")
+                frame.budget_ms = number<float>(value());
+            else if (arg == "--scale") {
+                scaleSet = true;
+                config.scale_percent = number<uint32_t>(value());
+            } else if (arg == "--jitter")
+                config.jitter = 1;
+            else if (arg == "--preset") {
+                presetSet = true;
+                std::string_view name(value());
+                if (name == "off")
+                    config.temporal = 0;
+                else if (name == "fast" || name == "performance")
+                    config.temporal = 1;
+                else if (name == "balanced")
+                    config.temporal = 2;
+                else if (name == "quality")
+                    config.temporal = 3;
+                else if (name == "native")
+                    config.temporal = 4;
+                else
+                    throw std::invalid_argument("Unknown preset " + std::string(name));
+            } else
+                throw std::invalid_argument("Unknown option " + std::string(arg));
+        }
+        // Resolve the preset after parsing so explicit settings work in either order.
+        if (presetSet && !scaleSet) {
+            constexpr uint32_t scale[] = {100, 33, 50, 75, 100};
+            config.scale_percent = scale[config.temporal];
+        }
+        if (presetSet && !config.temporal && (config.scale_percent != 100 || config.jitter))
+            throw std::invalid_argument("--preset off requires native resolution without jitter");
+        if (!widthSet)
+            config.width = night ? 3440 : 1280;
+        if (!heightSet)
+            config.height = night ? 1440 : 720;
+        if (night) {
+            if (!config.scene || !*config.scene)
+                throw std::invalid_argument("--night needs --scene");
+            if (pathSet && !(config.flags & VERA_DEFERRED))
+                throw std::invalid_argument("--night requires deferred rendering");
+            if (config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI))
+                throw std::invalid_argument("--night uses --restir-fast and cannot combine GI modes");
+            if (!(config.flags & VERA_ENABLE_RT))
+                frame.effects = 15;
+            if (frame.effects != 15 || frame.budget_ms != 0)
+                throw std::invalid_argument("--night requires all four RT effects at a fixed rate");
+            const std::filesystem::path scene(config.scene);
+            if (!(config.flags & VERA_POINT_LIGHTS))
+                lights = (scene.parent_path() / "night.lights").string();
+            config.flags &= ~VERA_PREPASS;
+            config.flags |= VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT |
+                            VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_RESTIR_FAST;
+            if (!presetSet || config.temporal)
+                config.jitter = 1;
+            // Only the Bistro exterior has a known café pose. Other packs keep their route.
+            if (!eyeSet && !targetSet && !frame.manual_camera && scene.filename() == "exterior.vera" &&
+                std::filesystem::absolute(scene).lexically_normal().parent_path().filename() == "bistro") {
+                constexpr float eye[] = {-12.f, 3.7f, 5.f}, target[] = {-2.2f, 3.5f, -1.3f};
+                std::copy_n(eye, 3, frame.eye);
+                std::copy_n(target, 3, frame.target);
+                eyeSet = targetSet = true;
+            }
+        }
+        if (!config.width || config.width > 16384 || !config.height || config.height > 16384)
+            throw std::invalid_argument("Dimensions must be between 1 and 16384");
+        if (frame.effects > 15 || frame.seconds < 0 || frame.budget_ms < 0)
+            throw std::invalid_argument("Use effect mask 0..15 and nonnegative time and budget");
+        const auto rtOverride =
+            config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
+        if (std::popcount(rtOverride) > 1)
+            throw std::invalid_argument(
+                "Choose at most one of --reference-rt, --independent-ao, --restir-gi and --restir-fast");
+        if ((config.flags & VERA_POINT_LIGHTS) &&
+            (lights.empty() || frame.effects != 15 || frame.budget_ms > 0))
+            throw std::invalid_argument("--lights needs a light file and --rt 15 without --budget");
+        reuseDirect = config.flags & VERA_RESTIR_DI;
+        initialPose = eyeSet || targetSet;
+        if (initialPose) {
+            if (!config.scene || !eyeSet || !targetSet || std::equal(frame.eye, frame.eye + 3, frame.target))
+                throw std::invalid_argument(
+                    "Manual camera requires --scene and distinct --eye X Y Z and --target X Y Z");
+            frame.manual_camera = 1;
+        }
+        if (config.scene)
+            frame.work = VERA_WORLD;
+        else {
+            if (config.flags & (VERA_RESIDENT | VERA_DAYLIGHT))
+                throw std::invalid_argument("--resident and --daylight need --scene");
+            if (rtOverride || (config.flags & VERA_ENABLE_RT) || config.temporal ||
+                config.scale_percent != 100 || config.jitter || frame.manual_camera)
+                throw std::invalid_argument("Ray tracing, temporal reconstruction and fly mode need --scene");
+            config.flags |= VERA_ENABLE_OBJECTS;
+        }
+        if (config.scale_percent < 25 || config.scale_percent > 100)
+            throw std::invalid_argument("Scale must be in percent, between 25 and 100");
+        if (config.temporal == 4 && config.scale_percent < 100)
+            throw std::invalid_argument("Native filtering needs --scale 100");
+        if (!config.temporal && config.scale_percent < 100)
+            config.temporal = 2;
+        if (!config.temporal && config.jitter)
+            config.temporal = 4;
+        frame.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        frame.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        frame.camera_cut = 1;
+    }
+};
+
+} // namespace vera::viewer

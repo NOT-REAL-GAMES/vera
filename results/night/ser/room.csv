@@ -1,0 +1,17 @@
+history,frame,mode,records,different_records,different_depths,max_abs_depth_error,changed_hit_or_miss
+di,0,raygen,35209,0,0,0.0,
+di,0,hits,35209,0,0,0.0,
+di,0,stratum,35209,0,0,0.0,
+di,0,surface,35209,0,0,0.0,
+di,1,raygen,35209,0,0,0.0,
+di,1,hits,35209,0,0,0.0,
+di,1,stratum,35209,0,0,0.0,
+di,1,surface,35209,0,0,0.0,
+gi,0,raygen,8901,4667,3883,1.4305115e-06,0
+gi,0,hits,8901,4689,3883,1.4305115e-06,0
+gi,0,stratum,8901,4689,3883,1.4305115e-06,0
+gi,0,surface,8901,4689,3883,1.4305115e-06,0
+gi,1,raygen,8901,5751,3841,1.4305115e-06,1
+gi,1,hits,8901,5619,3856,1.4305115e-06,1
+gi,1,stratum,8901,5619,3856,1.4305115e-06,1
+gi,1,surface,8901,5619,3856,1.4305115e-06,1

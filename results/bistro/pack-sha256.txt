@@ -1,0 +1,1 @@
+fe1d42116c8ab4b470b3d8ed76ec9b967bf3392dba1a9298c6df293dff698b11  build/bistro/exterior.vera

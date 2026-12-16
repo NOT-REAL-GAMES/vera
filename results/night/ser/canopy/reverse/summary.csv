@@ -1,0 +1,4 @@
+view,mode,fps,p99_ms,frac_le_5ms,frac_le_8.333ms,gpu_median_ms,lighting_median_ms,vram_bytes,frames,warmup
+canopy,compute,159.0,8.0608,0.0,0.995,5.903408,5.146976,2040547512,1000,240
+canopy,raygen,144.8,8.538976,0.0,0.977,6.62416,5.814384,2099990807,1000,240
+canopy,surface,142.5,9.015616,0.0,0.931,6.757104,5.922784,2099990807,1000,240

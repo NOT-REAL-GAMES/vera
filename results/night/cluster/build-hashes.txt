@@ -1,0 +1,2 @@
+3802f0a02bf470b4fdec705cb265efa29944d37387914a62ad84b9e0a48f75ed  build/optim/omm-perf/vera-cluster-device
+fe1d42116c8ab4b470b3d8ed76ec9b967bf3392dba1a9298c6df293dff698b11  build/bistro/exterior.vera

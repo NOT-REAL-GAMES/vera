@@ -1,0 +1,12 @@
+2026-12-16T08:52:51Z
+PRETTY_NAME="Ubuntu 26.04 LTS"
+model name	: AMD Ryzen 9 7900X 12-Core Processor
+MemTotal:       128658308 kB
+name, driver_version, memory.total [MiB]
+NVIDIA GeForce RTX 4080, 620.73.04, 16376 MiB
+cmake version 4.2.3
+c++ (Ubuntu 16-20260322-1ubuntu1.1) 16.0.1 20260322 (experimental) [trunk r16-8246-g569ace1fa50]
+2026.14.1
+CMAKE_BUILD_TYPE:STRING=Release
+CMAKE_CXX_FLAGS_RELEASE:STRING=-O3 -DNDEBUG
+/dev/md127 ext4

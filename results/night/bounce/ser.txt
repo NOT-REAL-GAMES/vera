@@ -1,0 +1,24 @@
+	deviceName        = NVIDIA GeForce RTX 4080
+VkPhysicalDeviceRayTracingInvocationReorderPropertiesEXT:
+	rayTracingInvocationReorderReorderingHint = RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_EXT
+	driverInfo                                           = 620.73.04
+	VK_EXT_ray_tracing_invocation_reorder         : extension revision 2
+	VK_NV_ray_tracing_invocation_reorder          : extension revision 1
+VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT:
+	rayTracingInvocationReorder = true
+
+csNight1
+               OpCapability RayQueryKHR
+               OpExtension "SPV_KHR_ray_query"
+OpEntryPoint GLCompute %csFull "csFull"
+Inline ray query sites 5
+Reorder and hit object instructions 0
+33906cb46d33419216170a87ffb69ecc4572beef0aeb0589bfd5978aef9e6d4d  build/generated/csNight1.spv
+
+csNightFast1
+               OpCapability RayQueryKHR
+               OpExtension "SPV_KHR_ray_query"
+OpEntryPoint GLCompute %csFull "csFull"
+Inline ray query sites 6
+Reorder and hit object instructions 0
+3c6bcddaa6e02340bcb476a8b076ae31965d0c25686f683c8a6cd8c316a15aed  build/generated/csNightFast1.spv

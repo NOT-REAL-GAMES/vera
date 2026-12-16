@@ -1,0 +1,21 @@
+NVIDIA GeForce RTX 4080 driver=2601664768 3440x1440 frames=3000 warmup=300
+single indexed visible=1000000 invalid_pixels=0 depth_changes=0
+single indexed visible=1000000 invalid_pixels=0 depth_changes=4953600
+single mesh visible=1000000 invalid_pixels=0 depth_changes=0
+single mesh visible=1000000 invalid_pixels=0 depth_changes=4953600
+single objects visible=1000000 invalid_pixels=0 depth_changes=0
+single objects visible=1000000 invalid_pixels=0 depth_changes=4953600
+single mesh-objects visible=1000000 invalid_pixels=0 depth_changes=0
+single mesh-objects visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches indexed visible=1000000 invalid_pixels=0 depth_changes=0
+patches indexed visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches mesh visible=1000000 invalid_pixels=0 depth_changes=0
+patches mesh visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches objects visible=1000000 invalid_pixels=0 depth_changes=0
+patches objects visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches mesh-objects visible=1000000 invalid_pixels=0 depth_changes=0
+patches mesh-objects visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches individual visible=1000000 invalid_pixels=0 depth_changes=0
+patches individual visible=1000000 invalid_pixels=0 depth_changes=4953600
+patches indirect visible=1000000 invalid_pixels=0 depth_changes=0
+patches indirect visible=1000000 invalid_pixels=0 depth_changes=4953600

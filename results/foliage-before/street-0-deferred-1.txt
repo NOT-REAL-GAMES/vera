@@ -1,0 +1,3 @@
+build/ab-original/vera-bench --scene build/route.vera --width 1280 --height 720 --eye 0 2 -21 --target 0 2 -8 --time 12 --rt 0 --fixed --deferred --frames 360 --warmup 120 --csv results/foliage-before/street-0-deferred-1.csv --image results/foliage-before/street-0-deferred-1.ppm
+NVIDIA GeForce RTX 4080 driver=2601664768 1280x720 frames=360 warmup=120 pipeline=deferred scale=100 temporal=0 jitter=0
+world indexed mask=0 run=1 fps=6204.2 cpu50=0.0119 gpu50=0.1373 up50=0.0000 p99=0.6226 p99.9=0.7178 max=0.7178 setup50=0.0033 ray_build50=0.0001 visibility50=0.0274 lighting50=0.0676 glass50=0.0369 delivery50=0.0031 ms misses=0/360 upload_failures=0

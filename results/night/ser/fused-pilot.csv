@@ -1,0 +1,4 @@
+view,mode,fps,p99_ms,frac_le_5ms,frac_le_8.333ms,gpu_median_ms,lighting_median_ms,vram_bytes,frames,warmup
+corner,compute,121.1,11.137312,0.0,0.63,7.656144,6.20896,2040547512,300,96
+corner,raygen,94.0,12.372096,0.0,0.0,10.392272,8.978432,2099990807,300,96
+corner,hits,81.3,16.253696,0.0,0.0,11.724832,10.342112,2099990807,300,96

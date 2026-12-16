@@ -1,0 +1,14 @@
+leaves RT 0 original forward vs forward, RGB8 MAE 0.000000, pixels changed 0, max error 0, over 8 levels 0/921600
+leaves RT 0 original forward vs prepass, RGB8 MAE 0.000103, pixels changed 6, max error 71, over 8 levels 4/921600
+leaves RT 0 original forward vs deferred, RGB8 MAE 0.001153, pixels changed 1813, max error 26, over 8 levels 31/921600
+leaves RT 15 original forward vs forward, RGB8 MAE 0.000000, pixels changed 0, max error 0, over 8 levels 0/921600
+leaves RT 15 original forward vs prepass, RGB8 MAE 0.000146, pixels changed 6, max error 99, over 8 levels 6/921600
+leaves RT 15 original forward vs deferred, RGB8 MAE 5.462430, pixels changed 339047, max error 161, over 8 levels 231946/921600
+street RT 0 original forward vs forward, RGB8 MAE 0.000000, pixels changed 0, max error 0, over 8 levels 0/921600
+street RT 0 original forward vs prepass, RGB8 MAE 0.000146, pixels changed 6, max error 99, over 8 levels 4/921600
+street RT 0 original forward vs deferred, RGB8 MAE 0.002548, pixels changed 4976, max error 28, over 8 levels 34/921600
+street RT 15 original forward vs forward, RGB8 MAE 0.000000, pixels changed 0, max error 0, over 8 levels 0/921600
+street RT 15 original forward vs prepass, RGB8 MAE 0.000120, pixels changed 6, max error 64, over 8 levels 4/921600
+street RT 15 original forward vs deferred, RGB8 MAE 0.006572, pixels changed 9264, max error 108, over 8 levels 102/921600
+RTX 4080 leaves RT 15 original forward vs default, RGB8 MAE 0.000146, pixels changed 6, max error 99, over 8 levels 6/921600
+RTX 4080 leaves RT 15 original forward vs corrected-deferred, RGB8 MAE 0.010910, pixels changed 7274, max error 105, over 8 levels 318/921600

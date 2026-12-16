@@ -1,0 +1,4 @@
+view,preset,reference,frames,x,y,width,height,mae,rms,temporal_mae
+cafe,quality,native,1,1936,266,960,540,2.8021900720164608,4.8434197916118915,
+cafe,balanced,native,1,1936,266,960,540,3.264495241769547,5.681092352161334,
+cafe,performance,native,1,1936,266,960,540,4.312635030864198,7.427471841950191,

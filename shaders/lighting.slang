@@ -1,0 +1,531 @@
+#ifndef VERA_POINT_LIGHTS
+#define VERA_POINT_LIGHTS 0
+#endif
+#ifndef VERA_COMPACT_HITS
+#define VERA_COMPACT_HITS 0
+#endif
+// Instrumented builds are for counting only. Use separate timing runs.
+#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS
+[[vk::binding(25,0)]] RWStructuredBuffer<uint> rayTotals;
+#endif
+void rayCount(uint slot) {
+#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS
+    InterlockedAdd(rayTotals[slot],1u);
+#endif
+}
+float3 sunDirection() {
+    return normalize(float3(camera.extras.y < 0 ? -0.48 : 0.48,0.83,0.29));
+}
+float gain(float x) { return x == 0 ? 1 : max(0.0,x); }
+float3 sunlight() {
+#if VERA_POINT_LIGHTS
+    return float3(1.3,2.1,3.5)*camera.extras.z;
+#else
+    return float3(3.2,2.92,2.56)*gain(camera.extras.z);
+#endif
+}
+
+uint hash32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352d;
+    x ^= x >> 15; x *= 0x846ca68b;
+    return x ^ (x >> 16);
+}
+uint pixelSeed(uint2 pixel) { return hash32(pixel.x + pixel.y * 65537u); }
+float random(uint seed) { return float(hash32(seed) >> 8) * (1.0/16777216.0); }
+
+float3 displayColor(float3 c) {
+    c = max(0.0,c*gain(camera.extras.x));
+    return pow(c/(1+c),1.0/2.2);
+}
+float3 sceneColor(float3 encoded) {
+    float3 c = pow(saturate(encoded),2.2);
+    return c / (max(0.002,1.0-c)*max(1e-5,gain(camera.extras.x)));
+}
+
+float3 sky(float3 d) {
+    float3 top = lerp(float3(0.64,0.73,0.84),float3(0.12,0.32,0.66),saturate(d.y));
+    float3 ambient = lerp(float3(0.13,0.105,0.09),top,saturate(3.0*d.y+0.5));
+#if VERA_POINT_LIGHTS
+    ambient *= float3(.45,.69,1.0);
+#endif
+    return ambient * gain(camera.extras.w);
+}
+
+float3 environment(float3 p, float3 d) {
+#if VERA_PROBE && !VERA_DAY_FULL
+    // Parallax correction inside an axis-aligned probe box.
+    float3 delta = p - scene.probe.xyz;
+    float3 lookup = d;
+    if (all(abs(delta) < scene.probe.w)) {
+        float3 distance = (scene.probe.w - sign(d)*delta) / max(abs(d),1e-6);
+        lookup = delta + d * min(distance.x,min(distance.y,distance.z));
+    }
+    float4 sample = worldProbe.SampleLevel(lookup,0);
+    // Probe alpha distinguishes empty directions from actual geometry.
+    if (sample.a < 1.0)
+        return lerp(sky(d),sceneColor(sample.rgb/max(sample.a,1e-5)),sample.a);
+    return sceneColor(sample.rgb);
+#else
+    return sky(d);
+#endif
+}
+
+float sunVisibility(float3 p) {
+#if VERA_SHADOW_MAP
+    float4 clip = mul(scene.shadowVP,float4(p,1));
+    float3 ndc = clip.xyz / max(clip.w,1e-5);
+    float2 uv = ndc.xy*0.5+0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z <= 0 || ndc.z >= 1) return 1;
+    uint width, height;
+    shadowDepth.GetDimensions(width,height);
+    float result = 0;
+    [unroll] for (int i=0; i<4; ++i) {
+        float2 offset = (float2(i&1,i>>1)-0.5)/float2(width,height);
+        result += shadowDepth.SampleLevel(uv + offset,0) + 0.00045 >= ndc.z ? 0.25 : 0;
+    }
+    return result;
+#else
+    return 1;
+#endif
+}
+
+[[vk::binding(1,0)]] ByteAddressBuffer vertices;
+[[vk::binding(2,0)]] StructuredBuffer<uint> indices;
+
+uint3 triangleOffsets(uint primitive) {
+    uint i = 3 * primitive;
+    return uint3(indices[i],indices[i+1],indices[i+2]) * 36;
+}
+#if VERA_RT
+[[vk::binding(3,0)]] RaytracingAccelerationStructure world;
+
+// Cluster ID stores the first word of this cluster's source primitive map.
+// The primitive index is local to the cluster. Resolve it before any material,
+// opacity, geometric-normal or GI lookup. In mixed mode only the cutout
+// instance produces non-opaque candidates. Opaque IDs already address the prefix.
+#ifndef VERA_OPT_CLAS
+#define VERA_OPT_CLAS 0
+#endif
+#ifndef VERA_CLUSTER_AUDIT
+#define VERA_CLUSTER_AUDIT 0
+#endif
+#ifndef VERA_OPT_HITORDER
+#define VERA_OPT_HITORDER 0
+#endif
+#ifndef VERA_OPT_HITSPLIT
+#define VERA_OPT_HITSPLIT 0
+#endif
+#ifndef VERA_OPT_CLASMIX
+#define VERA_OPT_CLASMIX 0
+#endif
+#ifndef VERA_OPT_CLASLOCAL
+#define VERA_OPT_CLASLOCAL 0
+#endif
+#ifndef VERA_OPT_CLASFAST
+#define VERA_OPT_CLASFAST 0
+#endif
+#if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
+[[vk::binding(27,0)]] StructuredBuffer<uint> clusterSources;
+#endif
+uint candidateSource<let flags:uint>(inout RayQuery<flags> q) {
+#if VERA_OPT_HITORDER
+    // The first geometry is opaque. Only the meshlet-ordered cutout suffix
+    // can generate candidates, with the first hit record in the custom index.
+    return q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+#elif VERA_OPT_CLASLOCAL
+#if VERA_OPT_CLASMIX && VERA_OPT_CLASFAST
+    // Mixed clusters store the cutout hit-record base minus one.
+    return (uint(q.CandidateClusterID()) + 1u) + q.CandidatePrimitiveIndex();
+#else
+    return uint(q.CandidateClusterID()) + q.CandidatePrimitiveIndex();
+#endif
+#elif VERA_OPT_CLAS
+    return clusterSources[uint(q.CandidateClusterID()) + q.CandidatePrimitiveIndex()];
+#else
+    return q.CandidateGeometryIndex() * q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+#endif
+}
+uint committedSource<let flags:uint>(inout RayQuery<flags> q) {
+#if VERA_OPT_HITSPLIT
+    // Each instance has one geometry and carries its first compact hit index.
+    return q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+#elif VERA_OPT_CLASMIX
+#if VERA_OPT_CLASFAST
+    // OpRayQueryGetIntersectionClusterIdNV yields -1 for a non-cluster hit.
+    // Unsigned wrap reconstructs base zero for the ordinary opaque BLAS.
+    return (uint(q.CommittedClusterID()) + 1u) + q.CommittedPrimitiveIndex();
+#else
+    // The traditional instance has no cluster ID. Its primitive base is zero.
+    uint base = q.CommittedInstanceID() == 0u ? 0u : uint(q.CommittedClusterID());
+    return base + q.CommittedPrimitiveIndex();
+#endif
+#elif VERA_OPT_CLASLOCAL
+    return uint(q.CommittedClusterID()) + q.CommittedPrimitiveIndex();
+#elif VERA_OPT_CLAS
+    return clusterSources[uint(q.CommittedClusterID()) + q.CommittedPrimitiveIndex()];
+#else
+    return q.CommittedGeometryIndex() * q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+#endif
+}
+
+float2 hitUV(uint3 tri, float2 bary) {
+    return asfloat(vertices.Load2(tri.x+24)) * (1.0-bary.x-bary.y)
+         + asfloat(vertices.Load2(tri.y+24)) * bary.x + asfloat(vertices.Load2(tri.z+24)) * bary.y;
+}
+
+#if VERA_TEXTURE_ARRAY
+#if VERA_COMPACT_HITS
+#include "hit_cache.slang"
+bool compactCoverage(uint prim, float2 bary) {
+    rayCount(13);
+    uint4 rec = coveragePrefix(prim);
+    if ((rec.w & cutoutBit) != 0) {
+        float2 uv = recordUV(rec,bary);
+        if (sampleBaseArray(rec.w & materialMask,uv).a < 0.5) {
+            rayCount(14);
+            return false;
+        }
+    }
+    return true;
+}
+#else
+struct HitRecord {
+    float4 a, b, c, d;
+};
+[[vk::binding(16,0)]] StructuredBuffer<HitRecord> attributes;
+float2 recordUV(HitRecord rec,float2 bary) {
+    return rec.a.xy*(1-bary.x-bary.y) + rec.a.zw*bary.x + rec.b.xy*bary.y;
+}
+#endif
+#endif
+struct Hit { float distance; uint primitive; float2 bary; };
+Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uint seed) {
+    RayDesc ray;
+    ray.Origin = p;
+    ray.Direction = direction;
+    ray.TMin = 0.001;
+    ray.TMax = max(0.002,limit);
+    RayQuery<RAY_FLAG_NONE> q;
+    // Shadow rays only need a blocker. GI, AO and reflected radiance all
+    // need the closest accepted triangle, including its exact hit distance.
+    uint flags = visibilityOnly ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE;
+    q.TraceRayInline(world,flags,0xff,ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint prim = candidateSource(q);
+#if VERA_COMPACT_HITS
+        if (!compactCoverage(prim,q.CandidateTriangleBarycentrics())) continue;
+#else
+#if VERA_TEXTURE_ARRAY
+        HitRecord rec = attributes[prim];
+        uint id = asuint(rec.d.w);
+#else
+        uint3 tri = triangleOffsets(prim);
+        uint id = vertices.Load(tri.x+32);
+#endif
+        float cutoff = parameter(id,67);
+        float alpha = parameter(id,53);
+        if (cutoff == 0 && alpha >= 0 && parameter(id,13) == 0) {
+            q.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+        uint3 textureRegion = uint3(triple(id,68));
+        if (all(textureRegion.yz > 0))
+#if VERA_TEXTURE_ARRAY
+            alpha *= textureAlpha(textureRegion,recordUV(rec,q.CandidateTriangleBarycentrics()));
+#else
+            alpha *= textureAlpha(textureRegion,hitUV(tri,q.CandidateTriangleBarycentrics()));
+#endif
+        if (cutoff >= 0) {
+            if (alpha < cutoff) continue;
+        } else if (alpha < 1 && alpha <= random(seed ^ prim)) continue;
+        float transmission = parameter(id,13);
+        if (transmission > 0 && transmission*(1.0-parameter(id,5)) > random(seed+prim+13u)) continue;
+#endif
+        q.CommitNonOpaqueTriangleHit();
+    }
+    Hit hit = { -1.0, 0u, float2(0) };
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        hit.distance = q.CommittedRayT();
+        hit.primitive = committedSource(q);
+        hit.bary = q.CommittedTriangleBarycentrics();
+    }
+    return hit;
+}
+
+// The diffuse bounce can reuse the decoded surface without another texture fetch.
+#if VERA_OPT_MATERIALS && VERA_POINT_LIGHTS
+// Full precision constant factors, two adjacent 16-byte loads per hit.
+struct SecondaryMaterial { float4 base; float4 emission; };
+[[vk::binding(24,0)]] StructuredBuffer<SecondaryMaterial> secondaryMaterials;
+#endif
+float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
+    normal = diffuse = 0;
+    if (hit.distance < 0) return sky(direction);
+#if VERA_COMPACT_HITS
+    HitRecord rec = attributes[hit.primitive];
+    uint id = rec.prefix.w & materialMask;
+    float2 uv = recordUV(rec.prefix,hit.bary);
+    float3 n = unpackOct(rec.normals.x)*(1-hit.bary.x-hit.bary.y) +
+               unpackOct(rec.normals.y)*hit.bary.x + unpackOct(rec.normals.z)*hit.bary.y;
+#elif VERA_TEXTURE_ARRAY
+    HitRecord rec = attributes[hit.primitive];
+    uint id = asuint(rec.d.w);
+    float2 uv = recordUV(rec, hit.bary);
+    float3 n = float3(rec.b.zw,rec.c.x)*(1-hit.bary.x-hit.bary.y) +
+               rec.c.yzw*hit.bary.x + rec.d.xyz*hit.bary.y;
+#else
+    uint3 tri = triangleOffsets(hit.primitive);
+    float2 uv = hitUV(tri,hit.bary);
+    uint id = vertices.Load(tri.x + 32);
+    float3 n = asfloat(vertices.Load3(tri.x+12)) * (1-hit.bary.x-hit.bary.y)
+             + asfloat(vertices.Load3(tri.y+12)) * hit.bary.x + asfloat(vertices.Load3(tri.z+12)) * hit.bary.y;
+#endif
+    n = safeNormal(n,-direction);
+    if (dot(n,direction)>0) n = -n;
+    float3 c, emission;
+#if VERA_OPT_MATERIALS && VERA_POINT_LIGHTS
+    SecondaryMaterial m = secondaryMaterials[id];
+    float3 tex;
+    [branch] if ((rec.prefix.w & plainBaseBit) != 0)
+        tex = sampleBaseArray(id,uv).rgb;
+    else
+        tex = baseTexture(id,uv).rgb;
+    c = m.base.xyz * tex;
+    emission = m.emission.xyz;
+    diffuse = c * (1-saturate(m.base.w));
+#else
+#if VERA_COMPACT_HITS
+    [branch] if ((rec.prefix.w & plainBaseBit) != 0) {
+        c = sampleBaseArray(id,uv).rgb;
+        emission = 0;
+    } else
+#endif
+    {
+        c = triple(id,1)*parameter(id,0)*baseTexture(id,uv).rgb;
+        emission = triple(id,50) * parameter(id,49);
+    }
+    // Use the scalar metalness (material mean for a packed detail map).
+    diffuse = c * (1-saturate(parameter(id,5)));
+#endif
+    normal = n;
+#if VERA_OPT_ZERO && VERA_POINT_LIGHTS
+    if (dot(n,sunDirection()) <= 0) return emission + c*sky(n);
+#endif
+    float vis = sunVisibility(origin + direction * hit.distance);
+    return emission + c*(sky(n) + invPi*sunlight()*saturate(dot(n,sunDirection()))*vis);
+}
+
+float3 shadeRay(float3 origin, float3 direction, Hit hit) {
+    float3 n, diffuse;
+    return shadeRay(origin,direction,hit,n,diffuse);
+}
+
+float3 bounce(float3 origin,float3 direction,uint seed) {
+    return shadeRay(origin,direction,traceScene(origin,direction,250.0,false,seed));
+}
+
+float3 cosineSample(float3 n, float3 t, uint seed) {
+    float r2 = random(seed);
+    float phi = 6.28318531*random(seed+17u);
+    return sqrt(r2)*(cos(phi)*t+sin(phi)*cross(n,t)) + sqrt(1.0-r2)*n;
+}
+
+// Rotate a permutation of lanes in each screen tile. The requested fraction
+// rounds up to whole fresh samples, with no duplication inside a tile.
+bool schedule(uint2 pixel, uint effect, uint side) {
+#if VERA_DAY_FULL
+    return true;
+#else
+    if ((camera.controls.x & (1u << effect)) == 0) return false;
+    uint count = side*side;
+    uint lane = (pixel.y % side) * side + (pixel.x % side);
+    uint phase = pixelSeed(pixel / side) + camera.controls.y + effect*7u;
+    return ((lane * 5u + phase) % count) < saturate(camera.rates[effect])*float(count);
+#endif
+}
+#endif
+
+// Select one candidate in proportion to an estimate of incident irradiance.
+// The same estimator drives both visibility paths.
+struct Light { float3 direction; float distance; float3 radiance; uint slot; };
+
+// Weighted reservoir update shared by the procedural route and clustered point lights.
+bool selectLocal(inout float total, float weight, uint seed) {
+    total += weight;
+    return random(seed) * total < weight;
+}
+
+Light sampleLocal(float3 p, float3 n, uint seed) {
+    Light choice = {float3(0,1,0),1.0,float3(0),0};
+    if (camera.extras.y < 0) return choice;
+    float total = 0, selected = 1;
+    float row = floor(p.z / 6.0);
+    [unroll] for (int i=0; i<4; ++i) {
+        float3 location = float3((i&1)!=0 ? 4.0 : -4.0,3.0,(row+float(i>>1))*6.0);
+        float3 delta = location-p;
+        float d2 = max(0.001,dot(delta,delta));
+        float3 l = delta * rsqrt(d2);
+        // Radius equals row spacing, so discarded rows have zero support.
+        float attenuation = sq(saturate(1.0-d2/36.0)) / (0.4+d2);
+        float weight = attenuation * max(0.02,dot(n,l));
+        if (selectLocal(total,weight,seed + uint(i)*97u)) {
+            selected = weight;
+            choice.direction = l;
+            choice.distance = sqrt(d2);
+            choice.radiance = attenuation * ((i&1)!=0 ? float3(18,9,3.6) : float3(5,9,17));
+            choice.slot = (uint(int(row)+(i>>1)) & 7u)*2u + uint(i&1);
+        }
+    }
+    choice.radiance *= total/selected * gain(camera.extras.y);
+    return choice;
+}
+
+#if VERA_VIRTUAL_SHADOWS
+// The page table and depth cube projections must match src/atlas.cpp.
+struct LightTable { float4 positions[16]; };
+[[vk::binding(10,0)]] Sampler2D<float> lightAtlas;
+[[vk::binding(11,0)]] ConstantBuffer<LightTable> lightPages;
+float localShadow(Light lamp, float3 p, float3 n) {
+    float3 center = lightPages.positions[lamp.slot].xyz;
+    // A missing page must never sample the shadow of an unrelated light.
+    if (any(abs(center - (p + lamp.direction*lamp.distance)) > 0.01)) return 1;
+    float3 d = p-center;
+    float3 a = abs(d);
+    float major = max(a.x,max(a.y,a.z));
+    if (major <= 0.08 || major > 9.5) return 1;
+    float2 face;
+    uint column;
+    if (major == a.x) {
+        column = d.x > 0 ? 0 : 1;
+        face = float2(d.x > 0 ? -d.z : d.z,-d.y);
+    } else if (major == a.y) {
+        column = d.y > 0 ? 2 : 3;
+        face = float2(d.x,d.y > 0 ? d.z : -d.z);
+    } else {
+        column = d.z > 0 ? 4 : 5;
+        face = float2(d.z > 0 ? d.x : -d.x,-d.y);
+    }
+    float2 uv = face*(0.5/major) + 0.5;
+    float bias = major * (0.004 + 0.02 * (1.0 - abs(dot(n,lamp.direction))));
+    float compare = (9.5 / (9.5 - 0.08)) * (1.0 - 0.08 / (major-bias));
+    float visibility = 0;
+    [unroll] for (int i=0; i<4; ++i) {
+        float2 offset = (float2(i&1,i>>1) - 0.5) / 128.0;
+        float2 local = clamp(uv + offset,0.5/128.0,1.0-0.5/128.0);
+        float2 address = (float2(column,lamp.slot)+local) / float2(6,16);
+        visibility += lightAtlas.SampleLevel(address,0) >= compare ? 0.25 : 0;
+    }
+    return visibility;
+}
+#endif
+
+#include "lighting_glass.slang"
+
+#if VERA_PROBE && !VERA_DAY_FULL
+[[vk::binding(14,0)]] Texture2D<uint2> incidentField;
+
+float4 gatherIncident(uint2 pixel, float3 p, float3 n, out float contact) {
+    float visibility = 0.0;
+    float depth = dot(camera.viewProjection[3],float4(p,1));
+    float2 grid = (float2(pixel)-2.0)*0.25;
+    int2 start = int2(floor(grid));
+    float2 f = frac(grid);
+    float4 sum = 0;
+    float weight = 0;
+    [unroll] for(int i=0;i<4;++i) {
+        int2 delta = int2(i&1,i>>1);
+        int2 coord = clamp(start+delta,int2(0),int2(scene.indirect.yz)-1);
+        uint2 encoded = incidentField.Load(int3(coord,0));
+        float z = asfloat(encoded.y & 0xffffff00u);
+        float4 s = float4((uint4(encoded.x)>>uint4(0,8,16,24)) & 255u)/255.0;
+        float dz = (z-depth)/max(0.03,0.025*depth);
+        float2 l = lerp(1.0-f,f,float2(delta));
+        float w = z>0 ? (l.x*l.y)/(1+dz*dz) : 0;
+        sum += float4(2*s.rgb*s.rgb,s.a)*w;
+        weight += w;
+        visibility += w*float(encoded.y & 255u)/255.0;
+    }
+    // When all four taps belong to another depth layer retain a conservative
+    // probe estimate, avoiding light leaking from a distant wall.
+    float fallback = max(0,0.04-weight);
+    contact = (visibility+fallback)/max(weight,0.04);
+    return (sum+fallback*float4(sky(n)*0.35,1.0))/max(weight,0.04);
+}
+#endif
+
+float3 indirectFresnel(Surface s, float nv) {
+    float3 f = fresnel(s,nv);
+    // Rough surfaces integrate a wide range of incoming angles. A perfect
+    // mirror Fresnel term at grazing incidence exaggerates normal-map sparkle.
+    if (parameter(s.materialId,71) == -1.0)
+        f = lerp(fresnel(s,1.0),f,sq(1.0-s.specular_roughness));
+    return f;
+}
+
+float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
+    float3 n = s.geometry_normal;
+    float3 r = reflect(-v,n);
+    float nv = saturate(dot(n,v));
+    uint frameSeed = hash32(seed + camera.controls.y);
+#if VERA_DAY_FULL
+    Light lamp = {float3(0,1,0),1.0,float3(0),0};
+#else
+    Light lamp = sampleLocal(p,n,frameSeed);
+#endif
+    float contact = 1.0;
+    float visibility;
+    float localVisibility = 1.0;
+    float occlusion = 1.0;
+    float3 diffuse = sky(n);
+#if VERA_PROBE && !VERA_DAY_FULL
+    if (scene.indirect.x > 0) {
+        float4 field = gatherIncident(pixel,p,s.offsetNormal,contact);
+        diffuse = field.rgb;
+        occlusion = field.a;
+    }
+#endif
+    float3 reflection = lerp(environment(p,r),diffuse,s.specular_roughness*s.specular_roughness);
+#if VERA_RT
+    float3 origin = p + s.offsetNormal * 0.003;
+    if (schedule(pixel,0,2)) {
+        visibility = traceScene(origin,sunDirection(),500.0,true,seed).distance < 0 ? 1 : 0;
+        if (any(lamp.radiance>0)) {
+            localVisibility = traceScene(origin,lamp.direction,lamp.distance,true,seed+3).distance < 0 ? 1 : 0;
+        }
+    }
+    else
+#endif
+    {
+        visibility = sunVisibility(p)*contact;
+#if VERA_VIRTUAL_SHADOWS
+        if (any(lamp.radiance > 0)) localVisibility = localShadow(lamp,p,n);
+#endif
+    }
+#if VERA_RT
+    if (schedule(pixel,1,2)) {
+        float3 rough = cosineSample(n,s.geometry_tangent,frameSeed+7u);
+        float3 direction = safeNormal(lerp(r,rough,sq(s.specular_roughness)),r);
+        reflection = bounce(origin,direction,seed);
+    }
+    if (schedule(pixel,2,4)) {
+        float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+31u);
+        Hit h = traceScene(origin,direction,1.3,false,seed);
+        occlusion = h.distance < 0 ? 1.0 : lerp(0.22,1.0,h.distance/1.3);
+    }
+    if (schedule(pixel,3,4)) {
+        float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+83u);
+        diffuse = bounce(origin,direction,seed);
+    }
+#endif
+    float3 f = indirectFresnel(s,nv);
+    float3 albedo = lerp(s.base_weight*s.base_color,s.subsurface_color,s.subsurface_weight);
+    float3 ambient = diffuse * albedo * (1.0-s.transmission_weight);
+    if (s.transmission_weight>0 && s.base_metalness<1.0) {
+        ambient += transmission(s,p,v,pixel,frameSeed)*s.transmission_weight;
+    }
+    float3 color = (1.0-f) * ambient * occlusion * (1.0-s.base_metalness) + reflection*f;
+    color += direct(s,v,sunDirection())*sunlight()*visibility;
+    color += direct(s,v,lamp.direction)*lamp.radiance*localVisibility;
+    return color + s.emission_color * s.emission_luminance;
+}

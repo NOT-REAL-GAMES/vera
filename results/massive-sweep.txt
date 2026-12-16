@@ -1,0 +1,10 @@
+Time 2026-12-16T08:40:21+00:00
+RAM MemTotal:       128658308 kB
+Pack build/profiles/massive.vera  276579705280 bytes  540194800 blocks of 512 bytes
+Command build/vera-stream build/profiles/massive.vera --sequential --cold-file --prove-gib 128
+Wall seconds 105.67
+Peak RSS KiB 89100
+User seconds 15.90
+System seconds 21.42
+Exit status 0
+Completed 2026-12-16T08:42:06+00:00

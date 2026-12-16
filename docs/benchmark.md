@@ -1,0 +1,80 @@
+# Benchmarking Vera
+
+Run the offscreen benchmark from the repository root. It uses Vulkan timestamps and a monotonic host clock. It excludes the window system, display refresh and presentation. Record the GPU, driver, compiler settings, resolution, renderer configuration, scene pack and cache state with each result. Keep the GPU free of other work during performance tests.
+
+```sh
+cmake --build build --target vera-bench vera_route
+build/vera-bench --help
+```
+
+## Million-triangle baseline
+
+```sh
+build/vera-bench --verify --path all
+build/vera-bench --gate --path all --frames 5000 --warmup 500 --repeat 2 --csv build/grid.csv
+build/vera-bench --gate --path auto --calibrate --cache build/grid.cache --csv build/auto.csv
+```
+
+Both workloads submit one million visible triangles. One uses a single grid and the other uses 1,000 patches. The untimed ID and depth test checks two poses for full triangle coverage, valid pixels and changed depth. Run validation separately from timed trials.
+
+The grid gate requires native 3440 × 1440, at least 1,000 measured frames and at least 1,000 FPS of wall-clock throughput for each selected workload and path. The interval percentiles are diagnostics here. The default workload is both. `--path all` compares indexed, mesh, indexed shader object and mesh shader object draws. It includes individual and indirect draws for patches. Repeating reverses the path order on even runs.
+
+`--path auto --calibrate` samples alternatives during warmup. The timed phase disables further sampling. The CSV shows the selected path ID and completed calibration samples for each frame. A cache supplied with `--cache` can retain a previous choice. Use a fresh filename to measure a fresh calibration.
+
+## Native scene qualification
+
+The [asset tools](assets.md) create the three profile packs. The driver accepts either `small.vera` or `profile-small.vera` in the selected directory and the corresponding names for large and massive. It checks the profile header, district count and minimum file size. It only creates missing packs when passed `--generate`. Generating all three needs NumPy and more than 322 GiB free.
+
+| Profile | Full-detail texture data | RAM budget | VRAM budget |
+| --- | ---: | ---: | ---: |
+| Small | 2 GiB | 8,192 MiB | 4,096 MiB |
+| Large | 64 GiB | 32,768 MiB | 10,240 MiB |
+| Massive | 256 GiB | 32,768 MiB | 10,240 MiB |
+
+```sh
+python3 tools/qualify.py --dry-run
+python3 tools/qualify.py --asset-dir build --gpu 0 --out results/native
+python3 tools/qualify.py --asset-dir build --profiles large massive --district 1 --out results/lap1
+```
+
+The default matrix runs six cases, one raster and one ray query lap on each pack. One lap traverses five consecutive ten-second environments. Selecting district 1 starts the clock at 50 seconds. A lap only touches the local working set. Use the separate `vera-stream` sweep and OS storage counters to investigate beyond-RAM traffic. The RAM and VRAM budgets cover streamed assets. Resource heaps, renderer targets and process memory can be larger.
+
+| Mode | RT mask | Target | Frame budget | Frames per segment | Maximum misses per segment | Frames per lap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raster | 0 | 240 FPS | 1000 / 240 ms | 2,400 | 24 | 12,000 |
+| Ray queries | 15 | 120 FPS | 1000 / 120 ms | 1,200 | 12 | 6,000 |
+
+The scene gate runs at native 3440 × 1440, with either temporal mode 0 or native filter 4. Each frame advances by exactly one target period of simulated time. Warmup holds the first pose. Its final GPU timestamp anchors the first measured interval. RT uses adaptive sampling and requires all four effects within their configured limits throughout the lap. The raw rates are recorded alongside residency, bytes read, geometry revisions and upload failures.
+
+An interval is the time between successive GPU completion timestamps, including gaps in submission. The benchmark accounts for timestamp wrap using the queue's valid bits. An interval over the exact budget counts as a miss. Each segment **and** the complete lap must have at least 99% of intervals within budget. A fast segment cannot hide missed deadlines elsewhere. The benchmark exits with 0 on success, 2 on a missed gate and 1 on an execution error. The driver continues through missed gates to collect the other cases.
+
+Each driver run writes individual frame CSVs, logs with the command line and `summary.csv`. The summary reports each environment from 0 to 4 and a whole-lap row. `interval_result` describes the row. `case_result` requires all six rows to pass. Inspect `peak_missing` and `upload_failures` before attributing speedups to rendering improvements. Passing the interval threshold alone does not prove matched image detail. Use a new output directory for each experiment.
+
+## Reference resolutions and reconstruction
+
+```sh
+python3 tools/qualify.py --profiles small --multi-resolution --scales 100 75 50 25 \
+    --sampling both --temporal 2 --native-filter --frames 500 --out results/reference
+```
+
+This comparison covers 1920 × 1080, 2560 × 1440, 3440 × 1440 and 3840 × 2160. The scales apply separately to width and height. Sampling can be fixed or jittered. `--native-filter` uses temporal mode 4 at 100% for both. Without this flag the fixed native run bypasses temporal filtering. Reduced resolutions use the requested [reconstruction preset](reconstruction.md).
+
+An explicit `--frames` in the Python driver distributes the requested count evenly over the full 50 seconds. This changes the camera step and marks the results as comparisons. Omit that option for the full-length runs. Only native target-resolution cases at the required step are eligible for qualification. `--multi-resolution` and `--scales` are independent. Use `--pipeline forward`, `--pipeline prepass` or `--pipeline deferred` for separate experiments.
+
+## Close-up foliage and open street
+
+```sh
+build/vera-bench --scene build/route.vera --width 1280 --height 720 \
+    --eye 4.9 3.6 -117.8 --target 5.21 3.55 -119.42 --time 24 \
+    --rt 15 --fixed --deferred --frames 360 --warmup 120 \
+    --csv build/leaves.csv --image build/leaves.ppm
+python3 tools/foliage.py --images --out results/foliage-check
+```
+
+`--eye` and `--target` take distinct world-space points. The camera and scene time stay fixed during warmup, measurement and the extra untimed capture. Stochastic sample selection still advances each frame. `--fixed` holds enabled ray effects at their maximum sampling rates. Manual poses cannot be used with `--gate`, `--teleport` or a nonzero `--step`.
+
+The foliage script compares the close-up against a street control with `--eye 0 2 -21 --target 0 2 -8 --time 12`. It tests forward shading, depth prepass and deferred visibility with masks 15 and 0. It reverses path order between rounds and checks for stable residency, no missing detail, no upload failures and full scheduled ray rates. Increase warmup if streaming has not settled.
+
+The world CSV field `as_bytes` (`VeraMetrics.ray_bytes`) counts the ray builder’s live Vulkan buffer allocations when Vera records that frame. It includes host-visible uploads and device-local buffers. Use the first frame of a zero-warmup run to measure initial allocations. Use a later frame after the build ticket has been collected for steady-state comparison. A compacted replacement can temporarily overlap its source. The separate `vram` column covers scene resources. Neither counter measures total GPU memory use.
+
+The world CSV separates GPU time for acceleration structures, setup including shadows and probes, visibility or depth prepass, opaque lighting, glass, reconstruction and final delivery. `gpu_ms` spans the complete recorded work. Stage medians can come from different frames. Use `interval_ms` and its p99 for pacing, and compare GPU stages on matched frames to locate bottlenecks.

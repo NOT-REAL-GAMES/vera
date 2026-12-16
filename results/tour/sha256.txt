@@ -1,0 +1,2 @@
+abcfc5693ce5a1e50a4e4420035d30421fd158a907c122e6a308bb1f6e7a6fe7  results/tour/vera-route.mp4
+0cba9686882bb092f9cf2edd25356b233722ca158c40f3ae22e6dfaaa541d0bb  results/tour/vera-tour.mp4

@@ -1,0 +1,3 @@
+build/vera-bench --gpu 1 --scene build/route.vera --time 12 --eye 0 2 -21 --target 0 2 -8 --width 3840 --height 2160 --warmup 10 --frames 30 --rt 0 --fixed --scale 100 --temporal 0 --image results/comparison-amd/street-0-3840x2160.ppm --csv results/comparison-amd/street-0-3840x2160.csv
+AMD Ryzen 9 7900X 12-Core Processor (RADV RAPHAEL_MENDOCINO) driver=109051907 3840x2160 frames=30 warmup=10 pipeline=prepass scale=100 temporal=0 jitter=0
+world indexed mask=0 run=1 fps=21.5 cpu50=0.0950 gpu50=46.3663 up50=0.0000 p99=46.5398 p99.9=46.5398 max=46.5398 setup50=0.0023 ray_build50=0.0004 visibility50=5.7012 lighting50=37.5072 glass50=3.1604 delivery50=0.0014 ms misses=30/30 upload_failures=0

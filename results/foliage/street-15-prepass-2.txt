@@ -1,0 +1,3 @@
+build/vera-bench --scene build/route.vera --width 1280 --height 720 --eye 0 2 -21 --target 0 2 -8 --time 12 --rt 15 --fixed --prepass --frames 360 --warmup 120 --csv results/foliage/street-15-prepass-2.csv
+NVIDIA GeForce RTX 4080 driver=2601664768 1280x720 frames=360 warmup=120 pipeline=prepass scale=100 temporal=0 jitter=0
+world indexed mask=15 run=1 fps=2147.0 cpu50=0.0121 gpu50=0.4379 up50=0.0000 p99=0.9561 p99.9=0.9732 max=0.9732 setup50=0.0032 ray_build50=0.0001 visibility50=0.0213 lighting50=0.3502 glass50=0.0594 delivery50=0.0031 ms misses=0/360 upload_failures=0

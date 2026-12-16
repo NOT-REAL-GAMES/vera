@@ -1,0 +1,5 @@
+# Preserve recorded CSV bytes across platforms. Some writers use CRLF.
+*.csv -text whitespace=cr-at-eol
+results/**/*.csv linguist-generated=true
+# Context lines in unified diffs can be a single space.
+*.patch -whitespace

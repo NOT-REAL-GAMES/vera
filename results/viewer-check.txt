@@ -1,0 +1,6 @@
+Esc quit     Space pause time     Tab switch route / fly camera
+Fly with right mouse, WASD, Q/E down/up and Shift to move faster.
+World: 1 shadows, 2 reflections, 3 AO, 4 GI (enable with --rt).
+F1-F5 jump to route segments. P pauses streaming. X evicts detail.
+Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.
+Presented 200 frames with 0 validation errors

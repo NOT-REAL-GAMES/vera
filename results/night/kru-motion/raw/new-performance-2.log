@@ -1,0 +1,8 @@
+sha256 vera-bench=b52917d19cfad44da9be8acfb66e9465ec11f45b55f3e6b0d4ffbcdedd82b391 libvera.so.0=9ab30fcdd55edb600691df5bcd5bfb480c4841841fe7eb9f0eff74de3c1a891f bistro.lights=3667abfc7f596d6afd527396604785cc6503319f1e8b75f33f74623b87b37ea4
+build/vera-bench --scene build/bistro/exterior.vera --lights results/night/bistro.lights --resident --daylight --deferred --compact --width 3440 --height 1440 --scale 33 --temporal 1 --jitter --rt 15 --fixed --restir-di --restir-fast --warmup 120 --frames 600 --eye 14.6121 4.29315 -41.8093 --target 11.4306 3.5987 -32.3543 --dolly -2.5 -1 13 --step 0.008333333333333333 --csv results/night/kru-motion/raw/new-performance-2.csv
+Vera KHR meshlet hit order cap=64 clusters=11770 cutouts=287194
+Vera OMM level=5 triangles=287194 unique=3195 input=1992704 storage=882176
+Vera night profile: shuffle + meshlet hits
+NVIDIA GeForce RTX 4080 driver=2601664768 3440x1440 frames=600 warmup=120 pipeline=deferred scale=33 temporal=1 jitter=1 rt_override=restir-fast full_rate_gi=fast lights=427 restir_di=1 di_reference=0 ser=compute
+Vera compact KHR original=277195264 packed=85406208
+world indexed mask=15 run=1 fps=715.8 cpu50=0.0134 gpu50=1.3401 up50=0.2406 p99=2.2170 p99.9=2.3082 max=2.3082 setup50=0.0053 ray_build50=0.0001 visibility50=0.4621 lighting50=0.6318 glass50=0.0000 delivery50=0.0020 ms misses=0/600 upload_failures=0

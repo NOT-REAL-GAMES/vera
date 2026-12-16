@@ -1,0 +1,4 @@
+52566c01e7adf7c1586a7f8aab14a9dd18f18a5529f6c85f8e9ac7669c719394  build/optim/shuffle+omm+alpha/generated/csNightShuffle.spv
+4631391d95dd66772b9461e0df3cabf28dbcde584e9293505503e36f8a0b9cff  build/optim/shuffle+alpha+hitbase+omm/generated/csNightShuffle.spv
+52566c01e7adf7c1586a7f8aab14a9dd18f18a5529f6c85f8e9ac7669c719394  build/optim/shuffle+alpha+hitlayout+omm/generated/csNightShuffle.spv
+4631391d95dd66772b9461e0df3cabf28dbcde584e9293505503e36f8a0b9cff  build/optim/shuffle+alpha+hitorder+omm/generated/csNightShuffle.spv

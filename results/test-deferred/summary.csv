@@ -1,0 +1,7 @@
+case,environment,frames,misses,p99_ms,p99.9_ms,max_ms,peak_missing,upload_failures,interval_result,case_result
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,0,1200,0,3.050464,3.683744,4.085728,37,0,PASS,FAIL
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,1,1200,1,6.658208,7.781504,8.755712,61,0,PASS,FAIL
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,2,1200,34,10.999136,16.495616,18.961952,71,0,FAIL,FAIL
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,3,1200,7,6.972416,9.631744,9.728,67,0,PASS,FAIL
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,4,1200,0,4.685728,5.363296,5.473856,44,0,PASS,FAIL
+small-d0-gpu0-rt-deferred-compact-3440x1440-100-t0-fixed-n6000-r1,all,6000,42,7.427616,11.618432,18.961952,71,0,PASS,FAIL

@@ -1,0 +1,2 @@
+42c182d71f21dc88bf4b5ee7ccfc16e81e81ca3c7e693900048f4a2d8e1e23fb  build/profiles/small.vera
+0752b8969eb715a6c9f310060b3a38ef819b7ab35bb5fd3f5ec768402b7a1f65  build/route.vera

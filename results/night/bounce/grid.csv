@@ -1,0 +1,2 @@
+lights,cell_metres,x,y,z,cells,nonempty,bytes,mean_nonempty,median_nonempty,p95_nonempty,max_lights
+427,2.00,81,23,78,145314,32728,4149808,5.679,4,18,45

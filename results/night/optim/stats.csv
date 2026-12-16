@@ -1,0 +1,141 @@
+module,metric,value
+"build/optim/barriers/generated/csNightFast1.spv","Register Count",94
+"build/optim/barriers/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/barriers/generated/csNightFast1.spv","Stack Size",0
+"build/optim/barriers/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/barriers/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/counters/generated/csNightFast1.spv","Register Count",96
+"build/optim/counters/generated/csNightFast1.spv","Binary Size",109440
+"build/optim/counters/generated/csNightFast1.spv","Stack Size",0
+"build/optim/counters/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/counters/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/control/generated/csNightFast1.spv","Register Count",94
+"build/optim/control/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/control/generated/csNightFast1.spv","Stack Size",0
+"build/optim/control/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/control/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/materials/generated/csNightFast1.spv","Register Count",94
+"build/optim/materials/generated/csNightFast1.spv","Binary Size",105600
+"build/optim/materials/generated/csNightFast1.spv","Stack Size",0
+"build/optim/materials/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/materials/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/lean+shuffle/generated/csNightShuffle.spv","Register Count",92
+"build/optim/lean+shuffle/generated/csNightShuffle.spv","Binary Size",108672
+"build/optim/lean+shuffle/generated/csNightShuffle.spv","Stack Size",0
+"build/optim/lean+shuffle/generated/csNightShuffle.spv","Local Memory Size",68719476736
+"build/optim/lean+shuffle/generated/csNightShuffle.spv","Shared Memory Size",0
+"build/optim/early/generated/csNightFast1.spv","Register Count",94
+"build/optim/early/generated/csNightFast1.spv","Binary Size",107904
+"build/optim/early/generated/csNightFast1.spv","Stack Size",0
+"build/optim/early/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/early/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/alias+lean+shuffle/generated/csNightShuffle.spv","Register Count",92
+"build/optim/alias+lean+shuffle/generated/csNightShuffle.spv","Binary Size",108288
+"build/optim/alias+lean+shuffle/generated/csNightShuffle.spv","Stack Size",0
+"build/optim/alias+lean+shuffle/generated/csNightShuffle.spv","Local Memory Size",68719476736
+"build/optim/alias+lean+shuffle/generated/csNightShuffle.spv","Shared Memory Size",0
+"build/optim/metadata/generated/csNightFast1.spv","Register Count",94
+"build/optim/metadata/generated/csNightFast1.spv","Binary Size",105856
+"build/optim/metadata/generated/csNightFast1.spv","Stack Size",0
+"build/optim/metadata/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/metadata/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/shuffle/generated/csNightShuffle.spv","Register Count",92
+"build/optim/shuffle/generated/csNightShuffle.spv","Binary Size",108288
+"build/optim/shuffle/generated/csNightShuffle.spv","Stack Size",0
+"build/optim/shuffle/generated/csNightShuffle.spv","Local Memory Size",68719476736
+"build/optim/shuffle/generated/csNightShuffle.spv","Shared Memory Size",0
+"build/optim/zero/generated/csNightFast1.spv","Register Count",94
+"build/optim/zero/generated/csNightFast1.spv","Binary Size",108032
+"build/optim/zero/generated/csNightFast1.spv","Stack Size",0
+"build/optim/zero/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/zero/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/alias/generated/csNightFast1.spv","Register Count",94
+"build/optim/alias/generated/csNightFast1.spv","Binary Size",105728
+"build/optim/alias/generated/csNightFast1.spv","Stack Size",0
+"build/optim/alias/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/alias/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/remap/generated/csNightFast1.spv","Register Count",94
+"build/optim/remap/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/remap/generated/csNightFast1.spv","Stack Size",0
+"build/optim/remap/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/remap/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/lean/generated/csNightFast1.spv","Register Count",94
+"build/optim/lean/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/lean/generated/csNightFast1.spv","Stack Size",0
+"build/optim/lean/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/lean/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/vertex/generated/csNightFast1.spv","Register Count",94
+"build/optim/vertex/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/vertex/generated/csNightFast1.spv","Stack Size",0
+"build/optim/vertex/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/vertex/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/blocked/generated/csNightFast1.spv","Register Count",94
+"build/optim/blocked/generated/csNightFast1.spv","Binary Size",106496
+"build/optim/blocked/generated/csNightFast1.spv","Stack Size",0
+"build/optim/blocked/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/blocked/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/rough+moon+bounce+counters/generated/csNightFast1.spv","Register Count",96
+"build/optim/rough+moon+bounce+counters/generated/csNightFast1.spv","Binary Size",127872
+"build/optim/rough+moon+bounce+counters/generated/csNightFast1.spv","Stack Size",0
+"build/optim/rough+moon+bounce+counters/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/rough+moon+bounce+counters/generated/csNightFast1.spv","Shared Memory Size",3968
+"build/optim/rough+moon+bounce/generated/csNightFast1.spv","Register Count",96
+"build/optim/rough+moon+bounce/generated/csNightFast1.spv","Binary Size",124288
+"build/optim/rough+moon+bounce/generated/csNightFast1.spv","Stack Size",0
+"build/optim/rough+moon+bounce/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/rough+moon+bounce/generated/csNightFast1.spv","Shared Memory Size",3968
+"build/optim/rough/generated/csNightFast1.spv","Register Count",96
+"build/optim/rough/generated/csNightFast1.spv","Binary Size",112640
+"build/optim/rough/generated/csNightFast1.spv","Stack Size",0
+"build/optim/rough/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/rough/generated/csNightFast1.spv","Shared Memory Size",2560
+"build/optim/moon/generated/csNightFast1.spv","Register Count",96
+"build/optim/moon/generated/csNightFast1.spv","Binary Size",117760
+"build/optim/moon/generated/csNightFast1.spv","Stack Size",0
+"build/optim/moon/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/moon/generated/csNightFast1.spv","Shared Memory Size",1792
+"build/optim/lean+shuffle+omm/generated/csNightShuffle.spv","Register Count",92
+"build/optim/lean+shuffle+omm/generated/csNightShuffle.spv","Binary Size",108672
+"build/optim/lean+shuffle+omm/generated/csNightShuffle.spv","Stack Size",0
+"build/optim/lean+shuffle+omm/generated/csNightShuffle.spv","Local Memory Size",68719476736
+"build/optim/lean+shuffle+omm/generated/csNightShuffle.spv","Shared Memory Size",0
+"build/optim/omm+counters/generated/csNightFast1.spv","Register Count",96
+"build/optim/omm+counters/generated/csNightFast1.spv","Binary Size",109440
+"build/optim/omm+counters/generated/csNightFast1.spv","Stack Size",0
+"build/optim/omm+counters/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/omm+counters/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/bounce/generated/csNightFast1.spv","Register Count",96
+"build/optim/bounce/generated/csNightFast1.spv","Binary Size",111616
+"build/optim/bounce/generated/csNightFast1.spv","Stack Size",0
+"build/optim/bounce/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/bounce/generated/csNightFast1.spv","Shared Memory Size",2432
+"build/optim/omm/generated/csNightFast1.spv","Register Count",94
+"build/optim/omm/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/omm/generated/csNightFast1.spv","Stack Size",0
+"build/optim/omm/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/omm/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/lean+shuffle+omm+remap+vertex/generated/csNightShuffle.spv","Register Count",92
+"build/optim/lean+shuffle+omm+remap+vertex/generated/csNightShuffle.spv","Binary Size",108672
+"build/optim/lean+shuffle+omm+remap+vertex/generated/csNightShuffle.spv","Stack Size",0
+"build/optim/lean+shuffle+omm+remap+vertex/generated/csNightShuffle.spv","Local Memory Size",68719476736
+"build/optim/lean+shuffle+omm+remap+vertex/generated/csNightShuffle.spv","Shared Memory Size",0
+"build/optim/alpha/generated/csNightFast1.spv","Register Count",94
+"build/optim/alpha/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/alpha/generated/csNightFast1.spv","Stack Size",0
+"build/optim/alpha/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/alpha/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/prefix/generated/csNightFast1.spv","Register Count",93
+"build/optim/prefix/generated/csNightFast1.spv","Binary Size",108800
+"build/optim/prefix/generated/csNightFast1.spv","Stack Size",0
+"build/optim/prefix/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/prefix/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/dict/generated/csNightFast1.spv","Register Count",93
+"build/optim/dict/generated/csNightFast1.spv","Binary Size",109696
+"build/optim/dict/generated/csNightFast1.spv","Stack Size",0
+"build/optim/dict/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/dict/generated/csNightFast1.spv","Shared Memory Size",1024
+"build/optim/hiz/generated/csNightFast1.spv","Register Count",94
+"build/optim/hiz/generated/csNightFast1.spv","Binary Size",106112
+"build/optim/hiz/generated/csNightFast1.spv","Stack Size",0
+"build/optim/hiz/generated/csNightFast1.spv","Local Memory Size",68719476736
+"build/optim/hiz/generated/csNightFast1.spv","Shared Memory Size",1024

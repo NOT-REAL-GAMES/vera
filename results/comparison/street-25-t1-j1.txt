@@ -1,0 +1,3 @@
+build/vera-bench --gpu 0 --scene build/route.vera --time 12 --eye 0 2 -21 --target 0 2 -8 --width 3440 --height 1440 --warmup 90 --frames 180 --rt 0 --fixed --scale 25 --temporal 1 --image results/comparison/street-25-t1-j1.ppm --csv results/comparison/street-25-t1-j1.csv --jitter
+NVIDIA GeForce RTX 4080 driver=2601664768 3440x1440 frames=180 warmup=90 pipeline=prepass scale=25 temporal=1 jitter=1
+world indexed mask=0 run=1 fps=4366.7 cpu50=0.0130 gpu50=0.2129 up50=0.1188 p99=0.4774 p99.9=0.8313 max=0.8313 setup50=0.0037 ray_build50=0.0001 visibility50=0.0148 lighting50=0.0358 glass50=0.0369 delivery50=0.0021 ms misses=0/180 upload_failures=0

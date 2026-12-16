@@ -1,0 +1,2 @@
+view,window,width,height,x,y,lights,frames,mae,rmse,signed_mean,any_gt2_pct,any_gt4_pct,any_gt8_pct,di_temporal_rms,fast_temporal_rms
+corner,film,512,448,342,494,427,240,0.322634585,0.728466045,0.0351037767,2.29236058,0.376040141,0.0658961705,5.27798128,5.24262913

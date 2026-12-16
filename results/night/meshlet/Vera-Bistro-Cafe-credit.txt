@@ -1,0 +1,10 @@
+Vera — Bistro at night, 3440 × 1440
+
+Rendered in Vera with ReSTIR DI, Fast ReSTIR GI and 427 local lights.
+Scene adapted from Amazon Lumberyard Bistro, Amazon Lumberyard, July 2017.
+ORCA project, https://developer.nvidia.com/orca/amazon-lumberyard-bistro
+Scene license CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+
+The render uses the converted Bistro exterior. Vera flattened the static
+instances, converted units and texture coordinates, processed geometry
+and materials, and added nighttime lighting.

@@ -1,0 +1,159 @@
+#pragma once
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+#if defined(_WIN32)
+#ifdef VERA_BUILD
+#define VERA_API __declspec(dllexport)
+#else
+#define VERA_API __declspec(dllimport)
+#endif
+#else
+#define VERA_API __attribute__((visibility("default")))
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define VERA_ABI_VERSION 1u
+#define VERA_IN_FLIGHT 3u
+typedef struct Vera Vera;
+typedef enum VeraPath {
+    VERA_INDEXED = 0,
+    VERA_MESH = 1,
+    VERA_OBJECTS = 2,
+    VERA_MESH_OBJECTS = 3,
+    VERA_AUTO = 4,
+    VERA_INDIVIDUAL = 5,
+    VERA_INDIRECT = 6
+} VeraPath;
+typedef enum VeraWork { VERA_SINGLE = 0, VERA_PATCHES = 1, VERA_WORLD = 2 } VeraWork;
+typedef enum VeraEffect { VERA_SHADOW = 1, VERA_REFLECTION = 2, VERA_AO = 4, VERA_GI = 8 } VeraEffect;
+typedef enum VeraFlags {
+    VERA_VALIDATE = 1,
+    VERA_ENABLE_RT = 2,
+    VERA_CHECK_IDS = 4,
+    VERA_PRESENT = 8,
+    VERA_ENABLE_OBJECTS = 16,
+    VERA_NO_CULL = 32,
+    VERA_COMPACT = 64,
+    VERA_PREPASS = 128,
+    VERA_DEFERRED = 256,
+    VERA_RESIDENT = 512,  /* pin all finest pages at scene creation */
+    VERA_DAYLIGHT = 1024, /* disable the procedural street lamps */
+    /* Select at most one RT override. Coherent full-rate daylight shares AO and GI by default. */
+    VERA_REFERENCE_RT = 2048,   /* use the full-precision fragment ray path for comparisons */
+    VERA_INDEPENDENT_AO = 4096, /* trace a separate AO ray on the coherent path */
+    VERA_RESTIR_GI = 8192,      /* experimental GI resampling on the coherent path */
+    VERA_RESTIR_FAST = 16384,   /* experimental fast GI resampling on the coherent path */
+    VERA_POINT_LIGHTS = 32768,  /* direct and one-bounce diffuse lighting, full-rate resident deferred RT */
+    VERA_RESTIR_DI = 65536,     /* temporal and spatial resampling of point lights */
+    VERA_DI_REFERENCE = 131072, /* enumerate primary point lights, retain sampled diffuse bounce */
+    /* Optional night experiments (-DVERA_SER=ON). Choose one with POINT_LIGHTS, RESTIR_DI and RESTIR_FAST.
+       RAYGEN is the same two-pass control with no invocation reorder instruction. */
+    VERA_RAYGEN = 1u << 18,
+    VERA_SER_DIRECTION = 1u << 19,
+    VERA_SER_MATERIAL = 1u << 20,
+    VERA_SER_BOUNCE = 1u << 21,
+    VERA_SER_VALIDATION = 1u << 22,
+    VERA_SER_HITS = 1u << 23,
+    VERA_SER_STRATUM = 1u << 24,
+    VERA_SER_SURFACE = 1u << 25
+} VeraFlags;
+typedef struct VeraPointLight {
+    float position[3], radius; /* world units, finite range */
+    float intensity[3];        /* linear RGB radiant intensity */
+} VeraPointLight;
+// Configured path when all four effects run at 100%. Partial frames use fragment lighting.
+typedef enum VeraFullRateGI {
+    VERA_GI_NONE = 0,
+    VERA_GI_FRAGMENT = 1,
+    VERA_GI_SHARED = 2,
+    VERA_GI_INDEPENDENT = 3,
+    VERA_GI_RESTIR = 4,
+    VERA_GI_FAST = 5
+} VeraFullRateGI;
+typedef enum VeraCapabilities {
+    /* meshShader, shaderObject, dynamicRendering, synchronization2, timelineSemaphore,
+       maintenance4 and shaderDemoteToHelperInvocation */
+    VERA_CAP_REQUIRED = 1,
+    VERA_CAP_RT = 2,       /* accelerationStructure,bufferDeviceAddress,rayQuery */
+    VERA_CAP_GEOMETRY = 4, /* primitive ID verification */
+    VERA_CAP_INDIRECT_COUNT = 16,
+    VERA_CAP_MULTIDRAW = 8, /* multiDrawIndirect and drawIndirectFirstInstance */
+    VERA_CAP_SER_NV = 32    /* rayTracingPipeline and rayTracingInvocationReorder (NV) */
+} VeraCapabilities;
+// The callback submits the supplied batch in order before returning, under the host's queue lock.
+typedef VkResult (*VeraSubmit)(void *user, VkQueue queue, const VkSubmitInfo2 *submit);
+typedef struct VeraBackend {
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t family, enabled;
+    VeraSubmit submit; // NULL for an exclusively assigned queue
+    void *user;
+} VeraBackend;
+typedef struct VeraConfig {
+    uint32_t abi_version, width, height, gpu, flags;
+    const VeraBackend *host; // NULL for Vera ownership
+    const char *const *instance_extensions;
+    uint32_t instance_extension_count;
+    const char *scene; // NULL for the two grid workloads
+    uint64_t ram_bytes, vram_bytes;
+    uint32_t scale_percent; // per axis, 33 with performance selects exactly 1/3 rounded
+    uint32_t temporal;      // 0 off, 1 performance, 2 balanced, 3 quality, 4 native filter
+    uint32_t jitter;
+    const char *cache_path;
+} VeraConfig;
+typedef struct VeraFrame {
+    uint32_t work, path, effects, capture;
+    float seconds;
+    uint32_t camera_cut, manual_camera;
+    uint32_t allow_calibration; // opt in to sampling alternative grid paths during idle frames
+    float eye[3], target[3];
+    float budget_ms; // zero selects fixed quality at maximum
+    float minimum[4], maximum[4], priority[4];
+    VkImage destination; // optional transfer destination, same queue family and resolution
+    VkImageLayout initial_layout, final_layout;
+    VkSemaphore wait_binary, signal_binary;
+} VeraFrame;
+typedef struct VeraTicket {
+    uint64_t value;
+    VkSemaphore complete;
+    VkImage image; // internal output retained until this slot is reused
+    VkImageLayout layout;
+} VeraTicket;
+typedef struct VeraMetrics {
+    double gpu_ms, reconstruction_ms, cpu_ms;
+    uint64_t gpu_end_ticks;
+    float rates[4];
+    uint64_t revision, bytes_read, ram_bytes, vram_bytes, ray_bytes;
+    uint32_t missing_pages, environment;
+    uint32_t selected_path, calibration_samples, upload_failures;
+    // Consecutive GPU timestamp intervals. Setup includes culling, shadow maps and cube probes.
+    double visibility_ms, lighting_ms, glass_ms, setup_ms, ray_build_ms, delivery_ms;
+} VeraMetrics;
+VERA_API VeraConfig vera_default_config(void);
+VERA_API VeraFrame vera_default_frame(void);
+VERA_API Vera *vera_create(const VeraConfig *);
+VERA_API void vera_destroy(Vera *);
+VERA_API const char *vera_error(void); // thread local
+VERA_API VeraBackend vera_backend(Vera *);
+VERA_API VeraFullRateGI vera_full_rate_gi(Vera *);
+// Copies up to 65535 lights. Replace between frames to invalidate lighting and color history.
+VERA_API int vera_set_point_lights(Vera *, const VeraPointLight *, uint32_t count);
+// Toggle between the two prebuilt estimators on a VERA_RESTIR_DI renderer.
+VERA_API int vera_set_restir_di(Vera *, uint32_t enabled);
+VERA_API uint32_t vera_validation_errors(Vera *);
+VERA_API int vera_render(Vera *, const VeraFrame *, VeraTicket *);
+// Optional input-sized RGBA16F or RGBA32F sampled view in SHADER_READ_ONLY_OPTIMAL.
+// XY = previous minus current unjittered UV, Z = previous Vulkan depth, W = 1 on
+// moving surfaces, 0 for camera reprojection, negative for newly visible surfaces.
+// Synchronize before compute (wait_binary is honored) and retain until ticket completion.
+VERA_API int vera_render_with_motion(Vera *, const VeraFrame *, VkImageView motion, VeraTicket *);
+VERA_API int vera_wait(Vera *, uint64_t value, VeraMetrics *);
+// Reads the captured frame into width*height 32-bit words. Call before its slot is reused.
+VERA_API int vera_read(Vera *, uint64_t value, uint32_t *pixels, float *depth, uint64_t count);
+VERA_API int vera_stream_control(Vera *, uint32_t paused, uint32_t evict);
+#ifdef __cplusplus
+}
+#endif

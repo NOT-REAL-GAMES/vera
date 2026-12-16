@@ -1,0 +1,82 @@
+# Interactive viewer
+
+Build the viewer with SDL3 and the sample route. Run from the repository root.
+
+```sh
+cmake --build build --target vera-viewer vera_route
+build/vera-viewer --scene build/route.vera
+build/vera-viewer --scene build/route.vera --eye 0 2 6 --target 0 2 -1 --daylight --resident
+build/vera-viewer --scene build/route.vera --rt 15 --budget 8.333 --scale 50 --preset balanced --jitter
+build/vera-viewer --patches
+```
+
+By default the window is 1280 × 720. Use `--gpu N` to select an adapter, `--width N --height N` to choose the initial window size, `--start 12` to begin at 12 seconds and `--fly` to start from the current route position in manual mode. `--frames 8 --validate` runs a short presentation test on systems with the Khronos validation layer. Use the offscreen benchmark for uncapped performance results.
+
+Use `--eye X Y Z --target X Y Z` together to start in fly mode at a benchmark pose. Both positions use world coordinates with Y up. The target is a point distinct from the eye. The scene clock keeps running until you press Space. For imported scenes, `--daylight` omits the sample route's procedural lamps and selects the outdoor sun, sky and exposure. Use `--compact` for compacted indirect cluster draws on compatible hardware. Use `--resident` to load the full detail level at startup and hold it in memory. This mode requires enough RAM and VRAM for the scene and disables the P and X streaming controls.
+
+For [Bistro at night](bistro.md#night-lighting), run `./vera-viewer --scene bistro/exterior.vera --rt --night` from `build/`. The viewer reads `night.lights` beside the scene unless you pass `--lights FILE`. The preset enables resident deferred rendering, compact indirect draws, all four ray effects at full rate, ReSTIR DI and Fast ReSTIR GI. Bistro opens at the café at 3440 × 1440 with native temporal filtering and jitter. Explicit dimensions, preset and camera settings take precedence. The [Linux RTX 4080 profile](experiments.md) also enables automatic BLAS compaction on eligible scenes.
+
+For manual configuration, use `--lights FILE --resident --deferred --rt 15` and optionally add `--restir-di` or `--restir-fast`. Point lights require the coherent compute path and a fixed full ray budget. **R** and **1–4** remain disabled while point lights are active. See [nighttime captures and timings](../results/night/README.md).
+
+## Presentation and V-Sync
+
+From `build/`, try `./vera-viewer --scene bistro/exterior.vera --rt --night --preset balanced --no-vsync`. The viewer lists the available modes for the current SDL window, reports any fallback and shows the active Vulkan presentation mode next to the FPS counter. It checks support again when rebuilding the swapchain.
+
+| Option | Preference, in order | Behavior |
+| --- | --- | --- |
+| Default, `--present auto` or `--present mailbox` | Mailbox, FIFO | Mailbox can replace a pending frame with a newer one and display at refresh without tearing. |
+| `--no-vsync` or `--present immediate` | Immediate, mailbox, FIFO | Immediate requests presentation without waiting for vertical blank and can tear. |
+| `--vsync` or `--present fifo` | FIFO | Queues frames in order at display refresh. This was the previous viewer default. |
+
+The title shows the rate of successful presentation submissions. The closing log averages that rate over active rendering time, including initial frames. Some submitted frames may be replaced before scanout. A compositor or driver can still limit presentation, especially in a window. A 240 Hz display refreshes once every 4.17 ms, so FIFO can hold the viewer near 240 FPS even when GPU work takes only 1.35 ms. Use `vera-bench` to isolate renderer throughput from presentation.
+
+## Comparing KRU presets
+
+From `build/`, run one command at a time. The first four use the same nighttime café pose, 3440 × 1440 output, jitter and full RT at the chosen input resolution. The final command bypasses KRU for an unfiltered native reference.
+
+```sh
+./vera-viewer --scene bistro/exterior.vera --rt --night --preset native
+./vera-viewer --scene bistro/exterior.vera --rt --night --preset quality
+./vera-viewer --scene bistro/exterior.vera --rt --night --preset balanced
+./vera-viewer --scene bistro/exterior.vera --rt --night --preset performance
+./vera-viewer --scene bistro/exterior.vera --rt --night --preset off
+```
+
+Native AA uses full resolution. Quality, Balanced and Performance use 75%, 50% and one third per axis. `fast` is an alias for Performance. An explicit `--scale` overrides the preset scale. Native AA and Off require 100%, and Off rejects `--jitter`. Outside `--night`, add `--jitter` for subpixel sampling or omit it for fixed sampling. For the same café in daylight, run the following from `build/`.
+
+```sh
+./vera-viewer --scene bistro/exterior.vera --rt --daylight --resident --deferred --compact \
+  --width 3440 --height 1440 --eye -12 3.7 5 --target -2.2 3.5 -1.3 --preset quality --jitter
+```
+
+To inspect the [Balanced and Performance motion update](../results/night/kru-motion/README.md), strafe past the café with **A** and **D** and watch the window frames and light strings. The [original night comparison](../results/night/kru/README.md) covers all four presets. The [hedge correction](../results/night/hedge/README.md) is baked into the exterior pack. Use the updated pack when comparing foliage. See [KRU reconstruction](reconstruction.md) for exact scales, pass budgets and replay commands.
+
+## Controls
+
+| Control | Action |
+| --- | --- |
+| Escape | Quit |
+| R | Disable and restore the selected ray effects when started with `--rt` |
+| Space | Pause the route and scene clock |
+| Tab | Switch between the route and manual camera in a world, or one grid mesh and 1,000 patches |
+| Right mouse drag | Enter manual mode and look around |
+| W, A, S, D | Fly forward, strafe left, move backward and strafe right |
+| Q, E, Left Shift | Move down, move up, speed up |
+| F1 through F5 | Jump to a route segment and reset history |
+| F6 | Print camera coordinates and timing arguments for a matching bench run |
+| F7 | Toggle direct-light reuse with `--night` or `--restir-di` |
+| P, X | Pause or resume detail streaming, evict fine detail |
+| 1 through 4 in a world | Toggle shadows, reflections, ambient occlusion or global illumination when ray tracing is enabled |
+| 1 through 4 on the grid | Select indexed draws, mesh shaders, shader objects with indexed draws, or shader objects with mesh shaders |
+
+Pass `--rt 0` to initialize ray queries with all four effects off. A mask from 1 to 15 enables the corresponding bits. The `--night` preset implies `--rt 15`. Otherwise omitting `--rt` avoids ray tracing setup. In world mode the title shows the ray mask in hexadecimal, the last measured GPU time and the number of missing pages. [Reconstruction options](reconstruction.md) apply to world mode.
+
+For [Bistro](bistro.md#compare-full-rate-ray-schedulers), run `tools/bistro_view.sh rt corner` to use the shared AO and GI ray on eligible hardware. Append `--restir-fast` for one reservoir per 2 × 2 block, `--restir-gi` for one per pixel or `--independent-ao` for a separate occlusion ray. When all four effects are at full rate, the title shows the configured path after the mask. If ReSTIR cannot fit, look for `shared` or `fragment` there.
+
+The application owns its window, surface and swapchain. It obtains the Vulkan device from Vera, asks Vera to blit into the acquired image and presents after the per-image semaphore signals. A separate acquisition semaphore belongs to each frame slot. Resizing rebuilds the renderer and its history, so a resize can briefly interrupt drawing.
+
+### Profiling a slow view
+
+The default scene path tests depth and alpha coverage before lighting. Use `--forward` to compare the original single pass or `--deferred` to shade from triangle IDs. The title displays the most recent whole GPU frame time including output to the swapchain. Visibility, shading and glass costs use consecutive GPU timestamps in milliseconds. The forward path combines visibility and shading. The split times omit setup, ray builds, optional reconstruction and delivery. Presentation pacing affects FPS.
+
+Press F6 in fly mode. Append the printed arguments to `build/vera-bench --scene build/route.vera --fixed`. Use the same pack, size and mode. Match the [scale, temporal mode and jitter](reconstruction.md) separately, for example `--scale 75 --temporal 3 --jitter` for nighttime Quality. The replay holds the pose and scene time fixed. The sequence of stochastic samples starts from the benchmark warmup. Offscreen measurements exclude the window system. Run `python3 tools/foliage.py` to compare overlapping leaf cards against a street view with each rendering path and mask 0 or 15.

@@ -1,0 +1,153 @@
+--- shaders/coherent.slang
++++ shaders/coherent.slang
+@@ -8,7 +8,7 @@
+ 
+ [[vk::binding(17,0)]] RWTexture2D<unorm float4> targetColor;
+ 
+-#if VERA_RESTIR_GI || VERA_POINT_LIGHTS
++#if VERA_POINT_LIGHTS
+ // Visibility needs only the first accepted blocker. Specialize the query
+ // flags and avoid materializing a closest-hit payload, even for cutouts.
+ bool occludedGI(float3 origin, float3 dir, float limit) {
+@@ -130,7 +130,7 @@
+     float3 lit = direct(s,v,sunDirection())*sunlight();
+     float3 emission = s.emission_color*s.emission_luminance;
+     if (dot(n,sunDirection())>0)
+-#if VERA_RESTIR_FAST || VERA_POINT_LIGHTS
++#if VERA_POINT_LIGHTS
+         if (occludedGI(origin,sunDirection(),500))
+ #else
+         if (traceScene(origin,sunDirection(),500,true,seed).distance>=0)
+--- shaders/restir.slang
++++ shaders/restir.slang
+@@ -1,8 +1,8 @@
+ // Fused spatiotemporal reservoir resampling for one diffuse bounce.
+ // Sources are immutable during a dispatch. Each record has exactly one writer,
+ // including sky pixels and odd image edges. No subgroup assumptions.
+-#ifndef VERA_GI_VISIBILITY_LIMIT
+-#define VERA_GI_VISIBILITY_LIMIT 0
++#ifndef VERA_RESTIR_FAST
++#define VERA_RESTIR_FAST 0
+ #endif
+ struct PackedGI {
+     uint4 surface; // linear clip W, primary normal, direction, hit distance
+@@ -47,7 +47,6 @@
+     uint age;
+ };
+ struct GIReservoir {
+-    float3 selected;
+     GIPath path;
+     float weightSum;
+     uint count;
+@@ -65,8 +64,8 @@
+ float3 contribution(GIPath path, Receiver receiver) {
+     return displayColor(receiver.base + receiver.diffuse * (aoFactor(path.distance)*path.incoming)) - receiver.color;
+ }
+-float importance(float3 response) {
+-    return max(1e-5,dot(response,float3(0.2126,0.7152,0.0722)));
++float importance(GIPath path, Receiver receiver) {
++    return max(1e-5,dot(contribution(path,receiver),float3(0.2126,0.7152,0.0722)));
+ }
+ void reuseGI(inout GIReservoir r, int2 source, float expectedDepth, float3 world,
+              float3 normal, uint seed, Receiver receiver) {
+@@ -113,14 +112,10 @@
+     // The proposal cosine cancels for a fresh sample. When shifting an old
+     // path, restore the receiver cosine ratio and the solid-angle Jacobian.
+     // Treat each valid source reservoir as one proposal to limit feedback.
+-    float3 response = contribution(path,receiver);
+-    float weight = importance(response)*asfloat(h.sampleData.w)*ratio;
++    float weight = importance(path,receiver)*asfloat(h.sampleData.w)*ratio;
+     r.weightSum += weight;
+     r.count++;
+-    if (random(seed)*r.weightSum < weight) {
+-        r.path = path;
+-        r.selected = response;
+-    }
++    if (random(seed)*r.weightSum < weight) r.path = path;
+ }
+ 
+ float3 resampleGI(uint2 pixel, float3 world, float3 origin, float3 normal,
+@@ -129,8 +124,7 @@
+     Receiver receiver = {base,displayColor(base),diffuse,material};
+     uint geometric = hit.distance < 0 ? 0u : attributes[hit.primitive].normals.w;
+     GIPath fresh = {direction,hit.distance,geometric,incoming,0};
+-    float3 baseline = contribution(fresh,receiver);
+-    GIReservoir r = {baseline,fresh,importance(baseline),1};
++    GIReservoir r = {fresh,importance(fresh,receiver),1};
+     uint rng = hash32(seed ^ (camera.controls.y*0x9e3779b9u));
+     if (scene.reuse.x != 0) {
+         float4 clip = mul(scene.previousJitteredVP,float4(world,1));
+@@ -153,39 +147,27 @@
+ #endif
+         }
+     }
+-    float scale = r.weightSum/(float(r.count)*importance(r.selected));
+-    // Test the worst possible change in displayed RGB before quantization.
+-    // Every path written to a GI reservoir must pass full visibility. The
+-    // shortcut is limited to non-writers, so it cannot poison path history.
+-    float3 result = receiver.color + lerp(baseline,r.selected*scale,0.65);
+-    bool writer = writesGI(pixel);
+-    float3 fallback = receiver.color + baseline;
+-    float3 impact = abs(result-fallback);
+-    bool validate = r.path.age != 0;
+-#if VERA_RESTIR_FAST && VERA_GI_VISIBILITY_LIMIT > 0
+-    validate = validate && (writer || max(impact.x,max(impact.y,impact.z)) > VERA_GI_VISIBILITY_LIMIT/255.0);
+-#endif
+-    float end = r.path.distance;
+-    float limit = end < 0 ? 250 : end-max(0.002,end*0.0002);
+-    if (validate) {
+-        if (occludedGI(origin,r.path.dir,limit)) {
++    if (r.path.age != 0) {
++        // At most one additional alpha-aware visibility query. Stop short of
++        // the endpoint to avoid self-occlusion from direction quantization.
++        float end = r.path.distance;
++        float limit = end < 0 ? 250 : end-max(0.002,end*0.0002);
++        if (traceScene(origin,r.path.dir,limit,true,seed).distance >= 0) {
+             r.path = fresh;
+-            result = fallback;
+-            scale = 1;
++            r.weightSum = importance(fresh,receiver);
+             r.count = 1;
+         }
+     }
+-    // Pack only the elected sample. The 35% fresh estimate affects the
+-    // displayed response and is never fed back as a path.
+-    [branch] if (writer) {
+-        float depth = mul(camera.viewProjection,float4(world,1)).w;
+-        PackedGI record;
+-        record.surface = uint4(asuint(depth),packDirection(normal),packDirection(r.path.dir),
+-                               asuint(r.path.distance));
+-        uint metadata = (r.count<<16u) | (r.path.age<<18u) | (material<<20u);
+-        record.sampleData = uint4(r.path.hitNormal,packRadiance(r.path.incoming.rg),
+-                                  packRadiance(float2(r.path.incoming.b,0)) | metadata,asuint(scale));
+-        nextGI[giIndex(pixel)] = record;
+-    }
+-    return result;
++    float scale = r.weightSum/(float(r.count)*importance(r.path,receiver));
++    float depth = mul(camera.viewProjection,float4(world,1)).w;
++    PackedGI record;
++    record.surface = uint4(asuint(depth),packDirection(normal),packDirection(r.path.dir),
++                           asuint(r.path.distance));
++    uint metadata = (r.count<<16u) | (r.path.age<<18u) | (material<<20u);
++    record.sampleData = uint4(r.path.hitNormal,packRadiance(r.path.incoming.rg),
++                              packRadiance(float2(r.path.incoming.b,0)) | metadata,asuint(scale));
++    if (writesGI(pixel)) nextGI[giIndex(pixel)] = record;
++    // Retain a direct estimate from the fresh sample to stabilize chroma.
++    // Only the selected path and its RIS weight enter the next frame.
++    return receiver.color + lerp(contribution(fresh,receiver),contribution(r.path,receiver)*scale,0.65);
+ }
+--- shaders/lighting.slang
++++ shaders/lighting.slang
+@@ -132,7 +132,11 @@
+         // The instance custom index stores the triangle stride per geometry.
+         uint prim = q.CandidateGeometryIndex() * q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+ #if VERA_COMPACT_HITS
+-        if (!compactCoverage(prim,q.CandidateTriangleBarycentrics())) continue;
++        uint4 rec = attributes[prim].prefix;
++        if ((rec.w & cutoutBit) != 0) {
++            float2 uv = recordUV(rec,q.CandidateTriangleBarycentrics());
++            if (sampleBaseArray(rec.w & materialMask,uv).a < 0.5) continue;
++        }
+ #else
+ #if VERA_TEXTURE_ARRAY
+         HitRecord rec = attributes[prim];

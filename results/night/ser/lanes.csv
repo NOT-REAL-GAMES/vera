@@ -1,0 +1,9 @@
+view,mode,invocations,mixed_origin_pct,active_before,matching_before,uniform_pct_before,active_after,matching_after,uniform_pct_after
+corner,raygen,4863721,0.0,31.988,20.872,15.488,31.988,20.872,15.488
+corner,direction,4863721,97.438,31.988,11.866,1.628,32.0,31.613,97.305
+corner,material,4863721,99.859,31.988,6.829,0.019,31.999,31.508,95.672
+corner,bounce,2356758,99.963,18.093,3.022,0.062,31.965,30.246,85.041
+corner,validation,4863721,92.353,31.988,26.522,7.241,31.999,31.944,99.316
+corner,hits,4863721,84.362,31.988,20.872,15.488,32.0,31.895,99.176
+corner,stratum,4863721,98.89,31.988,7.997,0.0,32.0,31.731,98.872
+corner,surface,4863721,81.456,31.988,24.456,18.529,31.999,31.951,99.593

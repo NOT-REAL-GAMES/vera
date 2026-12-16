@@ -1,0 +1,4 @@
+view,mode,fps_first,fps_reverse,mean_fps,p99_ms,pct_le_5ms,pct_le_8.333ms,gpu_median_ms,lighting_median_ms,vram_bytes,frames,mae_rgb8,rmse_rgb8,any_gt2_pct,max_rgb8,vs_raygen_mae,vs_raygen_rmse,vs_raygen_any_gt2_pct,vs_raygen_max
+canopy,compute,159.1,159.0,159.05,8.193984,0.0,99.35,5.888288,5.143424,2040547512,2000,0,0,0,0,0.1519736,0.4385686,0.2912024,89
+canopy,raygen,144.6,144.8,144.7,8.675584,0.0,97.25,6.563264,5.785536,2099990807,2000,0.1519736,0.4385686,0.2912024,89,0.0,0.0,0.0,0
+canopy,surface,145.6,142.5,144.05,9.028608,0.0,93.1,6.530416,5.726208,2099990807,2000,0.151974,0.4383199,0.2913639,89,0.0408606,0.2152134,0.0422723,31

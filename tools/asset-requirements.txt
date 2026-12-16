@@ -1,0 +1,5 @@
+# Conversion only. The small procedural route has no Python dependencies.
+numpy>=1.26
+Pillow>=10
+usd-core>=24.8
+MaterialX>=1.39

@@ -1,0 +1,24 @@
+/build*/
+/.deps/
+/vera-source-*.tar.gz
+*.ppm
+*.rgba
+*.vera
+*.spv
+__pycache__/
+.venv/
+.vera-cache/
+.env
+.env.*
+!.env.example
+
+# Preserve benchmark sources and measurements. Keep bulky captures and
+# machine-specific diagnostics local, with two representative stills.
+/results/**/*.png
+/results/**/*.mp4
+/results/**/*.log
+/results/validation*.txt
+/results/windows-build.txt
+!/results/night/meshlet/Vera-Bistro-Cafe-3440x1440.png
+!/results/night/kru-motion/motion.png
+!/results/night/kru-motion/**/*.log

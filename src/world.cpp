@@ -1,0 +1,1450 @@
+#include "world.hpp"
+#include "cull.hpp"
+#include "atlas.hpp"
+#include "rays.hpp"
+#include "ser.hpp"
+#ifdef VERA_BUILD_SER
+#include "csSerDI.hpp"
+#include "rgNight0.hpp"
+#include "rgNight0HDR.hpp"
+#include "rgNight1.hpp"
+#include "rgNight1HDR.hpp"
+#include "rgNight2.hpp"
+#include "rgNight2HDR.hpp"
+#include "rgNight3.hpp"
+#include "rgNight3HDR.hpp"
+#include "rgNight4.hpp"
+#include "rgNight4HDR.hpp"
+#include "rgNight5.hpp"
+#include "rgNight5HDR.hpp"
+#include "rgNight6.hpp"
+#include "rgNight6HDR.hpp"
+#include "rgNight7.hpp"
+#include "rgNight7HDR.hpp"
+#endif
+#include "reconstruct.hpp"
+#include "vsMain.hpp"
+#include "vsShadow.hpp"
+#include "vsAtlas.hpp"
+#include "fsProbe.hpp"
+#include "fsIndirect.hpp"
+#include "fsMain.hpp"
+#include "fsDepth.hpp"
+#include "vsFull.hpp"
+#include "vsVisibility.hpp"
+#include "fsVisibility.hpp"
+#if VERA_OPT_ALPHA
+#include "fsFilteredVisibility.hpp"
+#endif
+#include "fsDeferred.hpp"
+#include "fsDeferredRT.hpp"
+#include "fsDayRT.hpp"
+#include "fsArrayRT.hpp"
+#include "fsArrayAdaptive.hpp"
+#include "fsCompactAdaptive.hpp"
+#include "csFull.hpp"
+#include "csFullHDR.hpp"
+#include "light_grid.hpp"
+#include "csNight0.hpp"
+#include "csNight0HDR.hpp"
+#include "csNight1.hpp"
+#include "csNight1HDR.hpp"
+#include "csNight2.hpp"
+#include "csNight2HDR.hpp"
+#include "csNightFast0.hpp"
+#include "csNightFast0HDR.hpp"
+#include "csNightFast1.hpp"
+#include "csNightFast1HDR.hpp"
+#if VERA_OPT_SHUFFLE
+#include "csNightShuffle.hpp"
+#include "csNightShuffleHDR.hpp"
+#if VERA_AUTO_NIGHT
+#include "csNightShuffleHit.hpp"
+#include "csNightShuffleHitHDR.hpp"
+#include <cstdlib>
+#endif
+#endif
+#include "csIndependent.hpp"
+#include "csIndependentHDR.hpp"
+#include "csRestir.hpp"
+#include "csRestirHDR.hpp"
+#include "csRestirFast.hpp"
+#include "csRestirFastHDR.hpp"
+#include "hit_cache.hpp"
+#include "geometry_cache.hpp"
+#include "texture_array.hpp"
+#include "fsGlass.hpp"
+#include "fsShadow.hpp"
+#include "fsMainRT.hpp"
+#include "fsGlassRT.hpp"
+#include "reconstructCS.hpp"
+#include "cullCS.hpp"
+#include <vera/assets.hpp>
+#include <glm/glm.hpp>
+#include <glm/ext.hpp>
+#include <future>
+#include <bit>
+#include <thread>
+namespace vera {
+namespace {
+using glm::mat4;
+using glm::vec3;
+using glm::vec4;
+constexpr VkImageLayout sample = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+constexpr VkImageLayout colorAttachment = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+constexpr VkImageLayout depthAttachment = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+constexpr auto stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+constexpr VkExtent2D probeSize{128, 128};
+constexpr VkExtent2D shadowSize{2048, 2048};
+struct Camera {
+    mat4 vp;
+    vec4 eye;
+    glm::uvec4 settings;
+    vec4 rates, extras;
+};
+static_assert(sizeof(Camera) == 128);
+struct Uniform {
+    mat4 shadow;
+    vec4 probe;
+    mat4 inverseVP;
+    vec4 indirect;
+    mat4 previousJitteredVP, previousScreenToWorld;
+    glm::uvec4 reuse;
+};
+static_assert(offsetof(Uniform, previousJitteredVP) == 160 && sizeof(Uniform) == 304);
+struct Reservoirs {
+    Buffer buffers[2];
+    mat4 previousVP{1}, screenToWorld{1};
+    bool valid = false;
+    uint64_t bytes() const { return buffers[0].size * 2; }
+};
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+constexpr uint32_t coverageBuffers = 1;
+#else
+constexpr uint32_t coverageBuffers = 0;
+#endif
+struct Batch {
+    std::shared_ptr<const assets::Scene> scene;
+    AtlasClusters atlasData;
+    Buffer vb, ib, materials, glassIB;
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+    Buffer coverage;
+#endif
+#if VERA_OPT_VERTEX
+    std::unique_ptr<Buffer> visibilityVB;
+#endif
+    std::unique_ptr<Buffer> hitRecords;
+    std::unique_ptr<Buffer> texture;
+    std::unique_ptr<Rays> rays;
+    std::unique_ptr<Culler> cull;
+    bool pending = true, simple = false, compactHits = false, meshletHits = false;
+    size_t bytes() const {
+        size_t result = vb.size + glassIB.size + ib.size + materials.size + texture->size +
+                        (cull ? cull->allocatedBytes() : 0);
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+        result += coverage.size;
+#endif
+#if VERA_OPT_VERTEX
+        result += visibilityVB ? visibilityVB->size : 0;
+#endif
+        return result;
+    }
+    Batch(Context &c, std::shared_ptr<const assets::Scene> src, bool rt, bool skipCulling, bool compact,
+          bool primitiveBase, std::unique_ptr<Buffer> reuse, uint64_t maxTexture,
+          std::unique_ptr<TextureArray> *cache, uint64_t cacheBudget, bool coherent, bool geometricNormals,
+          VkExtent2D depthExtent)
+        : scene(std::move(src)), texture(std::move(reuse)) {
+        auto &s = *scene;
+        require(!s.vertices.empty() && !s.indices.empty() && !s.materials.empty(), "empty asset");
+        auto ordered = rt ? Rays::partition(s) : std::vector<uint32_t>{};
+        const auto &indices = ordered.empty() ? s.indices : ordered;
+        atlasData = AtlasClusters(s, indices);
+        // Specialize only when all optional lobes and live programs are absent.
+        simple = std::all_of(s.materials.begin(), s.materials.end(), [](const auto &m) {
+            using M = assets::Material;
+            auto v = m.values;
+            return v[M::graph_block] <= 0 && v[M::transmission_weight] == 0 && v[M::coat_weight] == 0 &&
+                   v[M::fuzz_weight] == 0 && v[M::thin_film_weight] == 0 && v[M::subsurface_weight] == 0;
+        });
+        auto fill = [&](Buffer &dst, auto &values, VkBufferUsageFlags flags) {
+            size_t bytes = sizeof(values[0]) * values.size();
+            require(bytes <= c.props.limits.maxStorageBufferRange,
+                    "scene batch exceeds supported storage buffer range");
+            dst.init(c, bytes, flags | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, values.data());
+        };
+        VkBufferUsageFlags build =
+            rt ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+               : 0;
+        // CPU metadata always uses the source indices. The uploaded vertex
+        // permutation is paired with an inverse index remap for every draw.
+#if VERA_OPT_REMAP || VERA_OPT_VERTEX
+        std::vector<uint32_t> mapping;
+#endif
+#if VERA_OPT_REMAP
+        if (cache && coherent && simple) {
+            mapping = firstUseMap(s.vertices.size(), indices);
+            auto vbBytes = s.vertices.size() * sizeof(assets::Vertex);
+            auto ibBytes = indices.size() * sizeof(uint32_t);
+            require(std::max(vbBytes, ibBytes) <= c.props.limits.maxStorageBufferRange,
+                    "remapped batch exceeds storage buffer range");
+            vb.init(c, vbBytes,
+                    build | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            ib.init(c, ibBytes,
+                    build | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            for (size_t i = 0; i < s.vertices.size(); ++i)
+                static_cast<assets::Vertex *>(vb.mapped)[mapping[i]] = s.vertices[i];
+            std::transform(indices.begin(), indices.end(), static_cast<uint32_t *>(ib.mapped),
+                           [&](uint32_t id) { return mapping[id]; });
+        } else
+#endif
+        {
+            fill(vb, s.vertices, build | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            fill(ib, indices, build | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        }
+        fill(materials, s.materials, 0);
+        std::vector<uint32_t> panes;
+        for (size_t i = 0; i < s.indices.size(); i += 3) {
+            auto &m = s.materials[s.vertices[s.indices[i]].material].values;
+            if (m[13] > 0 && m[5] < 1)
+                panes.insert(panes.end(), s.indices.begin() + i, s.indices.begin() + i + 3);
+        }
+        if (!panes.empty())
+            glassIB.init(c, panes.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, panes.data());
+        // A batch keeps its texture storage until its last timeline ticket completes.
+        // Recycle at most one mapped allocation. Allocating and mapping hundreds of
+        // MiB for every new snapshot otherwise stalls concurrent queue submissions.
+        uint64_t required = std::max<uint64_t>(sizeof(uint32_t), s.texels.size() * sizeof(uint32_t));
+        uint64_t limit = std::min<uint64_t>(maxTexture, c.props.limits.maxStorageBufferRange);
+        require(required <= limit, "texture cache exceeds storage or residency limit");
+        if (!texture || texture->size < required || texture->size > limit) {
+            texture = std::make_unique<Buffer>();
+            uint64_t capacity = std::min(std::bit_ceil(required), limit);
+            texture->init(c, capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        }
+        if (s.texels.empty())
+            *static_cast<uint32_t *>(texture->mapped) = ~0u;
+        else
+            std::memcpy(texture->mapped, s.texels.data(), required);
+        if (rt)
+            rays = std::make_unique<Rays>(c.physical, c.device, vb.buffer, uint32_t(s.vertices.size()),
+                                          ib.buffer, uint32_t(indices.size()), &s, indices,
+                                          c.opacityMicromap && cache && simple && coherent,
+                                          c.nightProfile && cache && simple && coherent);
+        if (!skipCulling && (c.enabled & VERA_CAP_MULTIDRAW))
+            cull = std::make_unique<Culler>(c.physical, c.device, spv::cullCS, s.vertices, indices,
+                                            compact && (c.enabled & VERA_CAP_INDIRECT_COUNT), primitiveBase,
+                                            cache && coherent && simple ? depthExtent : VkExtent2D{});
+        if (cache && simple)
+            createCache(c, indices, *cache, cacheBudget, coherent, geometricNormals);
+#if VERA_OPT_VERTEX
+        if (compactHits) {
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(c.physical, VK_FORMAT_R16G16_SFLOAT, &props);
+            const auto size = s.vertices.size() * sizeof(VisibilityVertex);
+            if ((props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
+                bytes() + size + hitRecords->size + (*cache)->bytes <= cacheBudget) {
+                try {
+                    visibilityVB = std::make_unique<Buffer>();
+                    visibilityVB->init(c, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                    auto *dst = static_cast<VisibilityVertex *>(visibilityVB->mapped);
+                    for (size_t i = 0; i < s.vertices.size(); ++i)
+                        dst[mapping.empty() ? i : mapping[i]] = VisibilityVertex::encode(s.vertices[i]);
+                } catch (const std::runtime_error &) {
+                    visibilityVB.reset();
+                }
+            }
+        }
+#endif
+    }
+    void createCache(Context &c, std::span<const uint32_t> indices, std::unique_ptr<TextureArray> &cache,
+                     uint64_t budget, bool coherent, bool geometricNormals) {
+        struct Record {
+            float uv[3][2], normal[3][3];
+            uint32_t material;
+        };
+        static_assert(sizeof(Record) == 64);
+        const auto tags = coherent ? CompactHit::tags(*scene) : std::vector<uint32_t>{};
+        const uint64_t size = indices.size() / 3 * (tags.empty() ? sizeof(Record) : sizeof(CompactHit));
+        if (c.props.limits.maxPerStageDescriptorStorageBuffers < 5 + coverageBuffers ||
+            c.props.limits.maxDescriptorSetStorageBuffers < 5 + coverageBuffers ||
+            bytes() + size + 16 * coverageBuffers >= budget || size > c.props.limits.maxStorageBufferRange)
+            return;
+        cache = TextureArray::create(c, *scene, budget - bytes() - size - 16 * coverageBuffers);
+        if (!cache)
+            return;
+        // Each secondary hit can fetch one contiguous record instead of the
+        // index triplet and three scattered vertices. Preserve full float UVs.
+        try {
+            hitRecords = std::make_unique<Buffer>();
+            hitRecords->init(c, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        } catch (const std::runtime_error &) {
+            // The packed mesh and texture buffers are always sufficient.
+            hitRecords.reset();
+            cache.reset();
+            return;
+        }
+        if (!tags.empty()) {
+            compactHits = true;
+#if VERA_OPT_CLASLOCAL || VERA_OPT_HITORDER
+            // Put secondary attributes directly in meshlet order. The rasterizer keeps
+            // the source IB and primitive IDs, including its original draw order.
+            auto order = rays->takeClusterOrder();
+            meshletHits = !order.empty();
+            require(!meshletHits || order.size() * 3 == indices.size(), "incomplete cluster hit order");
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+            // Coverage experiments also consume the remapped triangles.
+            std::vector<uint32_t> reordered;
+            if (meshletHits) {
+                reordered.resize(indices.size());
+                for (size_t i = 0; i < order.size(); ++i)
+                    std::copy_n(indices.data() + 3ull * order[i], 3, reordered.data() + i * 3);
+                indices = reordered;
+                order.clear();
+            }
+#endif
+#else
+            std::span<const uint32_t> order;
+#endif
+            CompactHit::fill(static_cast<CompactHit *>(hitRecords->mapped), *scene, indices, tags,
+                             geometricNormals, order);
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+#if VERA_OPT_DICT
+            constexpr bool dictionary = true;
+#else
+            constexpr bool dictionary = false;
+#endif
+            const auto available = std::min<uint64_t>(c.props.limits.maxStorageBufferRange,
+                                                      budget - bytes() - size - cache->bytes);
+            auto table = CoverageCache::build(*scene, indices, tags, dictionary, available);
+            if (table.empty())
+                table.resize(4, 0); // select the original hit records
+            coverage.init(c, table.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, table.data());
+#endif
+            return;
+        }
+        auto *dst = static_cast<Record *>(hitRecords->mapped);
+        for (size_t i = 0; i < indices.size(); i += 3) {
+            Record value{};
+            for (unsigned j = 0; j < 3; ++j) {
+                const auto &v = scene->vertices[indices[i + j]];
+                std::memcpy(value.uv[j], v.uv, sizeof(v.uv));
+                std::memcpy(value.normal[j], v.normal, sizeof(v.normal));
+                value.material = v.material;
+            }
+            *dst++ = value;
+        }
+    }
+};
+void copyAttachment(VkCommandBuffer cmd, Image &src, Image &dst, VkImageLayout attachment) {
+    src.barrier(cmd, attachment, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    dst.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy cp{};
+    cp.srcSubresource = cp.dstSubresource = {src.aspect(), 0, 0, 1};
+    cp.extent = {src.extent.width, src.extent.height, 1};
+    vkCmdCopyImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    src.barrier(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, attachment);
+    dst.barrier(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, sample);
+}
+void loadPass(VkCommandBuffer c, Image &color, Image &depth) {
+    VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    a.imageView = color.view;
+    a.imageLayout = colorAttachment;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto z = a;
+    z.imageView = depth.view;
+    z.imageLayout = depthAttachment;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.layerCount = 1;
+    ri.renderArea.extent = color.extent;
+    ri.pColorAttachments = &a;
+    ri.colorAttachmentCount = 1;
+    ri.pDepthAttachment = &z;
+    vkCmdBeginRendering(c, &ri);
+}
+struct Cube {
+    Handle<VkDeviceMemory, vkFreeMemory> memory;
+    Handle<VkImage, vkDestroyImage> image;
+    Handle<VkImageView, vkDestroyImageView> view;
+    Image face, depth;
+    vec3 center{};
+    void init(Context &c) {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = colorFormat;
+        ci.extent = {probeSize.width, probeSize.height, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 6;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VK(vkCreateImage(c.device, &ci, nullptr, image.put(c.device)));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(c.device, image, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = c.type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK(vkAllocateMemory(c.device, &ai, nullptr, memory.put(c.device)));
+        VK(vkBindImageMemory(c.device, image, memory, 0));
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+        vi.format = colorFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
+        VK(vkCreateImageView(c.device, &vi, nullptr, view.put(c.device)));
+        face.init(c, probeSize, colorFormat,
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        depth.init(c, probeSize, depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    }
+    void move(VkCommandBuffer c, VkImageLayout a, VkImageLayout b) {
+        VkImageMemoryBarrier2 bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        bar.image = image;
+        bar.srcStageMask = bar.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        bar.srcAccessMask = bar.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        bar.oldLayout = a;
+        bar.newLayout = b;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &bar;
+        vkCmdPipelineBarrier2(c, &dep);
+    }
+};
+} // namespace
+struct World::Impl {
+    Context &ctx;
+    VeraConfig config;
+    VkExtent2D input;
+    SetLayout ds;
+    Layout layout;
+    Pool pool;
+    VkDescriptorSet sets[VERA_IN_FLIGHT]{};
+    Buffer globals[VERA_IN_FLIGHT];
+    Pipeline opaque, fullDay, glass, shadow, probe, pre, visibilityPipe;
+    Handle<VkSampler, vkDestroySampler> linear, nearest;
+    Image opaqueColor, opaqueDepth, sunMap, visibility, incident;
+    Layout computeLayout, rayLayout;
+    SerPipeline raygen;
+    Buffer resolvedDI;
+    Pipeline coherentPass, freshPass;
+    bool reuseDirect = false;
+    std::unique_ptr<Reservoirs> reservoirs, directHistory;
+    std::shared_ptr<Buffer> lightGrid, lightSlots[VERA_IN_FLIGHT];
+    bool lightsChanged = false;
+    uint32_t extraBuffers = 0;
+    uint64_t extraBytes = 0;
+#if VERA_OPT_MATERIALS
+    Buffer secondaryMaterials;
+#endif
+#if VERA_OPT_COUNTERS
+    // Each slot is inspected only after its timeline signal. Untimed builds
+    // have no atomics, callback or readback in the rendering loop.
+    Buffer rayTotals[VERA_IN_FLIGHT];
+    uint32_t counted[VERA_IN_FLIGHT]{};
+    void reportCounts(uint32_t slot) {
+        if (!counted[slot])
+            return;
+        auto *data = static_cast<uint32_t *>(rayTotals[slot].mapped);
+        std::fprintf(stderr, "vera-rays,%u", counted[slot] - 1);
+        for (unsigned i = 0; i < 15; ++i)
+            std::fprintf(stderr, ",%u", data[i]);
+        std::fprintf(stderr, "\n");
+        counted[slot] = 0;
+    }
+#endif
+    uint64_t sceneBytes() const {
+        return coarse->bytes() + texArray->bytes + coarse->hitRecords->size +
+               (reservoirs ? reservoirs->bytes() : 0) + (directHistory ? directHistory->bytes() : 0) +
+               resolvedDI.size + raygen.sbt.size + extraBytes;
+    }
+    uint64_t gridBytes() const {
+        uint64_t bytes = lightGrid ? lightGrid->size : 0;
+        for (unsigned i = 0; i < VERA_IN_FLIGHT; ++i) {
+            auto &slot = lightSlots[i];
+            if (slot && slot != lightGrid && std::find(lightSlots, lightSlots + i, slot) == lightSlots + i)
+                bytes += slot->size;
+        }
+        return bytes;
+    }
+    void setLights(std::span<const VeraPointLight> lights) {
+        auto used = sceneBytes() + gridBytes();
+        require(used < budget.vram, "light grid exceeds scene budget");
+        auto data = LightGrid::build(
+            lights, std::min<uint64_t>(ctx.props.limits.maxStorageBufferRange, budget.vram - used));
+        auto next = std::make_shared<Buffer>();
+        next->init(ctx, data.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, data.data());
+        lightGrid = std::move(next);
+        lightsChanged = true;
+    }
+    Pipeline indirectPass;
+    bool incidentReady = false, probeDirty = true;
+    Cube cube;
+    std::unique_ptr<TextureArray> texArray;
+    std::unique_ptr<Atlas> atlas;
+    std::unique_ptr<Reconstruct> filter;
+    assets::Budgets budget;
+    std::unique_ptr<assets::Stream> stream;
+    using Ptr = std::shared_ptr<Batch>;
+    Ptr coarse, active, slots[VERA_IN_FLIGHT];
+    std::future<Ptr> loading;
+    std::future<void> retirement;
+    std::unique_ptr<Buffer> spare;
+    uint32_t failures = 0;
+    uint64_t failedRevision = ~uint64_t{};
+    void retire(Ptr &old) {
+        if (old && old != coarse && old != active && old.use_count() == 1) {
+            if (!spare)
+                spare = std::move(old->texture);
+            retirement =
+                std::async(std::launch::async, [batch = std::move(old)]() mutable { batch.reset(); });
+        }
+        old.reset();
+    }
+    mat4 previous{1}, shadowVP{1};
+    vec3 lastPos{}, lightCenter{};
+    uint32_t frame = 0, lastMask = 0, lastOverload = 0;
+    uint64_t revision = 0;
+    float lastTime = 0;
+    vec4 current{1};
+    bool rt, discardPending = false;
+    Impl(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
+        : ctx(c), config(cfg), input(in), rt(cfg.flags & VERA_ENABLE_RT) {
+        if (cfg.ram_bytes)
+            budget.ram = cfg.ram_bytes;
+        if (cfg.vram_bytes)
+            budget.vram = cfg.vram_bytes;
+        budget.max_buffer_bytes = c.props.limits.maxStorageBufferRange;
+        budget.resident = cfg.flags & VERA_RESIDENT;
+        stream = std::make_unique<assets::Stream>(cfg.scene, budget);
+        coarse = active =
+            batch(stream->coarse(), {}, std::max<uint64_t>(4, stream->coarse()->texels.size() * 4));
+        if (coarse->compactHits && (cfg.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST)))
+            setupReservoirs();
+        if (cfg.flags & VERA_POINT_LIGHTS) {
+            require(coarse->compactHits, "night lighting needs a compatible coherent RT scene and GPU");
+            require(!(cfg.flags & VERA_RESTIR_FAST) || reservoirs, "insufficient space for night GI history");
+            const auto &limits = c.props.limits;
+            const bool di = cfg.flags & VERA_RESTIR_DI;
+            const bool split = cfg.flags & raygenFlags;
+#if VERA_OPT_MATERIALS
+            ++extraBuffers;
+            std::vector<std::array<float, 8>> coefficients;
+            for (const auto &material : coarse->scene->materials) {
+                const auto &m = material.values;
+                coefficients.push_back({m[1] * m[0], m[2] * m[0], m[3] * m[0], m[5], m[50] * m[49],
+                                        m[51] * m[49], m[52] * m[49], 0.f});
+            }
+            extraBytes += coefficients.size() * sizeof(coefficients.front());
+            require(extraBytes <= limits.maxStorageBufferRange && sceneBytes() <= budget.vram,
+                    "secondary materials exceed the scene budget");
+            secondaryMaterials.init(ctx, extraBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
+                                    coefficients.data());
+#endif
+#if VERA_OPT_COUNTERS
+            ++extraBuffers;
+            extraBytes += sizeof(uint32_t) * 16 * VERA_IN_FLIGHT;
+            require(sceneBytes() <= budget.vram, "instrumentation exceeds the scene budget");
+            for (auto &b : rayTotals)
+                b.init(ctx, 16 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+#endif
+#if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
+            ++extraBuffers;
+#endif
+            const uint32_t count =
+                6 + extraBuffers + coverageBuffers + (reservoirs ? 2 : 0) + (di ? 2 : 0) + split;
+            require(limits.maxPerStageDescriptorStorageBuffers >= count &&
+                        limits.maxDescriptorSetStorageBuffers >= count,
+                    "insufficient night lighting descriptors");
+            reuseDirect = di;
+            if (di) {
+                const uint64_t size = uint64_t(input.width) * input.height * 16;
+                require(coarse->scene->materials.size() <= 65536 && size <= limits.maxStorageBufferRange &&
+                            sceneBytes() + 2 * size <= budget.vram,
+                        "DI history exceeds material or storage limits");
+                directHistory = std::make_unique<Reservoirs>();
+                for (auto &b : directHistory->buffers)
+                    b.init(c, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            }
+            if (split) {
+                const uint64_t size = uint64_t(input.width) * input.height * (config.temporal ? 16 : 12);
+                require(size <= limits.maxStorageBufferRange && sceneBytes() + size < budget.vram,
+                        "raygen direct lighting exceeds storage limits");
+                resolvedDI.init(c, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            }
+            setLights({});
+        }
+        const bool sparse = (cfg.flags & VERA_DAYLIGHT) && (cfg.flags & (VERA_DEFERRED | VERA_PREPASS));
+        const VkExtent2D fieldSize =
+            sparse ? VkExtent2D{(in.width + 3) / 4, (in.height + 3) / 4} : VkExtent2D{1, 1};
+        incident.init(c, fieldSize, VK_FORMAT_R32G32_UINT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        setupLayouts();
+        setupPipelines();
+        if (sparse)
+            graphics(ctx, indirectPass, layout, incident.format, {spv::vsFull, "vsFull"},
+                     {spv::fsIndirect, "fsIndirect"}, false, nullptr, false, true, true);
+        for (auto &b : globals)
+            b.init(c, sizeof(Uniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        opaqueColor.init(c, in, cfg.temporal ? hdrFormat : colorFormat, usage);
+        opaqueDepth.init(c, in, depthFormat, usage);
+        if (cfg.flags & VERA_DEFERRED)
+            visibility.init(c, in, VK_FORMAT_R32_UINT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        sunMap.init(c, shadowSize, depthFormat,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        cube.init(c);
+        VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VK(vkCreateSampler(c.device, &ci, nullptr, nearest.put(c.device)));
+        ci.minFilter = ci.magFilter = VK_FILTER_LINEAR;
+        VK(vkCreateSampler(c.device, &ci, nullptr, linear.put(c.device)));
+        atlas = std::make_unique<Atlas>(ctx, layout);
+        if (cfg.temporal)
+            filter = std::make_unique<Reconstruct>(c.physical, c.device, in, out, spv::reconstructCS);
+    }
+    ~Impl() {
+#if VERA_OPT_COUNTERS
+        for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i)
+            reportCounts(i);
+#endif
+        if (loading.valid())
+            loading.wait();
+    }
+    Ptr batch(std::shared_ptr<const assets::Scene> s, std::unique_ptr<Buffer> storage, uint64_t limit) {
+        return std::make_shared<Batch>(
+            ctx, std::move(s), rt, config.flags & VERA_NO_CULL, config.flags & VERA_COMPACT,
+            config.flags & VERA_DEFERRED, std::move(storage), limit,
+            rt && budget.resident && (config.flags & VERA_DAYLIGHT) && (config.flags & VERA_DEFERRED)
+                ? &texArray
+                : nullptr,
+            budget.vram, wantsCoherentRT(ctx, config),
+            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input);
+    }
+    void setupReservoirs() {
+        // One 32-byte PackedGI record per pixel or 2x2 quad in each of two histories.
+        const auto &limits = ctx.props.limits;
+        const uint64_t side = (config.flags & VERA_RESTIR_FAST) ? 2u : 1u;
+        const uint64_t size = ((input.width + side - 1) / side) * ((input.height + side - 1) / side) * 32;
+        const uint64_t resident = coarse->bytes() + texArray->bytes + coarse->hitRecords->size;
+        // The upper 12 metadata bits identify the primary material.
+        if (coarse->scene->materials.size() > 4096 || resident + 2 * size > budget.vram ||
+            size > limits.maxStorageBufferRange ||
+            limits.maxPerStageDescriptorStorageBuffers < 7 + coverageBuffers ||
+            limits.maxDescriptorSetStorageBuffers < 7 + coverageBuffers)
+            return;
+        auto pair = std::make_unique<Reservoirs>();
+        try {
+            for (auto &buffer : pair->buffers)
+                buffer.init(ctx, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+        } catch (const std::runtime_error &) {
+            // A device without space for both histories still has the shared-ray kernel.
+            return;
+        }
+        reservoirs = std::move(pair);
+    }
+    void setupLayouts() {
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        for (uint32_t i = 0; i < 12; i++) {
+            if (i == 3 && !rt)
+                continue;
+            auto t = i == 3                ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                     : i < 5               ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                     : (i == 6 || i == 11) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                           : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings.push_back({i, t, 1, stages});
+        }
+        if (config.flags & VERA_DEFERRED)
+            bindings.push_back({12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+        for (auto i : {13u, 14u})
+            bindings.push_back({i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+        if (texArray)
+            bindings.push_back(
+                {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+        if (texArray)
+            bindings.push_back({16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+        if (coarse->compactHits) {
+            if (coverageBuffers)
+                bindings.push_back({26, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+            // The compute pipeline uses this same set after visibility.
+            for (auto &binding : bindings)
+                binding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+            bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            if (reservoirs)
+                for (auto i : {18u, 19u})
+                    bindings.push_back(
+                        {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+        }
+        if (lightGrid)
+            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+        if (directHistory)
+            for (auto i : {21u, 22u})
+                bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+#if VERA_OPT_MATERIALS
+        if (lightGrid)
+            bindings.push_back({24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+#endif
+#if VERA_OPT_COUNTERS
+        if (lightGrid)
+            bindings.push_back({25, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+#endif
+#if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
+        bindings.push_back({27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+#endif
+        if (resolvedDI.size) {
+            bindings.push_back({23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            for (auto &binding : bindings)
+                binding.stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+        }
+        VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                             uint32_t(bindings.size()), bindings.data()};
+        VK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, ds.put(ctx.device)));
+        VkPushConstantRange range{stages, 0, 128};
+        VkPipelineLayoutCreateInfo li{
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ds.h, 1, &range};
+        VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, layout.put(ctx.device)));
+        if (coarse->compactHits) {
+            range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, computeLayout.put(ctx.device)));
+        }
+        if (resolvedDI.size) {
+            range.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+            VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, rayLayout.put(ctx.device)));
+        }
+        VkDescriptorPoolSize sizes[] = {
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+             (5u + extraBuffers + coverageBuffers + (reservoirs ? 2u : 0u) + (lightGrid ? 1u : 0u) +
+              (directHistory ? 2u : 0u) + (resolvedDI.size ? 1u : 0u)) *
+                 VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 18},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9},
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3}};
+        VkDescriptorPoolCreateInfo pi{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, VERA_IN_FLIGHT,
+            coarse->compactHits ? 6u : rt ? 5u : 4u,       sizes};
+        VK(vkCreateDescriptorPool(ctx.device, &pi, nullptr, pool.put(ctx.device)));
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1,
+                                       &ds.h};
+        for (auto &set : sets)
+            VK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    }
+    void setupCoherent() {
+        auto target = [this](std::span<const uint32_t> unfiltered, std::span<const uint32_t> hdr) {
+            return config.temporal ? hdr : unfiltered;
+        };
+#ifdef VERA_BUILD_SER
+        if (resolvedDI.size) {
+            createCompute(freshPass, target(spv::csNightFast0, spv::csNightFast0HDR));
+            createCompute(coherentPass, spv::csSerDI);
+            const Shader variants[] = {{target(spv::rgNight0, spv::rgNight0HDR), "rgNight"},
+                                       {target(spv::rgNight1, spv::rgNight1HDR), "rgNight"},
+                                       {target(spv::rgNight2, spv::rgNight2HDR), "rgNight"},
+                                       {target(spv::rgNight3, spv::rgNight3HDR), "rgNight"},
+                                       {target(spv::rgNight4, spv::rgNight4HDR), "rgNight"},
+                                       {target(spv::rgNight5, spv::rgNight5HDR), "rgNight"},
+                                       {target(spv::rgNight6, spv::rgNight6HDR), "rgNight"},
+                                       {target(spv::rgNight7, spv::rgNight7HDR), "rgNight"}};
+            static_assert(std::size(variants) == size_t(std::popcount(raygenFlags)));
+            const auto mode = std::countr_zero((config.flags & raygenFlags) / uint32_t(VERA_RAYGEN));
+            raygen.init(ctx, rayLayout, variants[mode]);
+            require(sceneBytes() + gridBytes() <= budget.vram, "raygen table exceeds scene budget");
+            return;
+        }
+#endif
+        std::span<const uint32_t> blob = target(spv::csFull, spv::csFullHDR);
+        if (reservoirs && (config.flags & VERA_RESTIR_FAST))
+            blob = target(spv::csRestirFast, spv::csRestirFastHDR);
+        else if (reservoirs)
+            blob = target(spv::csRestir, spv::csRestirHDR);
+        else if (config.flags & VERA_INDEPENDENT_AO)
+            blob = target(spv::csIndependent, spv::csIndependentHDR);
+        if (lightGrid) {
+            if (config.flags & VERA_DI_REFERENCE)
+                blob = target(spv::csNight2, spv::csNight2HDR);
+            else {
+                blob = reservoirs ? target(spv::csNightFast0, spv::csNightFast0HDR)
+                                  : target(spv::csNight0, spv::csNight0HDR);
+                if (directHistory) {
+                    createCompute(freshPass, blob);
+                    blob = reservoirs ? target(spv::csNightFast1, spv::csNightFast1HDR)
+                                      : target(spv::csNight1, spv::csNight1HDR);
+#if VERA_OPT_SHUFFLE
+                    // SPIR-V 1.6, X dimension 32. Never assume a fixed wave
+                    // width on devices exposing multiple subgroup sizes.
+                    VkPhysicalDeviceSubgroupSizeControlProperties sizes{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+                    VkPhysicalDeviceSubgroupProperties subgroup{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &sizes};
+                    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                           &subgroup};
+                    vkGetPhysicalDeviceProperties2(ctx.physical, &properties);
+                    if (ctx.nightProfile && reservoirs && sizes.minSubgroupSize == 32 &&
+                        sizes.maxSubgroupSize == 32 &&
+                        (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                        (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) {
+                        blob = target(spv::csNightShuffle, spv::csNightShuffleHDR);
+#if VERA_AUTO_NIGHT
+                        if (coarse->meshletHits) {
+                            blob = target(spv::csNightShuffleHit, spv::csNightShuffleHitHDR);
+                            if (std::getenv("VERA_TRACE_PROFILE"))
+                                std::fprintf(stderr, "Vera night profile: shuffle + meshlet hits\n");
+                        }
+#endif
+                    }
+#endif
+                }
+            }
+        }
+        createCompute(coherentPass, blob);
+    }
+    void createCompute(Pipeline &dest, std::span<const uint32_t> blob) {
+        Handle<VkShaderModule, vkDestroyShaderModule> module;
+        VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mc.codeSize = blob.size_bytes();
+        mc.pCode = blob.data();
+        VK(vkCreateShaderModule(ctx.device, &mc, nullptr, module.put(ctx.device)));
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.layout = computeLayout;
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    nullptr,
+                    0,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    module,
+                    "csFull"};
+        VK(vkCreateComputePipelines(ctx.device, ctx.pipelineCache, 1, &ci, nullptr, dest.put(ctx.device)));
+    }
+    void setupPipelines() {
+        const auto targetFormat = config.temporal ? hdrFormat : colorFormat;
+        VkVertexInputBindingDescription binding{0, sizeof(assets::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                                                     {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
+                                                     {3, 0, VK_FORMAT_R32_UINT, 32},
+                                                     {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        VkPipelineVertexInputStateCreateInfo vi{
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &binding, 4, attrs};
+        if (config.flags & VERA_DEFERRED) {
+            graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"},
+                     {coarse->compactHits ? std::span<const uint32_t>(spv::fsCompactAdaptive)
+                      : texArray          ? std::span<const uint32_t>(spv::fsArrayAdaptive)
+                      : rt                ? std::span<const uint32_t>(spv::fsDeferredRT)
+                                          : std::span<const uint32_t>(spv::fsDeferred),
+                      "fsDeferred"},
+                     false, nullptr, false, true);
+            if (coarse->compactHits)
+                setupCoherent();
+            else if (rt && (config.flags & VERA_DAYLIGHT))
+                graphics(ctx, fullDay, layout, targetFormat, {spv::vsFull, "vsFull"},
+                         {texArray ? std::span<const uint32_t>(spv::fsArrayRT)
+                                   : std::span<const uint32_t>(spv::fsDayRT),
+                          "fsDeferred"},
+                         false, nullptr, false, true);
+            auto vis = vi;
+            vis.vertexAttributeDescriptionCount = 3;
+#if VERA_OPT_VERTEX
+            const VkVertexInputBindingDescription packedBinding{0, sizeof(VisibilityVertex),
+                                                                VK_VERTEX_INPUT_RATE_VERTEX};
+            const VkVertexInputAttributeDescription packedAttrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                                                                     {2, 0, VK_FORMAT_R16G16_SFLOAT, 12},
+                                                                     {3, 0, VK_FORMAT_R32_UINT, 16}};
+            if (coarse->visibilityVB) {
+                vis.pVertexBindingDescriptions = &packedBinding;
+                vis.pVertexAttributeDescriptions = packedAttrs;
+            }
+#endif
+            std::span<const uint32_t> coverage = spv::fsVisibility;
+#if VERA_OPT_ALPHA
+            if (ctx.nightProfile && coarse->compactHits && ctx.props.limits.subTexelPrecisionBits >= 8)
+                coverage = spv::fsFilteredVisibility;
+#endif
+            graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {spv::vsVisibility, "vsVisibility"},
+                     {coverage, "fsVisibility"}, false, &vis);
+        } else
+            graphics(ctx, opaque, layout, targetFormat, {spv::vsMain, "vsMain"},
+                     {rt ? std::span<const uint32_t>(spv::fsMainRT) : std::span<const uint32_t>(spv::fsMain),
+                      "fsMain"},
+                     false, &vi, config.flags & VERA_PREPASS);
+        graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"},
+                 {rt ? std::span<const uint32_t>(spv::fsGlassRT) : std::span<const uint32_t>(spv::fsGlass),
+                  "fsGlass"},
+                 false, &vi);
+        graphics(ctx, probe, layout, colorFormat, {spv::vsMain, "vsMain"}, {spv::fsProbe, "fsProbe"}, false,
+                 &vi);
+        vi.vertexAttributeDescriptionCount = 3;
+        if (!visibilityPipe.h && (config.flags & VERA_PREPASS))
+            graphics(ctx, pre, layout, VK_FORMAT_UNDEFINED, {spv::vsAtlas, "vsAtlas"},
+                     {spv::fsDepth, "fsDepth"}, false, &vi);
+        graphics(ctx, shadow, layout, VK_FORMAT_UNDEFINED, {spv::vsShadow, "vsShadow"},
+                 {spv::fsShadow, "fsShadow"}, false, &vi);
+    }
+    void updateSet(uint32_t slot, const Image &depth, const Image &color) {
+        VkWriteDescriptorSet w[28]{};
+        VkDescriptorImageInfo images[18]{};
+        VkDescriptorBufferInfo buffers[28]{};
+        unsigned n = 0;
+        auto add = [&](uint32_t i, VkDescriptorType type) -> VkWriteDescriptorSet & {
+            auto &a = w[n++];
+            a.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            a.dstSet = sets[slot];
+            a.dstBinding = i;
+            a.descriptorType = type;
+            a.descriptorCount = 1;
+            return a;
+        };
+        auto buf = [&](unsigned i, Buffer &b) {
+            buffers[i] = {b.buffer, 0, b.size};
+            add(i, i == 6 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .pBufferInfo = &buffers[i];
+        };
+        buf(0, active->materials);
+        buf(1, active->vb);
+        buf(2, active->ib);
+        buf(4, *active->texture);
+        buf(6, globals[slot]);
+        if (texArray)
+            buf(16, *active->hitRecords);
+#if VERA_OPT_PREFIX || VERA_OPT_DICT
+        if (active->compactHits)
+            buf(26, active->coverage);
+#endif
+        if (reservoirs) {
+            buf(18, reservoirs->buffers[(frame & 1u) ^ 1u]);
+            buf(19, reservoirs->buffers[frame & 1u]);
+        }
+        if (lightGrid) {
+            lightSlots[slot] = lightGrid;
+            buf(20, *lightGrid);
+#if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
+            buffers[27] = active->rays->sourceMap();
+            add(27, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo = &buffers[27];
+#endif
+#if VERA_OPT_MATERIALS
+            buf(24, secondaryMaterials);
+#endif
+#if VERA_OPT_COUNTERS
+            reportCounts(slot);
+            std::memset(rayTotals[slot].mapped, 0, rayTotals[slot].size);
+            // Other kernels only implement a subset of the counters.
+            counted[slot] = reservoirs && directHistory && reuseDirect && !resolvedDI.size ? frame + 1 : 0;
+            buf(25, rayTotals[slot]);
+#endif
+        }
+        if (directHistory) {
+            buf(21, directHistory->buffers[(frame & 1u) ^ 1u]);
+            buf(22, directHistory->buffers[frame & 1u]);
+        }
+        if (resolvedDI.size)
+            buf(23, resolvedDI);
+        auto img = [&](unsigned i, VkSampler s, VkImageView v) {
+            images[i] = {s, v, sample};
+            add(i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo = &images[i];
+        };
+        img(5, nearest, sunMap.view);
+        img(7, linear, opaqueColor.view);
+        img(8, nearest, opaqueDepth.view);
+        img(9, linear, cube.view);
+        if (texArray)
+            img(15, texArray->sampler, texArray->view);
+        if (visibilityPipe.h) {
+            images[12] = {VK_NULL_HANDLE, visibility.view, sample};
+            add(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &images[12];
+        }
+        images[13] = {VK_NULL_HANDLE, depth.view, sample};
+        images[14] = {VK_NULL_HANDLE, incident.view, sample};
+        for (auto i : {13u, 14u})
+            add(i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &images[i];
+        if (coherentPass.h) {
+            images[17] = {VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};
+            add(17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo = &images[17];
+        }
+        VkAccelerationStructureKHR tlas{};
+        VkWriteDescriptorSetAccelerationStructureKHR wAs{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas};
+        if (rt) {
+            tlas = active->rays->tlas();
+            add(3, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR).pNext = &wAs;
+        }
+        vkUpdateDescriptorSets(ctx.device, n, w, 0, nullptr);
+    }
+    void updateResident(uint32_t slot) {
+        retire(slots[slot]);
+        if (retirement.valid() && retirement.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            retirement.get();
+        if (loading.valid() && loading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto candidate = loading.get();
+            if (!candidate) {
+                ++failures;
+            } else if (!discardPending) {
+                active = std::move(candidate);
+                failedRevision = ~uint64_t{};
+            } else
+                retire(candidate);
+            discardPending = false;
+        }
+        auto source = stream->snapshot();
+        if (source == coarse->scene)
+            active = coarse;
+        // Keep displaying the current snapshot during preparation. A retired slot
+        // retains every GPU object read by the submitted command buffer.
+        if (!loading.valid() && !retirement.valid() && source != active->scene && source != coarse->scene &&
+            failedRevision != source->revision) {
+            bool retired = false;
+            for (auto &old : slots)
+                if (old && old != active && old != coarse)
+                    retired = true;
+            auto bytes = source->indices.size() * 4 + source->vertices.size() * sizeof(assets::Vertex) +
+                         source->texels.size() * 4 + source->materials.size() * sizeof(assets::Material);
+            if (!retired) {
+                if (coarse->bytes() + (active == coarse ? 0 : active->bytes()) + bytes > budget.vram)
+                    active = coarse;
+                else {
+                    failedRevision = source->revision;
+                    auto remaining = budget.vram - coarse->bytes() - (active == coarse ? 0 : active->bytes());
+                    auto limit = remaining - (bytes - source->texels.size() * 4);
+                    // Reserve sufficient space for the next replacement as well.
+                    limit = std::min<uint64_t>(
+                        limit, std::max<uint64_t>(4, (budget.vram - coarse->bytes()) / 2 -
+                                                         (bytes - source->texels.size() * 4)));
+                    loading = std::async(std::launch::async,
+                                         [this, source, storage = std::move(spare), limit]() mutable -> Ptr {
+                                             try {
+                                                 return batch(source, std::move(storage), limit);
+                                             } catch (const std::exception &) {
+                                                 return {};
+                                             }
+                                         });
+                }
+            }
+        }
+        slots[slot] = active;
+    }
+    void draw(VkCommandBuffer cmd, uint32_t slot, Pipeline &p, VkExtent2D size, const Camera &cam,
+              bool main = false) {
+        VkDeviceSize offset = 0;
+        VkBuffer vertexBuffer = active->vb.buffer;
+#if VERA_OPT_VERTEX
+        if (&p == &visibilityPipe && active->visibilityVB)
+            vertexBuffer = active->visibilityVB->buffer;
+#endif
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &offset);
+        vkCmdBindIndexBuffer(cmd, active->ib.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
+        vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+        viewport(cmd, size);
+        if ((&p == &opaque || &p == &fullDay) && visibilityPipe.h)
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        else if (&p == &glass) {
+            vkCmdBindIndexBuffer(cmd, active->glassIB.buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, uint32_t(active->glassIB.size / 4), 1, 0, 0, 0);
+        } else if (main && active->cull)
+            active->cull->draw(cmd, slot);
+        else if (!(config.flags & VERA_NO_CULL) && (&p == &probe || &p == &shadow))
+            active->atlasData.drawFrustum(cmd, &p == &probe ? cam.vp : shadowVP);
+        else
+            vkCmdDrawIndexed(cmd, uint32_t(active->scene->indices.size()), 1, 0, 0, 0);
+        vkCmdEndRendering(cmd);
+    }
+    void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color) {
+        if (reservoirs || directHistory) {
+            // Same queue, alternating histories. Order both write→read and read→write
+            // across submissions, even after skipped frames or an invalidation.
+            VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = barrier.dstStageMask =
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                (resolvedDI.size ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0);
+            barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            barrier.dstAccessMask =
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          directHistory && !reuseDirect ? freshPass.h : coherentPass.h);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
+        vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 3) / 4, 1);
+        if (resolvedDI.size && reuseDirect) {
+            // Keep the 8x4 DI filter in compute. Raygen has no workgroup synchronization.
+            VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            ready.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            ready.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            ready.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+            ready.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &ready;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdPushConstants(cmd, rayLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(cam), &cam);
+            raygen.trace(cmd, rayLayout, sets[slot], input);
+        }
+        // Unfiltered readback expects the same final layout as raster.
+        if (!filter)
+            color.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, colorAttachment);
+    }
+    void gather(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &depth) {
+        depth.barrier(cmd, depthAttachment, sample);
+        incident.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+        VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        a.imageView = incident.view;
+        a.imageLayout = colorAttachment;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.layerCount = 1;
+        ri.renderArea.extent = incident.extent;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &a;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, indirectPass);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
+        vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+        viewport(cmd, incident.extent);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        incident.barrier(cmd, colorAttachment, sample);
+        depth.barrier(cmd, sample, depthAttachment);
+        incidentReady = true;
+    }
+    void updateCube(VkCommandBuffer cmd, uint32_t slot, Camera cam) {
+        constexpr vec3 axes[] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        constexpr vec3 ups[] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
+        auto pos = cube.center;
+        cam.eye = vec4(pos, cam.eye.w);
+        cam.settings.y = 0; // keep probe noise independent of asynchronous load completion
+        cube.move(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        for (unsigned i = 0; i < 6; i++) {
+            cam.vp = glm::perspectiveRH_ZO(glm::half_pi<float>(), 1.f, .05f, 500.f) *
+                     glm::lookAtRH(pos, pos + axes[i], ups[i]);
+            beginPass(cmd, &cube.face, cube.depth, false, config.flags & VERA_DAYLIGHT);
+            draw(cmd, slot, probe, probeSize, cam);
+            cube.face.barrier(cmd, colorAttachment, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1};
+            cp.extent = {probeSize.width, probeSize.height, 1};
+            vkCmdCopyImage(cmd, cube.face.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cube.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        }
+        cube.move(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, sample);
+    }
+    vec4 quality(const VeraFrame &f, double gpu) {
+        require(std::isfinite(f.budget_ms) && f.budget_ms >= 0, "invalid frame budget");
+        const bool adaptive = f.budget_ms > 0;
+        for (int i = 0; i < 4; ++i) {
+            float lo = f.minimum[i], hi = f.maximum[i];
+            require(lo > 0 && lo <= hi && hi <= 1 && std::isfinite(f.priority[i]),
+                    "invalid ray quality limits");
+            if (!(f.effects & (1u << i))) {
+                current[i] = 0;
+                continue;
+            }
+            if (!frame || !adaptive || f.camera_cut || !(lastMask & (1u << i)))
+                current[i] = hi;
+            current[i] = std::clamp(current[i], lo, hi);
+        }
+        if (!adaptive || gpu <= 0 || f.camera_cut || lastMask != f.effects)
+            return current;
+        // Completed GPU timings lag by up to three frames. Leave room for page
+        // updates. On a large overshoot, lower multiple effects in priority order
+        // at once instead of spending many frames with stale sampling rates.
+        bool slow = gpu > f.budget_ms * .84;
+        if (slow)
+            lastOverload = frame;
+        bool restore = gpu < f.budget_ms * .66 && frame - lastOverload >= 24 && frame % 12 == 0;
+        if ((!slow || frame % VERA_IN_FLIGHT != 0) && !restore)
+            return current;
+        float weight = 0;
+        for (int i = 0; i < 4; ++i)
+            weight += current[i];
+        float reduction = weight * float(1. - .74 * f.budget_ms / gpu);
+        for (int iter = 0; iter < 4; ++iter) {
+            int next = -1;
+            for (int i = 0; i < 4; ++i) {
+                if (!(f.effects & (1u << i)))
+                    continue;
+                if (slow ? current[i] <= f.minimum[i] : current[i] >= f.maximum[i])
+                    continue;
+                if (next < 0 || (slow ? f.priority[i] < f.priority[next] : f.priority[i] > f.priority[next]))
+                    next = i;
+            }
+            if (next < 0)
+                break;
+            float step = next < 2 ? .25f : .0625f;
+            if (restore) {
+                current[next] = std::min(f.maximum[next], current[next] + step);
+                break;
+            }
+            float was = current[next];
+            current[next] =
+                std::max(f.minimum[next], was - std::max(1.f, std::ceil(reduction / step)) * step);
+            reduction -= was - current[next];
+            if (reduction <= 0)
+                break;
+        }
+        return current;
+    }
+    void render(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
+                Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, VkImageView motion) {
+        auto stamp = [&](uint32_t id) {
+#if VERA_OPT_TIMESTAMPS
+            (void)queries;
+            (void)id;
+#else
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, queries, id);
+#endif
+        };
+        auto route = stream->camera(f.seconds);
+        auto pos = glm::make_vec3(f.manual_camera ? f.eye : route.eye);
+        auto target = glm::make_vec3(f.manual_camera ? f.target : route.target);
+        auto dir = glm::normalize(target - pos);
+        require(std::isfinite(dir.x + dir.y + dir.z), "invalid camera");
+        bool cut = !frame || f.camera_cut || glm::distance(pos, lastPos) > 25.f;
+        auto velocity = (!cut && f.seconds > lastTime) ? (pos - lastPos) / (f.seconds - lastTime) : vec3(0);
+        stream->update(pos.x, pos.y, pos.z, velocity.x, velocity.y, velocity.z);
+        updateResident(slot);
+        bool changed = revision != active->scene->revision || lightsChanged;
+        lightsChanged = false;
+        auto stats = stream->stats();
+        metrics.upload_failures = failures + uint32_t(stats.errors);
+        metrics.revision = active->scene->revision;
+        metrics.environment = route.environment;
+        metrics.ram_bytes = stats.ram_bytes;
+        metrics.bytes_read = stats.bytes_read;
+        metrics.missing_pages =
+            active->scene->revision == stats.revision ? stats.fallback_pages : stats.desired_pages;
+        metrics.vram_bytes = coarse->bytes() + (spare ? spare->size : 0);
+        if (reservoirs)
+            metrics.vram_bytes += reservoirs->bytes();
+        if (directHistory)
+            metrics.vram_bytes += directHistory->bytes();
+        metrics.vram_bytes += resolvedDI.size + raygen.sbt.size + extraBytes;
+        if (lightGrid) {
+            lightSlots[slot].reset();
+            metrics.vram_bytes += gridBytes();
+        }
+        if (texArray) {
+            metrics.vram_bytes += texArray->bytes + active->hitRecords->size;
+            texArray->record(cmd, active->texture->buffer, resolvedDI.size != 0);
+        }
+#if VERA_HAS_HITCOMPACT
+        if (rt && !active->pending)
+            active->rays->tryCompact(cmd, slot);
+#endif
+        metrics.ray_bytes = rt ? coarse->rays->allocatedBytes() : 0;
+        for (unsigned i = 0; i < VERA_IN_FLIGHT; i++) {
+            auto &ptr = slots[i];
+            if (!ptr || ptr == coarse || std::find(slots, slots + i, ptr) != slots + i)
+                continue;
+            metrics.vram_bytes += ptr->bytes();
+            metrics.ray_bytes += rt ? ptr->rays->allocatedBytes() : 0;
+        }
+        if (rt && active->pending) {
+            active->rays->record(cmd, resolvedDI.size != 0);
+            active->pending = false;
+        }
+        stamp(1);
+        auto projection =
+            glm::perspectiveRH_ZO(glm::radians(68.f), float(config.width) / config.height, .06f, 1000.f);
+        projection[1][1] *= -1;
+        mat4 vp =
+            projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999 ? vec3(0, 0, 1) : vec3(0, 1, 0));
+        Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
+                   vec4(pos, f.seconds),
+                   {f.effects, frame, input.width, input.height},
+                   quality(f, gpu),
+                   {}};
+        const bool lamps = !(config.flags & VERA_DAYLIGHT);
+        if (lightGrid)
+            cam.extras = vec4(1.8f, -1.f, .043f, .065f);
+        else if (!lamps)
+            cam.extras = vec4(1.8f, -1.f, 1.65f, 1.f);
+        std::memcpy(metrics.rates, &cam.rates, 16);
+        const bool allRays = f.effects == 15 && cam.rates == vec4(1);
+        const bool coherent = coherentPass.h && allRays;
+#if !VERA_AUTO_NIGHT && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
+        require(coherent && lightGrid, "Meshlet trial requires the full-rate night compute kernel");
+#endif
+        const bool full = coherent || (fullDay.h && active->simple && allRays);
+        // Full-rate daylight has no probe consumers. Remember invalidations
+        // across a switch back to raster or partial rays. Prewarm for adaptive.
+        probeDirty |= changed || cut || glm::distance(pos, cube.center) > 10.f;
+        const bool doProbe = probeDirty && (!full || f.budget_ms > 0);
+        if (doProbe)
+            probeDirty = false;
+        bool doShadow = changed || cut || glm::distance(pos, lightCenter) > 15.f;
+        if (doProbe)
+            cube.center = pos;
+        if (doShadow) {
+            lightCenter = pos;
+            auto center = pos + dir * 22.f;
+            auto light = glm::orthoRH_ZO(-85.f, 85.f, -85.f, 85.f, .1f, 380.f);
+            light[1][1] *= -1;
+            shadowVP =
+                light * glm::lookAtRH(center + glm::normalize(vec3(lamps ? .48f : -.48f, .83f, .29f)) * 175.f,
+                                      center, vec3(0, 1, 0));
+        }
+        const bool gatherNeeded = indirectPass.h && !allRays;
+        Uniform u{shadowVP, vec4(cube.center, 32), glm::inverse(cam.vp),
+                  vec4(gatherNeeded ? 1.f : 0.f, incident.extent.width, incident.extent.height,
+                       filter ? 1.f : 0.f)};
+        if (auto *history = directHistory ? directHistory.get() : reservoirs.get()) {
+            u.previousJitteredVP = history->previousVP;
+            u.previousScreenToWorld = history->screenToWorld;
+            u.reuse.x = coherent && history->valid && !cut && !changed && !doShadow && lastMask == f.effects;
+            history->valid = coherent;
+            history->previousVP = cam.vp;
+            // Reconstruct from linear clip W to avoid subtracting two nearly
+            // equal depth values at large distances. Preserve projection jitter.
+            auto screen = cam.vp;
+            for (int i = 0; i < 4; ++i) {
+                screen[i][2] = cam.vp[i][3];
+                screen[i][3] = float(i == 3);
+            }
+            history->screenToWorld = glm::inverse(screen);
+        }
+        if (!gatherNeeded && !incidentReady) {
+            incident.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            incidentReady = true;
+        }
+        std::memcpy(globals[slot].mapped, &u, sizeof(u));
+        updateSet(slot, depth, color);
+        atlas->record(cmd, slot, sets[slot], active->vb.buffer, active->ib.buffer, *active->scene, pos, dir,
+                      active->atlasData, lamps);
+        if (active->cull)
+            active->cull->record(cmd, cam.vp, slot, depth.view);
+        if (doShadow) {
+            beginPass(cmd, nullptr, sunMap);
+            draw(cmd, slot, shadow, shadowSize, cam);
+            sunMap.barrier(cmd, depthAttachment, sample);
+        }
+        if (doProbe)
+            updateCube(cmd, slot, cam);
+        stamp(2);
+        if (pre.h || visibilityPipe.h) {
+            if (visibilityPipe.h) {
+                beginPass(cmd, &visibility, depth);
+                draw(cmd, slot, visibilityPipe, input, cam, true);
+#if VERA_OPT_HIZ
+                if (active->cull && active->cull->hierarchical()) {
+                    depth.barrier(cmd, depthAttachment, sample);
+                    active->cull->retest(cmd, cam.vp, slot);
+                    depth.barrier(cmd, sample, depthAttachment);
+                    visibility.barrier(cmd, colorAttachment, colorAttachment);
+                    loadPass(cmd, visibility, depth);
+                    draw(cmd, slot, visibilityPipe, input, cam, true);
+                }
+#endif
+                visibility.barrier(cmd, colorAttachment, sample);
+            } else {
+                beginPass(cmd, nullptr, depth);
+                draw(cmd, slot, pre, input, cam, true);
+            }
+            stamp(3);
+            if (coherent) {
+                shadeCoherent(cmd, slot, cam, color);
+            } else {
+                if (gatherNeeded)
+                    gather(cmd, slot, cam, depth);
+                else
+                    depth.barrier(cmd, depthAttachment, depthAttachment);
+                color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+                VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                a.imageView = color.view;
+                a.imageLayout = colorAttachment;
+                a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                a.clearValue.color = skyClear(!lamps, bool(filter));
+                auto z = a;
+                z.imageView = depth.view;
+                z.imageLayout = depthAttachment;
+                z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                ri.layerCount = 1;
+                ri.renderArea.extent = input;
+                ri.pColorAttachments = &a;
+                ri.colorAttachmentCount = 1;
+                ri.pDepthAttachment = &z;
+                vkCmdBeginRendering(cmd, &ri);
+            }
+        } else {
+            stamp(3);
+            beginPass(cmd, &color, depth, !lamps);
+        }
+        if (!coherent)
+            draw(cmd, slot, full ? fullDay : opaque, input, cam, true);
+        stamp(4);
+        auto colorLayout = coherent && filter ? VK_IMAGE_LAYOUT_GENERAL : colorAttachment;
+        if (active->glassIB.size) {
+            if (colorLayout != colorAttachment) {
+                color.barrier(cmd, colorLayout, colorAttachment);
+                colorLayout = colorAttachment;
+            }
+            copyAttachment(cmd, color, opaqueColor, colorAttachment);
+            copyAttachment(cmd, depth, opaqueDepth, depthAttachment);
+            loadPass(cmd, color, depth);
+            draw(cmd, slot, glass, input, cam, true);
+        }
+        stamp(5);
+        if (filter) {
+            color.barrier(cmd, colorLayout, sample);
+            depth.barrier(cmd, depthAttachment, sample);
+            output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
+                           config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter,
+                           motion);
+        }
+        stamp(6);
+        lastTime = f.seconds;
+        lastPos = pos;
+        previous = vp;
+        revision = active->scene->revision;
+        lastMask = f.effects;
+        frame++;
+    }
+};
+World::World(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
+    : impl(std::make_unique<Impl>(c, cfg, in, out)) {}
+World::~World() = default;
+void World::releaseBuildInputs(uint32_t slot) noexcept {
+    auto &batch = impl->slots[slot];
+    if (batch && batch->rays && !batch->pending)
+        batch->rays->releaseBuildInputs(slot);
+}
+VeraFullRateGI World::fullRateGI() const {
+    if (!impl->rt)
+        return VERA_GI_NONE;
+    if (!impl->coherentPass.h)
+        return VERA_GI_FRAGMENT;
+    if (impl->reservoirs)
+        return (impl->config.flags & VERA_RESTIR_FAST) ? VERA_GI_FAST : VERA_GI_RESTIR;
+    return (impl->config.flags & VERA_INDEPENDENT_AO) ? VERA_GI_INDEPENDENT : VERA_GI_SHARED;
+}
+void World::setRestirDI(bool enabled) {
+    if (enabled != impl->reuseDirect) {
+        impl->reuseDirect = enabled;
+        impl->lightsChanged = true;
+    }
+}
+void World::setPointLights(std::span<const VeraPointLight> lights) { impl->setLights(lights); }
+void World::control(bool pause, bool evict) {
+    impl->stream->pause(pause);
+    if (evict) {
+        impl->stream->evict();
+        impl->active = impl->coarse;
+        impl->discardPending = impl->loading.valid();
+    }
+}
+void World::record(VkCommandBuffer cmd, VkQueryPool q, uint32_t slot, Image &color, Image &depth,
+                   Image &output, const VeraFrame &f, VeraMetrics &metrics, double ms, VkImageView motion) {
+    impl->render(cmd, q, slot, color, depth, output, f, metrics, ms, motion);
+}
+} // namespace vera

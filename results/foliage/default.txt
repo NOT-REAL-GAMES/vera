@@ -1,0 +1,2 @@
+NVIDIA GeForce RTX 4080 driver=2601664768 1280x720 frames=360 warmup=120 pipeline=prepass scale=100 temporal=0 jitter=0
+world indexed mask=15 run=1 fps=853.2 cpu50=0.0100 gpu50=1.1176 up50=0.0000 p99=1.6644 p99.9=1.8928 max=1.8928 setup50=0.0033 ray_build50=0.0001 visibility50=0.0416 lighting50=1.0670 glass50=0.0000 delivery50=0.0031 ms misses=0/360 upload_failures=0
