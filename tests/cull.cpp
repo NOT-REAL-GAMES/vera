@@ -178,7 +178,10 @@ int main(int argc, char **argv) try {
     // Separate solid and masked parts, ordered and unordered, including the
     // cases where one part is empty.
     run(ctx, code, Batch(true), true, true, {1, 0});
-    run(ctx, code, Batch(true), true, true, {0, 1});
+    run(ctx, code, Batch(true), true, true, {0, 0});
+    // Depth-only passes use the same near-first order without primitive IDs.
+    run(ctx, code, Batch(true), true, false);
+    run(ctx, code, Batch(true), true, false, {1, 0});
     const Batch mixed(false, true);
     for (bool primitiveBase : {false, true})
         for (bool compact : {false, true}) {

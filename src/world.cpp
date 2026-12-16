@@ -337,8 +337,18 @@ struct Batch {
         }
         const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW);
         const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
-        // VERA_NEAR_FIRST=1 tries the AMD near-first draw order on other devices.
-        const bool nearFirst = requested("VERA_NEAR_FIRST", false);
+        // Compact culling appends clusters in arbitrary order, which lets
+        // overlapping cutouts pass the depth test many times over. The
+        // near-first order built for AMD sparse RT also measured faster on the
+        // RTX 4080, so other devices use it for compact draws by default.
+        // Integrated AMD keeps selecting it through its sparse RT profile only.
+        // The hierarchical depth experiment needs the unordered command stream.
+#if VERA_OPT_HIZ
+        const bool nearFirstDefault = false;
+#else
+        const bool nearFirstDefault = !integratedAMD;
+#endif
+        const bool nearFirst = requested("VERA_NEAR_FIRST", nearFirstDefault);
         const bool orderCutouts = culling && indirectCount && (sparseAMD || nearFirst) &&
                                   std::ranges::any_of(s.materials, [](const auto &mat) {
                                       return mat.values[assets::Material::alpha_cutoff] != 0;
@@ -362,9 +372,9 @@ struct Batch {
             }
         } else if (orderCutouts && nearFirst)
             cull = makeCuller(s.materials);
-        if (nearFirst && std::getenv("VERA_TRACE_PROFILE"))
-            std::fprintf(stderr, "Vera near-first draws requested active=%d\n",
-                         int(orderCutouts && cull && primitiveBase));
+        if (std::getenv("VERA_TRACE_PROFILE"))
+            std::fprintf(stderr, "Vera near-first draws requested=%d active=%d\n", int(nearFirst),
+                         int(cull && cull->nearFirst()));
         if (sparseAMD && compactHits && enabledByDefault("VERA_SPARSE_ALPHA_TILES")) {
             const auto used = bytes() + hitRecords->size + (*cache)->bytes;
             if (used < cacheBudget) {

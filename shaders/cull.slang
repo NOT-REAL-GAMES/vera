@@ -109,7 +109,7 @@ void scatter(uint cluster) {
     indirect[offset + 1] = 1;
     indirect[offset + 2] = box.first;
     indirect[offset + 3] = 0;
-    indirect[offset + 4] = box.first / 3u;
+    indirect[offset + 4] = pc.primitiveStride != 0 ? box.first / 3u : 0u;
 }
 #endif
 
