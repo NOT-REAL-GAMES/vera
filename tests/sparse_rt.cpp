@@ -1,0 +1,141 @@
+#include <vera/vera.hpp>
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+// Performance reconstructs from 87 x 49. Both the 5 x 4 sampling lattice
+// and the compute workgroups have incomplete rows and columns.
+constexpr uint32_t width = 261, height = 147, pixels = width * height;
+constexpr uint32_t w = (width + 1) / 3, h = (height + 1) / 3;
+constexpr float rate = float(((w + 4) / 5) * ((h + 3) / 4)) / float(w * h);
+using Image = std::vector<uint32_t>;
+using Renderer = std::unique_ptr<Vera, decltype(&vera_destroy)>;
+struct Unsupported {};
+
+void check(bool ok, const char *msg) {
+    if (!ok)
+        throw std::runtime_error(msg);
+}
+
+void reject(const VeraConfig &cfg) {
+    Renderer invalid(vera_create(&cfg), vera_destroy);
+    check(!invalid && std::strstr(vera_error(), "sparse RT"), "invalid sparse RT configuration accepted");
+}
+
+void testOptions(VeraConfig cfg) {
+    for (auto flag : {VERA_ENABLE_RT, VERA_RESIDENT, VERA_DEFERRED, VERA_DAYLIGHT}) {
+        auto invalid = cfg;
+        invalid.flags &= ~flag;
+        reject(invalid);
+    }
+    for (auto flag : {VERA_REFERENCE_RT, VERA_INDEPENDENT_AO, VERA_RESTIR_GI, VERA_RESTIR_FAST,
+                      VERA_POINT_LIGHTS, VERA_DENOISE_RT}) {
+        auto invalid = cfg;
+        invalid.flags |= flag;
+        reject(invalid);
+    }
+    cfg.temporal = cfg.jitter = 0;
+    cfg.scale_percent = 100;
+    reject(cfg);
+}
+
+void checkFrame(const Image &image, const std::vector<float> &depth) {
+    unsigned lo = 255, hi = 0;
+    for (auto pixel : image) {
+        check((pixel >> 24) == 255, "incomplete KRU output");
+        lo = std::min(lo, pixel & 255u);
+        hi = std::max(hi, pixel & 255u);
+    }
+    check(hi - lo > 32, "expected varied lighting in the room");
+    for (float z : depth)
+        check(std::isfinite(z) && z >= 0 && z <= 1, "invalid depth");
+    check(std::ranges::count_if(depth, [](float z) { return z < 1; }) > w * h / 4, "missing room geometry");
+}
+
+// Use identical frame indices and jitter after the cut, but build up distinct
+// sparse lighting and KRU histories beforehand. Neither history may leak.
+constexpr size_t cut = 3;
+using Sequence = std::array<Image, cut + 3>;
+Sequence run(const VeraConfig &cfg, float start) {
+    Renderer renderer(vera_create(&cfg), vera_destroy);
+    if (!renderer) {
+        for (auto msg : {"ray quer", "Vulkan 1.4 is required", "VK_EXT_mesh_shader", "needs geometryShader",
+                         "missing required device features", "GPU index unavailable"})
+            if (std::strstr(vera_error(), msg))
+                throw Unsupported{};
+        throw std::runtime_error(vera_error());
+    }
+    auto *v = renderer.get();
+    check(vera_full_rate_gi(v) == VERA_GI_NONE, "sparse RT incorrectly advertised as full-rate GI");
+    auto f = vera_default_frame();
+    f.work = VERA_WORLD;
+    f.manual_camera = f.capture = 1;
+    f.eye[1] = 2;
+    f.eye[2] = 5;
+    f.target[1] = 1;
+    VeraTicket ticket{};
+    f.effects = 7;
+    check(!vera_render(v, &f, &ticket) && std::strstr(vera_error(), "sparse RT"), "partial mask accepted");
+    f.effects = 15;
+    f.budget_ms = 16;
+    check(!vera_render(v, &f, &ticket) && std::strstr(vera_error(), "sparse RT"), "adaptive budget accepted");
+    f.budget_ms = 0;
+
+    Sequence images;
+    std::vector<float> depth(w * h);
+    for (size_t i = 0; i < images.size(); ++i) {
+        f.camera_cut = i == 0 || i == cut;
+        f.eye[0] = i < cut ? start : .2f;
+        auto &image = images[i];
+        image.resize(pixels);
+        VeraMetrics m{};
+        if (!vera_render(v, &f, &ticket) || !vera_wait(v, ticket.value, &m) ||
+            !vera_read(v, ticket.value, image.data(), depth.data(), pixels))
+            throw std::runtime_error(vera_error());
+        check(!m.missing_pages && !m.upload_failures && m.ray_bytes, "incomplete resident RT scene");
+        check(std::isfinite(m.gpu_ms) && std::isfinite(m.reconstruction_ms), "non-finite frame metrics");
+        for (float r : m.rates)
+            check(std::abs(r - rate) < 1e-7f, "unexpected sparse RT sampling rate");
+        checkFrame(image, depth);
+    }
+    check(!vera_validation_errors(v), "Vulkan validation errors");
+    return images;
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+    check(argc == 2 || argc == 3, "expected room pack and optional GPU index");
+    auto cfg = vera_default_config();
+    cfg.scene = argv[1];
+    if (argc == 3) {
+        auto end = argv[2] + std::strlen(argv[2]);
+        auto result = std::from_chars(argv[2], end, cfg.gpu);
+        check(result.ec == std::errc{} && result.ptr == end, "invalid GPU index");
+    }
+    cfg.width = width;
+    cfg.height = height;
+    cfg.flags =
+        VERA_DAYLIGHT | VERA_COMPACT | VERA_DEFERRED | VERA_RESIDENT | VERA_ENABLE_RT | VERA_SPARSE_RT;
+    cfg.scale_percent = 33;
+    cfg.temporal = cfg.jitter = 1;
+    if (std::getenv("VERA_TEST_VALIDATE"))
+        cfg.flags |= VERA_VALIDATE;
+    testOptions(cfg);
+    const auto left = run(cfg, -1.f);
+    const auto right = run(cfg, 1.f);
+    check(left[cut - 1] != right[cut - 1], "camera did not change the room");
+    for (size_t i = cut; i < left.size(); ++i)
+        check(left[i] == right[i], "pre-cut lighting or KRU history leaked into replay");
+    return 0;
+} catch (const Unsupported &) {
+    return 77;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

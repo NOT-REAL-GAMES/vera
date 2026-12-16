@@ -1,0 +1,161 @@
+// Trace compact batches of actual rays. The second dispatch shades every
+// visibility sample independently, sharing only incident lighting.
+#include "deferred.slang"
+#include "ray_surface.slang"
+#include "ray_sampling.slang"
+
+[[vk::binding(28,0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> field;
+[[vk::binding(17,0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> targetColor;
+
+uint packPair(float2 v) {
+    return spirv_asm { result:$$uint = OpExtInst glsl450 58 $v };
+}
+float2 unpackPair(uint v) {
+    return spirv_asm { result:$$float2 = OpExtInst glsl450 62 $v };
+}
+
+// Move the entire lattice together, so the interpolation weights can be
+// computed from a single offset. Scramble successive cycles relative to KRU.
+uint2 phase(uint2 step, uint frame) {
+    uint period = step.x*step.y;
+    uint slot = (7*frame + frame/period) % period;
+    return uint2(slot%step.x,slot/step.x);
+}
+
+#if VERA_TRACE_FIELD
+[shader("compute")]
+[numthreads(8,4,1)]
+void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint2 extent;
+    field.GetDimensions(extent.x,extent.y);
+    extent.y /= 2;
+    uint2 start = uint2(0,(camera.controls.y&1u)*extent.y);
+    uint2 base = group.xy*uint2(8,4);
+    uint stratum = tid/8u;
+    uint2 corner = base+2u*uint2(tid%4u,(tid%8u)/4u);
+    uint key = stratum ^ pixelSeed(corner);
+    uint2 cell = corner+uint2(key&1u,(key>>1u)&1u);
+    if (any(cell>=extent)) return;
+
+    uint2 step = uint2(scene.indirect.yz);
+    uint2 pixel = min(cell*step+phase(step,camera.controls.y), camera.controls.zw-1);
+    uint primitive = visibilityBuffer.Load(int3(pixel,0));
+    if (primitive == 0xffffffffu) {
+        field[start+cell] = 0;
+        return;
+    }
+    float3 n,t,b;
+    Varying a = reconstructSurface(primitive,float4(float2(pixel)+.5,0,1),n,t,b);
+    float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
+    Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+    n = s.geometry_normal;
+    t = s.geometry_tangent;
+    float3 origin = a.world+s.offsetNormal*.003;
+    uint seed = pixelSeed(pixel);
+    float3 r = reflect(-v,n);
+    float3 reflDir = safeNormal(lerp(r,packetCosine(n,t,base,pixel,stratum,1),sq(s.specular_roughness)),r);
+    float3 giDir = packetCosine(n,t,base,pixel,stratum,3);
+    bool blocked = true;
+    if (dot(n,sunDirection())>0)
+        blocked = occludedGI(origin,sunDirection(),500);
+    Hit refl = traceScene(origin,reflDir,250,false,seed);
+    Hit gi = traceScene(origin,giDir,250,false,seed);
+    float3 specular = shadeRay(origin,reflDir,refl);
+    float ao = gi.distance < 0 ? 1 : lerp(.22,1,saturate(gi.distance/1.3));
+    float3 irradiance = shadeRay(origin,giDir,gi)*ao;
+    // Reproject the fresh ray origin into the preceding sparse lattice.
+    // Keep the shadow test current. Limit history for view-dependent lobes.
+    if (scene.reuse.x!=0) {
+        float4 prev = mul(scene.previousJitteredVP,float4(a.world,1));
+        float2 uv = prev.xy/max(prev.w,1e-6)*.5+.5;
+        float2 raster = uv*camera.controls.zw-.5;
+        float2 q = (raster-float2(phase(step,camera.controls.y-1)))/float2(step);
+        if (prev.w>0 && all(uv>=0) && all(uv<1)) {
+            uint2 prior = uint2(clamp(round(q),0,float2(extent-1)));
+            prior.y += extent.y-start.y;
+            uint4 data = field[prior];
+            float oldZ = abs(unpackPair(data.w&65535u).x);
+            float relative = abs(oldZ-prev.w)/prev.w;
+            float support = saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
+            float2 pair = unpackPair(data.y);
+            float3 oldLight = float3(unpackPair(data.x),pair.x);
+            float3 oldRefl = float3(pair.y,unpackPair(data.z));
+            irradiance = lerp(irradiance,oldLight,.76*support);
+            specular = lerp(specular,oldRefl,.70*support*saturate(2*s.specular_roughness));
+        }
+    }
+    // Each cell uses 16 bytes. Depth sign stores shadow visibility, zero means sky.
+    float z = mul(camera.viewProjection,float4(a.world,1)).w;
+    field[start+cell] = uint4(packPair(min(irradiance.rg,65504)),
+                        packPair(min(float2(irradiance.b,specular.r),65504)),
+                        packPair(min(specular.gb,65504)),
+                        (packPair(float2(blocked ? -z : z,0)) & 65535u) | (packDI(n,0)<<16));
+}
+#else
+[shader("compute")]
+[numthreads(8,8,1)]
+void csFull(uint3 id : SV_DispatchThreadID) {
+    uint2 pixel = id.xy;
+    if (any(pixel>=camera.controls.zw)) return;
+    uint primitive = visibilityBuffer.Load(int3(pixel,0));
+    if (primitive == 0xffffffffu) {
+        targetColor[pixel] = kruSource(sceneColor(float3(.63,.76,.89)),0,0);
+        return;
+    }
+    float3 n,t,b;
+    Varying a = reconstructSurface(primitive,float4(float2(pixel)+.5,0,1),n,t,b);
+    float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
+    Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+    n = s.geometry_normal;
+
+    uint2 extent;
+    field.GetDimensions(extent.x,extent.y);
+    extent.y /= 2;
+    uint2 start = uint2(0,(camera.controls.y&1u)*extent.y);
+    uint2 step = uint2(scene.indirect.yz);
+    float2 grid = (float2(pixel)-float2(phase(step,camera.controls.y)))/float2(step);
+    int2 base = int2(floor(grid));
+    float2 uv = frac(grid);
+    float z = mul(camera.viewProjection,float4(a.world,1)).w;
+    // At grazing incidence a few input pixels can span a large depth range.
+    float invZ = rcp(max(.003,z*lerp(.09,.025,abs(dot(v,n)))));
+    float weight = 0, sun = 0;
+    float3 irradiance = 0, specular = 0;
+    [unroll] for (int i=0;i<4;i++) {
+        int2 offset = int2(i&1,i>>1);
+        uint4 data = field[start+uint2(clamp(base+offset,0,int2(extent)-1))];
+        float sampleZ = unpackPair(data.w&65535u).x;
+        float3 sampleN = normalDI(data.w>>16);
+        float dz = (abs(sampleZ)-z)*invZ;
+        float2 xy = lerp(1-uv,uv,float2(offset));
+        float w = xy.x*xy.y*saturate(2.5*dot(n,sampleN)-1.5)*saturate(1-dz*dz);
+        float2 pair = unpackPair(data.y);
+        irradiance += float3(unpackPair(data.x),pair.x)*w;
+        specular += float3(pair.y,unpackPair(data.z))*w;
+        sun += sampleZ>0 ? w : 0;
+        weight += w;
+    }
+    // Keep high-frequency sun edges when adjacent ray samples disagree.
+    // The shadow map used for secondary hits also supplies uncovered edges.
+    float fill = max(0,.25-weight);
+    float total = max(.25,weight);
+    irradiance += sky(n)*(.33*fill);
+    specular += sky(reflect(-v,n))*(.42*fill);
+    if (dot(n,sunDirection())>0) {
+        float mapSun = sunVisibility(a.world);
+        float raySun = (sun+mapSun*fill)/total;
+        // Preserve blockers thinner than the grid spacing. Trust a traced
+        // occluder over a light leak from the biased shadow map.
+        float disagreement = 4*raySun*(1-raySun);
+        float assist = mapSun<raySun ? .85 : .60*disagreement;
+        sun = total*lerp(raySun,mapSun,assist);
+    }
+    float3 f = indirectFresnel(s,saturate(dot(n,v)));
+    float3 diffuse = (1-f)*s.base_weight*s.base_color*(1-s.base_metalness);
+    float3 light = direct(s,v,sunDirection())*sunlight()*sun;
+    float3 result = (diffuse*irradiance + f*specular + light)/total;
+    result += s.emission_color*s.emission_luminance;
+    float noise = .66+.20*kruLuma(diffuse*irradiance)/(.01+total*kruLuma(result));
+    targetColor[pixel] = kruSource(result,kruReactivity(s,f),noise);
+}
+#endif

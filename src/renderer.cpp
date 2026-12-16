@@ -78,10 +78,19 @@ struct Vera {
                 "reduced resolution requires upscaling");
         require(cfg.scene || (!cfg.temporal && cfg.scale_percent == 100),
                 "grid tests require native resolution");
+        require(!(cfg.flags & VERA_DENOISE_RT) || ((cfg.flags & VERA_ENABLE_RT) && cfg.temporal),
+                "ray denoising requires RT and temporal reconstruction");
         require(!cfg.scene || !(cfg.flags & VERA_CHECK_IDS), "ID test supports grid only");
         auto variant =
             cfg.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
         require((variant & (variant - 1u)) == 0, "conflicting ray tracing variants");
+        if (cfg.flags & VERA_SPARSE_RT) {
+            constexpr auto required = VERA_ENABLE_RT | VERA_RESIDENT | VERA_DEFERRED | VERA_DAYLIGHT;
+            require(cfg.scene && cfg.temporal && (cfg.flags & required) == required,
+                    "sparse RT needs resident deferred daylight RT and KRU");
+            require(!variant && !(cfg.flags & (VERA_DENOISE_RT | VERA_POINT_LIGHTS)),
+                    "sparse RT is incompatible with ray overrides, the ray denoiser and point lights");
+        }
         const auto di = cfg.flags & (VERA_RESTIR_DI | VERA_DI_REFERENCE);
         require(!di || (cfg.flags & VERA_POINT_LIGHTS), "DI variants require point lights");
         require((di & (di - 1u)) == 0, "conflicting direct lighting variants");
@@ -184,6 +193,8 @@ struct Vera {
         require(f.work <= VERA_WORLD && ((f.work == VERA_WORLD) == bool(cfg.scene)),
                 "workload does not match renderer");
         require(f.effects <= 15 && (!f.effects || (cfg.flags & VERA_ENABLE_RT)), "ray queries not enabled");
+        if (cfg.flags & VERA_SPARSE_RT)
+            require(f.effects == 15 && f.budget_ms == 0, "sparse RT requires mask 15 and a fixed budget");
         if (cfg.flags & VERA_POINT_LIGHTS)
             require(f.effects == 15 && f.budget_ms == 0 &&
                         std::all_of(f.maximum, f.maximum + 4, [](float r) { return r == 1.f; }),

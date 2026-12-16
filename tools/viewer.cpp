@@ -288,14 +288,18 @@ struct Navigation {
             auto eye = f.manual_camera ? f.eye : route.eye;
             auto target = f.manual_camera ? f.target : route.target;
             std::printf("--width %u --height %u --time %.9g --rt %u --eye %.9g %.9g %.9g --target %.9g %.9g "
-                        "%.9g%s%s%s%s%s%s%s\n",
+                        "%.9g%s%s%s%s%s%s%s%s --scale %u --temporal %u%s%s --gpu %u%s\n",
                         o.config.width, o.config.height, f.seconds, f.effects, eye[0], eye[1], eye[2],
                         target[0], target[1], target[2], o.config.flags & VERA_RESIDENT ? " --resident" : "",
                         o.config.flags & VERA_DAYLIGHT ? " --daylight" : "",
                         o.config.flags & VERA_COMPACT ? " --compact" : "",
-                        o.lights.empty() ? "" : " --deferred --fixed --lights ", o.lights.c_str(),
+                        o.config.flags & VERA_DEFERRED ? " --deferred" : "",
+                        o.lights.empty() ? "" : " --fixed --lights ", o.lights.c_str(),
                         o.reuseDirect ? " --restir-di" : "",
-                        o.config.flags & VERA_RESTIR_FAST ? " --restir-fast" : "");
+                        o.config.flags & VERA_RESTIR_FAST ? " --restir-fast" : "", o.config.scale_percent,
+                        o.config.temporal, o.config.jitter ? " --jitter" : "",
+                        f.effects && (o.config.flags & VERA_DENOISE_RT) ? " --denoise" : "", o.config.gpu,
+                        o.config.flags & VERA_SPARSE_RT ? " --sparse-rt --fixed" : "");
             std::fflush(stdout);
         }
         if (key == SDL_SCANCODE_SPACE)
@@ -310,9 +314,9 @@ struct Navigation {
                 takeControl(f);
             f.camera_cut = 1;
         }
-        if ((o.config.flags & VERA_POINT_LIGHTS) &&
+        if ((o.config.flags & (VERA_POINT_LIGHTS | VERA_SPARSE_RT)) &&
             (key == SDL_SCANCODE_R || (key >= SDL_SCANCODE_1 && key <= SDL_SCANCODE_4))) {
-            std::cout << "Night lighting requires all ray effects.\n";
+            std::cout << "This lighting mode requires all four ray effects.\n";
             return;
         }
         if (key == SDL_SCANCODE_R && f.work == VERA_WORLD && (o.config.flags & VERA_ENABLE_RT)) {
@@ -446,7 +450,8 @@ int main(int argc, char **argv) try {
                                         : (cfg.flags & VERA_DEFERRED)     ? "deferred"
                                         : (cfg.flags & VERA_PREPASS)      ? "prepass"
                                                                           : "forward";
-                const bool full = frame.effects == 15 && m.rates[0] == 1 && m.rates[1] == 1 &&
+                const bool sparse = cfg.flags & VERA_SPARSE_RT;
+                const bool full = !sparse && frame.effects == 15 && m.rates[0] == 1 && m.rates[1] == 1 &&
                                   m.rates[2] == 1 && m.rates[3] == 1;
                 const auto gi = full ? display->renderer.fullRateGI() : VERA_GI_NONE;
                 constexpr const char *labels[] = {"",           " fragment", " shared", " independent",
@@ -454,10 +459,12 @@ int main(int argc, char **argv) try {
                 std::snprintf(
                     title, sizeof(title),
                     "Vera | %s | %ux%u | %.1f FPS | %s | GPU %.2f ms | %s | visibility %.2f | shade "
-                    "%.2f | glass %.2f | RT %x%s | missing %u%s",
+                    "%.2f | glass %.2f | RT %x%s%s | missing %u%s",
                     mode, cfg.width, cfg.height, sinceTitle / elapsed, modeName(display->presentMode),
                     m.gpu_ms, technique, m.visibility_ms, m.lighting_ms, m.glass_ms, frame.effects,
-                    labels[gi], m.missing_pages, nav.frozen ? " | streaming paused" : "");
+                    sparse ? " sparse" : labels[gi],
+                    gi > VERA_GI_FRAGMENT && (cfg.flags & VERA_DENOISE_RT) ? " denoised" : "",
+                    m.missing_pages, nav.frozen ? " | streaming paused" : "");
             } else
                 std::snprintf(title, sizeof(title),
                               "Vera | %s | %ux%u | %.1f FPS | %s | GPU %.2f ms | path %u", mode, cfg.width,

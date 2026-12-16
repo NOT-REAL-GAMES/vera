@@ -95,6 +95,8 @@ void run(TestContext &ctx, const std::vector<uint32_t> &code, vk::Extent2D in, v
     // would reuse the prior sample. The true transform is outside the view.
     uint32_t reference = 0;
     constexpr unsigned shift = 6; // camera translation in input pixels
+    if (pan)
+        expect((shift * out.width) % in.width == 0, "pan must land on an exact output texel");
     const unsigned frames = time ? 120u : translateTest ? 18u : pan ? 10u : 6u;
     for (unsigned f = 0; f < frames; ++f) {
         cmd.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -277,9 +279,12 @@ int main(int argc, char **argv) try {
                     run(ctx, code, {89 * scale / 100, 55 * scale / 100}, {89, 55}, mode, jitter);
             }
         }
-    // Actual Performance and Balanced ratios with a changing Halton phase.
+    // Performance, Balanced, Quality and Native AA with the same two Halton
+    // phases. Six input texels map to exactly 18, 12, 8 and 6 output texels.
     run(ctx, code, {41, 23}, {123, 69}, 0, true, Sequence::pan);
     run(ctx, code, {41, 23}, {82, 46}, 1, true, Sequence::pan);
+    run(ctx, code, {42, 24}, {56, 32}, 2, true, Sequence::pan);
+    run(ctx, code, {41, 23}, {41, 23}, 3, true, Sequence::pan);
     std::cout << "reconstruction checks passed\n";
     if (argc == 3) {
         expect(bool(ctx.stamps), "64-bit timestamps unavailable");

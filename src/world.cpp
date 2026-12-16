@@ -78,6 +78,9 @@
 #include "fsMainRT.hpp"
 #include "fsGlassRT.hpp"
 #include "reconstructCS.hpp"
+#include "denoiseCS.hpp"
+#include "csSparseTrace.hpp"
+#include "csSparseResolve.hpp"
 #include "cullCS.hpp"
 #include <vera/assets.hpp>
 #include <glm/glm.hpp>
@@ -429,13 +432,17 @@ struct World::Impl {
     Layout computeLayout, rayLayout;
     SerPipeline raygen;
     Buffer resolvedDI;
-    Pipeline coherentPass, freshPass;
+    static constexpr VkExtent2D sparseStep{5, 4};
+    VkExtent2D sparseExtent{};
+    Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
+    Image rayGuide;
+    bool guideReady = false;
     bool reuseDirect = false;
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
     std::shared_ptr<Buffer> lightGrid, lightSlots[VERA_IN_FLIGHT];
     bool lightsChanged = false;
     uint32_t extraBuffers = 0;
-    uint64_t extraBytes = 0;
+    uint64_t extraBytes = 0, guideBytes = 0;
 #if VERA_OPT_MATERIALS
     Buffer secondaryMaterials;
 #endif
@@ -458,7 +465,7 @@ struct World::Impl {
     uint64_t sceneBytes() const {
         return coarse->bytes() + texArray->bytes + coarse->hitRecords->size +
                (reservoirs ? reservoirs->bytes() : 0) + (directHistory ? directHistory->bytes() : 0) +
-               resolvedDI.size + raygen.sbt.size + extraBytes;
+               resolvedDI.size + raygen.sbt.size + extraBytes + guideBytes;
     }
     uint64_t gridBytes() const {
         uint64_t bytes = lightGrid ? lightGrid->size : 0;
@@ -521,6 +528,30 @@ struct World::Impl {
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
         coarse = active =
             batch(stream->coarse(), {}, std::max<uint64_t>(4, stream->coarse()->texels.size() * 4));
+#if VERA_CLUSTER_AUDIT
+        require(!(cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT)),
+                "ray filtering is incompatible with cluster ID diagnostics");
+#endif
+        if (cfg.flags & VERA_SPARSE_RT)
+            require(coarse->compactHits, "sparse RT requires a scene compatible with compact ray hits");
+        if (cfg.flags & VERA_DENOISE_RT)
+            require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
+        if (coarse->compactHits && cfg.temporal) {
+            // HDR variants share a layout. Keep a valid one-texel descriptor
+            // even when the lighting shader skips writing the guide.
+            auto size = (cfg.flags & VERA_DENOISE_RT) ? input : VkExtent2D{1, 1};
+            if (cfg.flags & VERA_SPARSE_RT) {
+                sparseExtent = {(input.width + sparseStep.width - 1) / sparseStep.width,
+                                (input.height + sparseStep.height - 1) / sparseStep.height};
+                // Alternate the two halves of the image so no trace reads its own dispatch.
+                size = {sparseExtent.width, 2 * sparseExtent.height};
+            }
+            if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT)) {
+                guideBytes = uint64_t(size.width) * size.height * 16;
+                require(sceneBytes() <= budget.vram, "ray guide exceeds the scene budget");
+            }
+            rayGuide.init(c, size, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+        }
         if (coarse->compactHits && (cfg.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST)))
             setupReservoirs();
         if (cfg.flags & VERA_POINT_LIGHTS) {
@@ -629,7 +660,7 @@ struct World::Impl {
         const auto &limits = ctx.props.limits;
         const uint64_t side = (config.flags & VERA_RESTIR_FAST) ? 2u : 1u;
         const uint64_t size = ((input.width + side - 1) / side) * ((input.height + side - 1) / side) * 32;
-        const uint64_t resident = coarse->bytes() + texArray->bytes + coarse->hitRecords->size;
+        const uint64_t resident = sceneBytes();
         // The upper 12 metadata bits identify the primary material.
         if (coarse->scene->materials.size() > 4096 || resident + 2 * size > budget.vram ||
             size > limits.maxStorageBufferRange ||
@@ -673,6 +704,8 @@ struct World::Impl {
             for (auto &binding : bindings)
                 binding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
             bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            if (rayGuide.view.h)
+                bindings.push_back({28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
             if (reservoirs)
                 for (auto i : {18u, 19u})
                     bindings.push_back(
@@ -723,7 +756,7 @@ struct World::Impl {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 18},
             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3}};
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VERA_IN_FLIGHT * (rayGuide.view.h ? 2u : 1u)}};
         VkDescriptorPoolCreateInfo pi{
             VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, VERA_IN_FLIGHT,
             coarse->compactHits ? 6u : rt ? 5u : 4u,       sizes};
@@ -734,6 +767,13 @@ struct World::Impl {
             VK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
     }
     void setupCoherent() {
+        if (config.flags & VERA_SPARSE_RT) {
+            createCompute(coherentPass, spv::csSparseTrace);
+            createCompute(sparseResolve, spv::csSparseResolve);
+            return;
+        }
+        if (config.flags & VERA_DENOISE_RT)
+            createCompute(denoisePass, spv::denoiseCS);
         auto target = [this](std::span<const uint32_t> unfiltered, std::span<const uint32_t> hdr) {
             return config.temporal ? hdr : unfiltered;
         };
@@ -882,8 +922,8 @@ struct World::Impl {
                  {spv::fsShadow, "fsShadow"}, false, &vi);
     }
     void updateSet(uint32_t slot, const Image &depth, const Image &color) {
-        VkWriteDescriptorSet w[28]{};
-        VkDescriptorImageInfo images[18]{};
+        VkWriteDescriptorSet w[29]{};
+        VkDescriptorImageInfo images[29]{};
         VkDescriptorBufferInfo buffers[28]{};
         unsigned n = 0;
         auto add = [&](uint32_t i, VkDescriptorType type) -> VkWriteDescriptorSet & {
@@ -960,6 +1000,10 @@ struct World::Impl {
         if (coherentPass.h) {
             images[17] = {VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};
             add(17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo = &images[17];
+        }
+        if (rayGuide.view.h) {
+            images[28] = {VK_NULL_HANDLE, rayGuide.view, VK_IMAGE_LAYOUT_GENERAL};
+            add(28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo = &images[28];
         }
         VkAccelerationStructureKHR tlas{};
         VkWriteDescriptorSetAccelerationStructureKHR wAs{
@@ -1050,7 +1094,7 @@ struct World::Impl {
         vkCmdEndRendering(cmd);
     }
     void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color) {
-        if (reservoirs || directHistory) {
+        if (reservoirs || directHistory || (sparseResolve.h && guideReady)) {
             // Same queue, alternating histories. Order both write→read and read→write
             // across submissions, even after skipped frames or an invalidation.
             VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1065,13 +1109,20 @@ struct World::Impl {
             dep.pMemoryBarriers = &barrier;
             vkCmdPipelineBarrier2(cmd, &dep);
         }
+        if (rayGuide.view.h && (!guideReady || denoisePass.h)) {
+            // Discard the previous contents but wait for the previous dispatch
+            // to finish reading this shared image before overwriting it.
+            rayGuide.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            guideReady = true;
+        }
         color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                           directHistory && !reuseDirect ? freshPass.h : coherentPass.h);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
                                 nullptr);
         vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
-        vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 3) / 4, 1);
+        auto trace = sparseResolve.h ? sparseExtent : input;
+        vkCmdDispatch(cmd, (trace.width + 7) / 8, (trace.height + 3) / 4, 1);
         if (resolvedDI.size && reuseDirect) {
             // Keep the 8x4 DI filter in compute. Raygen has no workgroup synchronization.
             VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1085,6 +1136,24 @@ struct World::Impl {
             vkCmdPipelineBarrier2(cmd, &dep);
             vkCmdPushConstants(cmd, rayLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(cam), &cam);
             raygen.trace(cmd, rayLayout, sets[slot], input);
+        }
+        if (denoisePass.h || sparseResolve.h) {
+            // Make the immutable surface guide and each pixel's HDR value
+            // visible to compute. Raygen can also be the last writer.
+            VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            ready.srcStageMask = resolvedDI.size && reuseDirect
+                                     ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                                     : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            ready.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            ready.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            ready.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &ready;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              sparseResolve.h ? sparseResolve.h : denoisePass.h);
+            vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 7) / 8, 1);
         }
         // Unfiltered readback expects the same final layout as raster.
         if (!filter)
@@ -1137,6 +1206,8 @@ struct World::Impl {
         cube.move(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, sample);
     }
     vec4 quality(const VeraFrame &f, double gpu) {
+        if (sparseResolve.h)
+            return vec4(float(sparseExtent.width * sparseExtent.height) / float(input.width * input.height));
         require(std::isfinite(f.budget_ms) && f.budget_ms >= 0, "invalid frame budget");
         const bool adaptive = f.budget_ms > 0;
         for (int i = 0; i < 4; ++i) {
@@ -1226,7 +1297,7 @@ struct World::Impl {
             metrics.vram_bytes += reservoirs->bytes();
         if (directHistory)
             metrics.vram_bytes += directHistory->bytes();
-        metrics.vram_bytes += resolvedDI.size + raygen.sbt.size + extraBytes;
+        metrics.vram_bytes += resolvedDI.size + raygen.sbt.size + extraBytes + guideBytes;
         if (lightGrid) {
             lightSlots[slot].reset();
             metrics.vram_bytes += gridBytes();
@@ -1268,8 +1339,9 @@ struct World::Impl {
         else if (!lamps)
             cam.extras = vec4(1.8f, -1.f, 1.65f, 1.f);
         std::memcpy(metrics.rates, &cam.rates, 16);
+        // The sparse resolve supplies all four terms without the probe/gather passes.
         const bool allRays = f.effects == 15 && cam.rates == vec4(1);
-        const bool coherent = coherentPass.h && allRays;
+        const bool coherent = coherentPass.h && (allRays || sparseResolve.h);
 #if !VERA_AUTO_NIGHT && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
         require(coherent && lightGrid, "Meshlet trial requires the full-rate night compute kernel");
 #endif
@@ -1292,10 +1364,20 @@ struct World::Impl {
                 light * glm::lookAtRH(center + glm::normalize(vec3(lamps ? .48f : -.48f, .83f, .29f)) * 175.f,
                                       center, vec3(0, 1, 0));
         }
-        const bool gatherNeeded = indirectPass.h && !allRays;
+        const bool gatherNeeded = indirectPass.h && !coherent && !allRays;
         Uniform u{shadowVP, vec4(cube.center, 32), glm::inverse(cam.vp),
                   vec4(gatherNeeded ? 1.f : 0.f, incident.extent.width, incident.extent.height,
-                       filter ? 1.f : 0.f)};
+                       coherent && denoisePass.h ? 2.f
+                       : filter                  ? 1.f
+                                                 : 0.f)};
+        if (sparseResolve.h) {
+            u.indirect.y = float(sparseStep.width);
+            u.indirect.z = float(sparseStep.height);
+            u.reuse.x = !cut && !changed && !doShadow && !motion;
+            if (u.reuse.x)
+                u.previousJitteredVP =
+                    config.jitter ? Reconstruct::jitteredProjection(previous, input, frame - 1) : previous;
+        }
         if (auto *history = directHistory ? directHistory.get() : reservoirs.get()) {
             u.previousJitteredVP = history->previousVP;
             u.previousScreenToWorld = history->screenToWorld;
@@ -1400,7 +1482,7 @@ struct World::Impl {
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
                            config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter,
-                           motion);
+                           motion, coherent && denoisePass.h);
         }
         stamp(6);
         lastTime = f.seconds;
@@ -1420,7 +1502,7 @@ void World::releaseBuildInputs(uint32_t slot) noexcept {
         batch->rays->releaseBuildInputs(slot);
 }
 VeraFullRateGI World::fullRateGI() const {
-    if (!impl->rt)
+    if (!impl->rt || impl->sparseResolve.h)
         return VERA_GI_NONE;
     if (!impl->coherentPass.h)
         return VERA_GI_FRAGMENT;

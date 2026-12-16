@@ -234,7 +234,7 @@ glm::mat4 Reconstruct::jitteredProjection(const glm::mat4 &vp, VkExtent2D size, 
 void Reconstruct::record(VkCommandBuffer cmd, uint32_t slot, VkImageView color, VkImageView depth,
                          VkImageView output, const glm::mat4 &previousViewProjection,
                          const glm::mat4 &currentViewProjection, uint32_t frame, uint32_t preset, bool reset,
-                         bool jittered, VkImageView motion) {
+                         bool jittered, VkImageView motion, bool denoised) {
     auto &p = *impl_;
     if (slot >= slotCount || preset > 3 || !cmd || !color || !depth || !output || color == output ||
         depth == output || motion == output)
@@ -276,13 +276,13 @@ void Reconstruct::record(VkCommandBuffer cmd, uint32_t slot, VkImageView color, 
         stationary
             ? glm::mat4(1)
             : glm::mat4(glm::dmat4(previousViewProjection) * glm::inverse(glm::dmat4(currentViewProjection)));
-    const Frame constants{
-        reprojection,
-        p.input,
-        p.output,
-        jittered ? jitter(frame) : glm::vec2(0),
-        preset,
-        uint32_t(reset) | (uint32_t(jittered) << 1) | (motion ? 4u : 0u) | (stationary ? 8u : 0u)};
+    const Frame constants{reprojection,
+                          p.input,
+                          p.output,
+                          jittered ? jitter(frame) : glm::vec2(0),
+                          preset,
+                          uint32_t(reset) | (uint32_t(jittered) << 1) | (motion ? 4u : 0u) |
+                              (stationary ? 8u : 0u) | (denoised ? 16u : 0u)};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.sets[slot], 0, nullptr);
     vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Frame), &constants);

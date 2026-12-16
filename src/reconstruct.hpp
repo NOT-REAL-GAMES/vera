@@ -33,7 +33,7 @@ class Reconstruct {
     void record(VkCommandBuffer cmd, uint32_t slot, VkImageView color, VkImageView depth, VkImageView output,
                 const glm::mat4 &previousViewProjection, const glm::mat4 &currentViewProjection,
                 uint32_t frame, uint32_t preset, bool reset, bool jittered = false,
-                VkImageView motion = VK_NULL_HANDLE);
+                VkImageView motion = VK_NULL_HANDLE, bool denoised = false);
 
   private:
     struct Impl;

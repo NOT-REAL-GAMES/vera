@@ -5,6 +5,7 @@
 #define VERA_CLUSTER_AUDIT 0
 #endif
 #include "deferred.slang"
+#include "ray_surface.slang"
 #ifndef VERA_INDEPENDENT_AO
 #define VERA_INDEPENDENT_AO 0
 #endif
@@ -43,51 +44,48 @@
 [[vk::binding(17,0)]] RWTexture2D<unorm float4> targetColor;
 #endif
 
-float4 encodeSky(float3 encoded) {
+#if VERA_KRU && !VERA_DI_PASS
+[[vk::binding(28,0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> rayGuide;
+
+// GLSL.std.450 PackHalf2x16. Store the stochastic part separately so the
+// filter cannot soften emission, the moon shadow or sharp mirror reflections.
+uint packRayPair(float2 value) {
+    return spirv_asm { result:$$uint = OpExtInst glsl450 58 $value };
+}
+void storeRayGuide(uint2 pixel, float3 lighting, float3 reflectance, float3 normal,
+                   uint material, float3 world) {
+    if (scene.indirect.w < 2) return;
+    if (material > 65535u) {
+        rayGuide[pixel] = 0;
+        return;
+    }
+    uint3 bytes = uint3(round(clamp(reflectance,.06,1)*255));
+    float3 tint = float3(bytes)*(1.0/255);
+    float3 light = clamp(lighting*gain(camera.extras.x)/tint,0,65504);
+    float z = mul(camera.viewProjection,float4(world,1)).w;
+    rayGuide[pixel] = uint4(packRayPair(light.rg),packRayPair(float2(light.b,z)),
+                            packDI(normal,material),bytes.x|(bytes.y<<8)|(bytes.z<<16));
+}
+#endif
+
+float4 encodeSky(uint2 pixel, float3 encoded) {
 #if VERA_KRU
+#if !VERA_DI_PASS
+    if (scene.indirect.w >= 2) rayGuide[pixel] = 0;
+#endif
     return kruSource(sceneColor(encoded),0,0);
 #else
     return float4(encoded,1);
 #endif
 }
 
-#if VERA_RESTIR_GI || VERA_POINT_LIGHTS
-// Visibility needs only the first accepted blocker. Specialize the query
-// flags and avoid materializing a closest-hit payload, even for cutouts.
-bool occludedGI(float3 origin, float3 dir, float limit) {
-    RayDesc ray = {origin,0.001,dir,max(0.002,limit)};
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(world,RAY_FLAG_NONE,0xff,ray);
-    while (q.Proceed()) {
-        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        uint prim = candidateSource(q);
-        if (compactCoverage(prim,q.CandidateTriangleBarycentrics())) return true;
-    }
-    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-}
-
-#endif
+#include "ray_sampling.slang"
 #if VERA_POINT_LIGHTS
 #include "direct_lights.slang"
 #endif
 #if VERA_RESTIR_GI
 #include "restir.slang"
 #endif
-
-// A randomized lattice rotation advances in fixed point, avoiding loss
-// of precision on long runs. Each pixel gets independent within-stratum
-// jitter. Each 2x2 quad covers all four azimuth and radial strata.
-float3 packetCosine(float3 n, float3 t, uint2 base, uint2 pixel, uint stratum, uint effect) {
-    uint k = pixelSeed(base) ^ (0xb5026f5du*effect);
-    uint2 rot = uint2(hash32(k),hash32(k^0xa23da21du));
-    rot += camera.controls.y*uint2(0xc13fa9a9u,0x91e10da5u);
-    uint h = pixelSeed(pixel)+effect*311u+camera.controls.y*337u;
-    uint2 jitter = uint2(hash32(h),hash32(h+1u));
-    uint2 bits = rot+(uint2(stratum*3u,stratum)<<30u)+(jitter>>5u);
-    float2 u = float2(bits>>8u)*(1.0/16777216.0);
-    float phi = 6.28318530718*u.y;
-    return sqrt(u.x)*(cos(phi)*t+sin(phi)*cross(n,t))+sqrt(1.0-u.x)*n;
-}
 
 #if VERA_NIGHT_COMPUTE && (VERA_OPT_ROUGH || VERA_OPT_MOON)
 #include "adaptive.slang"
@@ -230,7 +228,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         float2 ndc = (float2(pixel)+.5)*2/float2(camera.controls.zw)-1;
         float4 farPoint = mul(scene.inverseVP,float4(ndc,1,1));
         float3 dir = normalize(farPoint.xyz - camera.eyeTime.xyz * farPoint.w);
-        targetColor[pixel] = encodeSky(lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65)));
+        targetColor[pixel] = encodeSky(pixel,lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65)));
 
         return;
     }
@@ -243,7 +241,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         if (writesGI(pixel)) nextGI[giIndex(pixel)] = (PackedGI)0;
 #endif
 #if VERA_KRU
-        targetColor[pixel] = encodeSky(float3(.63,.76,.89));
+        targetColor[pixel] = encodeSky(pixel,float3(.63,.76,.89));
 #else
         targetColor[pixel] = float4(.63,.76,.89,1);
 #endif
@@ -278,6 +276,12 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #endif
 #if VERA_KRU
     float reactive = kruReactivity(s,f);
+    // Preserve deterministic local illumination in the exhaustive reference.
+    float3 stochasticLocal = 0;
+#if VERA_POINT_LIGHTS && VERA_DI_MODE != 2
+    stochasticLocal = local;
+#endif
+    float roughWeight = saturate((s.specular_roughness-.18)*2.5);
 #if !VERA_POINT_LIGHTS
     float directNoise = 0;
 #endif
@@ -354,6 +358,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_NIGHT_COMPUTE && VERA_OPT_ZERO
     if (!traceDiffuse) {
 #if VERA_KRU
+        storeRayGuide(pixel,stochasticLocal+roughWeight*reflection*f,s.base_color,n,a.material,a.world);
         targetColor[pixel] = kruSource(reflection*f+lit,reactive,directNoise);
 #else
         targetColor[pixel] = float4(displayColor(reflection*f+lit),1);
@@ -400,9 +405,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float3 result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,reflection*f+lit,diffuse,
                                giNoise,a.material);
 #endif
-#if VERA_KRU
-    targetColor[pixel] = kruSource(result,reactive,max(giNoise,directNoise));
-#else
+#if !VERA_KRU
     targetColor[pixel] = float4(result,1);
 #endif
 #else
@@ -413,10 +416,14 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_KRU
     float3 result = diffuse*gi+reflection*f+lit;
     float giNoise = .8*kruLuma(diffuse*gi)/(.01+kruLuma(result));
-    targetColor[pixel] = kruSource(result,reactive,max(giNoise,directNoise));
 #else
     targetColor[pixel] = float4(displayColor(diffuse*gi+reflection*f+lit),1);
 #endif
+#endif
+#if VERA_KRU
+    float3 indirect = max(result-(reflection*f+lit),0);
+    storeRayGuide(pixel,indirect+stochasticLocal+roughWeight*reflection*f,s.base_color,n,a.material,a.world);
+    targetColor[pixel] = kruSource(result,reactive,max(giNoise,directNoise));
 #endif
 #endif
 #endif // VERA_CLUSTER_AUDIT

@@ -8,7 +8,7 @@ struct Frame
     uint2 outputSize;
     float2 jitter;
     uint preset; // performance, balanced, quality, native
-    uint flags;  // reset, jittered, object motion available, still camera
+    uint flags;  // reset, jittered, object motion, still camera, ray denoising
 };
 
 [[vk::push_constant]] ConstantBuffer<Frame> frame;
@@ -73,6 +73,7 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
     float noise = noiseIndex*(1.0/15.0);
     float reactive = sample.a-2*noiseIndex;
     bool jittered = (frame.flags & 2u) != 0;
+    bool denoised = (frame.flags & 16u) != 0;
     bool native = frame.preset == 3;
     bool fast = frame.preset == 0;
 
@@ -97,11 +98,10 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
     // Near the far plane small absolute changes represent large distances.
     // Reject sky/surface mismatches explicitly, even when depths nearly agree.
     bool staticAA = valid && (frame.flags & 14u)==10u;
-    // Only camera-driven, jittered pans at the two lowest presets. Object
-    // vectors can describe unrelated motion on either side of a silhouette.
-    bool movingUpscale = (frame.flags & 14u)==2u && frame.preset<=1
-                         && any(frame.outputSize>frame.inputSize);
-    bool canRecover = valid && movingUpscale;
+    // Camera-driven, jittered motion, including native-resolution AA.
+    // Object vectors can describe unrelated motion across a silhouette.
+    bool cameraPan = (frame.flags & 14u)==2u;
+    bool canRecover = valid && cameraPan;
     float oldZ = 0;
     if (valid) {
         oldZ = historyDepth.Load(int3(pos,0));
@@ -148,9 +148,9 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
         // Local detail, missing history and reactive surfaces merit a depth
         // check. On stable flat surfaces skip the extra depth and corner taps.
         float2 ratio = float2(frame.outputSize)/float2(frame.inputSize);
-        float2 width = jittered ? min(ratio,movingUpscale ? 2.5 : 2.2) : float2(1.2);
+        float2 width = jittered ? min(ratio,cameraPan ? 2.5 : 2.2) : float2(1.2);
         float2 phase = d*width;
-        support = jittered ? max(movingUpscale ? .035 : .07,exp2(-3.6*dot(phase,phase))) : 1;
+        support = jittered ? max(cameraPan ? .035 : .07,exp2(-3.6*dot(phase,phase))) : 1;
         bool resolveEdge = !valid || reactive>.35 || contrast>(fast ? .5 : .19);
         if (resolveEdge || frame.preset==2) {
             float3 num = c;
@@ -183,7 +183,7 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
             valid = valid || alternateCoverage;
             float fitWeight = jittered && valid ? .82 : .27;
             estimate = lerp(estimate,fit,max(fitWeight,(valid ? .9 : .30)*edge));
-            if (movingUpscale && !valid) estimate = lerp(estimate,bilinear,.85);
+            if (cameraPan && !valid) estimate = lerp(estimate,bilinear,.85);
             support = min(1,support*den);
         } else if (jittered) {
             estimate = lerp(estimate,c,.66);
@@ -197,8 +197,8 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
         // Repeated bilinear lookups blur windows and thin geometry during
         // subpixel pans. Reuse the five-tap cubic filter on validated edges.
         if (staticAA) h = history.Load(int3(pixel,0));
-        else if (!movingUpscale && edge>.8 && velocity>.1) h = history.SampleLevel(linearClamp,oldUV,0);
-        else if ((!fast || movingUpscale) && velocity>.05) h = cubicHistory(oldUV);
+        else if (!cameraPan && edge>.8 && velocity>.1) h = history.SampleLevel(linearClamp,oldUV,0);
+        else if ((!fast || cameraPan) && velocity>.05) h = cubicHistory(oldUV);
         else h = history.SampleLevel(linearClamp,oldUV,0);
 
         // Relax the neighborhood envelope for low-confidence samples from
@@ -213,10 +213,10 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
         float robust = rcp(1+(36-26*noise)*disagreement*disagreement);
         previous = clamp(h.rgb,max(0,lo-margin),hi+margin);
         float cap = (native ? 10 : (fast ? 7 : 9)) + 6*noise;
-        if (movingUpscale) {
-            // Refresh fine structure sooner, but keep more evidence where
-            // the stochastic lighting estimate is noisy.
-            cap = (fast ? 2.5 : 3.4)+noise*4;
+        if (cameraPan) {
+            // Denser inputs can retain more evidence before resampling
+            // starts to erase detail. Alternate coverage is less reliable.
+            cap = (native ? 6.0 : frame.preset==2 ? 4.8 : fast ? 2.5 : 3.4)+noise*4;
             previous = lerp(previous,h.rgb,.4*noise);
             robust = lerp(robust,1,.6*noise);
             if (alternateCoverage) cap = min(cap,2.1);
@@ -225,6 +225,14 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
             // Accumulate actual subpixel coverage. In a fixed shot an edge
             // pixel should not pulse when the sample alternates front/back.
             float trust = max(edge,noise);
+            if (denoised) {
+                // A steady diffuse surface can remain grainy even when its
+                // current-frame neighborhood happens to agree. Retain its
+                // converged value through short runs of correlated samples.
+                float steady = (1-reactive)*(.72+.23*noise);
+                trust = max(trust,steady);
+                cap += 12*steady;
+            }
             cap += 10*trust;
             robust = lerp(robust,1,.95*trust);
             previous = lerp(previous,h.rgb,.80*trust);
@@ -232,7 +240,7 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
         cap /= 1 + .035*velocity;
         float change = saturate(reactive*(.2+min(1,velocity*.12)+disagreement*3));
         if (staticAA) change *= .12;
-        if (movingUpscale) change *= .55;
+        if (cameraPan) change *= .55;
         oldMass = min(h.a,cap)*robust*(1-.92*change);
         // Exposure variance can be much greater than the diffuse signal.
         // Limit a single noisy outlier using the reprojected and spatial
@@ -240,7 +248,7 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
         float peak = max(luma(previous),luma(average));
         float excess = max(0,y-(.035+3*peak));
         float attenuation = (1-reactive)*noise*saturate(excess/max(y,.001));
-        if (movingUpscale) {
+        if (cameraPan || (denoised && staticAA)) {
             // Reject isolated flashes even when the material's reported
             // noise is low. Fully reactive emitters bypass attenuation.
             float spike = saturate((y-.012-1.5*peak)/max(y,.001));

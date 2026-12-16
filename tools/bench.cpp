@@ -54,6 +54,8 @@ void usage() {
   --verify   check primitive IDs and depth in an untimed grid run
   --validate enable Khronos validation
   --scene FILE --rt MASK --all-effects --fixed --teleport
+  --sparse-rt   sparse daylight RT with --resident --deferred --compact --rt 15
+      Requires --scene, --fixed and --temporal 1..4. Reports misses against 60 FPS.
   --reference-rt | --independent-ao | --restir-gi | --restir-fast
       Coherent full-rate daylight shares AO and GI by default.
       --independent-ao and both experimental ReSTIR modes apply to that path only.
@@ -65,6 +67,7 @@ void usage() {
   --dolly X Y Z   translate both points by this vector over the timed frames
   --unculled --compact --forward|--prepass|--deferred
   --time SECONDS --step SECONDS --scale PERCENT --temporal 0..4 --jitter
+  --denoise | --no-denoise   coherent full-rate RT and --temporal 1..4 (default off)
   --ram-mib N --vram-mib N --csv FILE --image FILE.ppm --cache FILE
   --video-raw FILE [--video-stride N]  untimed RGBA8 scene frames 0,N,2N,... after warmup
   --gate  require native 3440x1440. Grid tests require at least 1000 frames.
@@ -77,6 +80,7 @@ Options parse(int argc, char **argv) {
     Options o;
     auto &c = o.config;
     bool framesSet = false, eyeSet = false, targetSet = false, serSet = false;
+    bool maskSet = false, pipelineSet = false, workSet = false;
     for (int i = 1; i < argc; i++) {
         string k = argv[i];
         auto next = [&]() {
@@ -121,6 +125,8 @@ Options parse(int argc, char **argv) {
             c.flags |= VERA_COMPACT;
         else if (k == "--resident")
             c.flags |= VERA_RESIDENT;
+        else if (k == "--sparse-rt")
+            c.flags |= VERA_SPARSE_RT;
         else if (k == "--reference-rt")
             c.flags |= VERA_REFERENCE_RT;
         else if (k == "--independent-ao")
@@ -147,13 +153,14 @@ Options parse(int argc, char **argv) {
             c.flags |= VERA_DI_REFERENCE;
         else if (k == "--daylight")
             c.flags |= VERA_DAYLIGHT;
-        else if (k == "--forward")
+        else if (k == "--forward" || k == "--prepass" || k == "--deferred") {
+            pipelineSet = true;
             c.flags &= ~(VERA_DEFERRED | VERA_PREPASS);
-        else if (k == "--deferred")
-            c.flags = (c.flags & ~VERA_PREPASS) | VERA_DEFERRED;
-        else if (k == "--prepass")
-            c.flags = (c.flags & ~VERA_DEFERRED) | VERA_PREPASS;
-        else if (k == "--gate")
+            if (k == "--deferred")
+                c.flags |= VERA_DEFERRED;
+            if (k == "--prepass")
+                c.flags |= VERA_PREPASS;
+        } else if (k == "--gate")
             o.gate = true;
         else if (k == "--calibrate")
             o.calibrate = true;
@@ -191,9 +198,14 @@ Options parse(int argc, char **argv) {
             c.temporal = number();
         else if (k == "--jitter")
             c.jitter = 1;
-        else if (k == "--rt")
+        else if (k == "--denoise")
+            c.flags |= VERA_DENOISE_RT;
+        else if (k == "--no-denoise")
+            c.flags &= ~VERA_DENOISE_RT;
+        else if (k == "--rt") {
+            maskSet = true;
             o.mask = number();
-        else if (k == "--all-effects")
+        } else if (k == "--all-effects")
             o.allEffects = true;
         else if (k == "--teleport")
             o.teleport = true;
@@ -224,6 +236,7 @@ Options parse(int argc, char **argv) {
             if (o.path == -2)
                 throw runtime_error("unknown path");
         } else if (k == "--work") {
+            workSet = true;
             string w = next();
             o.work = w == "single" ? 0 : w == "patches" ? 1 : w == "both" ? -1 : -2;
             if (o.work == -2)
@@ -240,6 +253,20 @@ Options parse(int argc, char **argv) {
         throw runtime_error("--video-raw needs one untimed scene run without --csv, --image or --teleport");
     const auto rtOverride =
         c.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
+    if (c.flags & VERA_SPARSE_RT) {
+        if (!c.scene || !*c.scene || !o.fixed || !c.temporal || c.temporal > 4)
+            throw runtime_error("--sparse-rt requires --scene, --fixed and --temporal 1..4");
+        if (o.gate || o.allEffects || (maskSet && o.mask != 15))
+            throw runtime_error("--sparse-rt requires all four effects without --gate or --all-effects");
+        if (workSet || o.calibrate || (pipelineSet && !(c.flags & VERA_DEFERRED)) || (c.flags & VERA_NO_CULL))
+            throw runtime_error("--sparse-rt requires deferred rendering with compact scene draws");
+        if (rtOverride || serSet ||
+            (c.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_DI_REFERENCE | VERA_DENOISE_RT)))
+            throw runtime_error("--sparse-rt cannot combine with night lighting, RT overrides or denoising");
+        c.flags &= ~VERA_PREPASS;
+        c.flags |= VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT;
+        o.mask = 15;
+    }
     if (popcount(rtOverride) > 1)
         throw runtime_error(
             "choose at most one of --reference-rt, --independent-ao, --restir-gi and --restir-fast");
@@ -267,6 +294,8 @@ Options parse(int argc, char **argv) {
         c.flags |= VERA_ENABLE_OBJECTS;
     if ((c.flags & VERA_POINT_LIGHTS) && (o.lights.empty() || !o.fixed || o.mask != 15 || o.allEffects))
         throw runtime_error("--lights requires a light file, --rt 15 and --fixed");
+    if ((c.flags & VERA_DENOISE_RT) && (!(c.flags & VERA_ENABLE_RT) || !c.temporal))
+        throw runtime_error("--denoise requires --rt or --all-effects and --temporal 1..4");
     if (o.gate) {
         if (o.verify || c.scale_percent != 100 || c.width != 3440 || c.height != 1440 ||
             (c.temporal != 0 && c.temporal != 4))
@@ -381,7 +410,8 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
         return true;
     }
     const bool world = f.work == VERA_WORLD;
-    const unsigned hz = targetFPS(f.work, f.effects);
+    const bool sparse = o.config.flags & VERA_SPARSE_RT;
+    const unsigned hz = sparse ? 60u : targetFPS(f.work, f.effects);
     // Replay the same camera positions for every mask in --all-effects.
     const double step = (o.manual && !o.moving) ? 0. : o.step ? o.step : 1. / targetFPS(f.work, o.mask);
     const double budget = 1000. / hz;
@@ -432,9 +462,12 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
             if (m.upload_failures || ((o.config.flags & VERA_RESIDENT) && m.missing_pages))
                 throw runtime_error("incomplete scene during video capture");
             if (o.fixed)
-                for (unsigned effect = 0; effect < 4; ++effect)
-                    if ((f.effects & (1u << effect)) && m.rates[effect] != f.maximum[effect])
+                for (unsigned effect = 0; effect < 4; ++effect) {
+                    const float rate = m.rates[effect];
+                    const bool valid = sparse ? rate > 0 && rate < 1 : rate == f.maximum[effect];
+                    if ((f.effects & (1u << effect)) && !valid)
                         throw runtime_error("unexpected RT rate during video capture");
+                }
             if (!vera_read(v.get(), ticket, pixels.data(), nullptr, pixels.size()))
                 throw runtime_error(vera_error());
             out.write(reinterpret_cast<const char *>(pixels.data()), streamsize(pixels.size() * 4));
@@ -549,15 +582,18 @@ int main(int argc, char **argv) try {
                  : (o.config.flags & VERA_PREPASS) ? "prepass"
                                                    : "forward")
              << " scale=" << o.config.scale_percent << " temporal=" << o.config.temporal
-             << " jitter=" << o.config.jitter;
+             << " jitter=" << o.config.jitter << " denoise=" << bool(o.config.flags & VERA_DENOISE_RT);
     if (o.config.flags & VERA_ENABLE_RT)
         cout << " rt_override="
-             << ((o.config.flags & VERA_REFERENCE_RT)     ? "reference"
+             << ((o.config.flags & VERA_SPARSE_RT)        ? "sparse"
+                 : (o.config.flags & VERA_REFERENCE_RT)   ? "reference"
                  : (o.config.flags & VERA_INDEPENDENT_AO) ? "independent-ao"
                  : (o.config.flags & VERA_RESTIR_GI)      ? "restir-gi"
                  : (o.config.flags & VERA_RESTIR_FAST)    ? "restir-fast"
                                                           : "none");
-    if (o.config.scene && (o.config.flags & VERA_ENABLE_RT)) {
+    if (o.config.flags & VERA_SPARSE_RT)
+        cout << " sparse_rt=1";
+    else if (o.config.scene && (o.config.flags & VERA_ENABLE_RT)) {
         constexpr const char *labels[] = {"none", "fragment", "shared", "independent", "restir", "fast"};
         cout << " full_rate_gi=" << labels[v.fullRateGI()];
     }

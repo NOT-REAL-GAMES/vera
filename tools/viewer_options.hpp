@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,7 @@ inline constexpr const char *controls =
     "Esc quit     Space pause time     Tab switch route / fly camera\n"
     "Fly with right mouse, WASD, Q/E down/up and Shift to move faster.\n"
     "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
+    "Sparse RT and night lighting keep all four effects enabled.\n"
     "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate.\n"
     "F1-F5 jump to route segments. P pauses streaming. X evicts detail.\n"
     "Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.\n";
@@ -62,9 +64,10 @@ struct Options {
     bool initialPose = false, reuseDirect = false;
     Options(int argc, const char *const *argv) {
         config.flags |= VERA_PRESENT;
+        std::optional<bool> denoise;
         bool eyeSet = false, targetSet = false;
         bool scaleSet = false, night = false, widthSet = false, heightSet = false, presetSet = false,
-             pathSet = false;
+             pathSet = false, budgetSet = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             auto value = [&]() {
@@ -80,13 +83,17 @@ struct Options {
                        "            [--rt [0..15]] [--budget ms] [--jitter] [--scale 25..100]\n"
                        "            [--reference-rt | --independent-ao | --restir-gi | --restir-fast]\n"
                        "            [--preset performance|balanced|quality|native|off] [--fly]\n"
+                       "            [--denoise | --no-denoise]\n"
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
-                       "            [--night] [--lights FILE [--restir-di]]\n"
+                       "            [--sparse-rt | --night] [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
+                       "--sparse-rt uses all four effects at sparse rates on a resident deferred daylight\n"
+                       "scene with compact draws. Defaults to 1280x800 and jittered KRU Performance.\n"
                        "--night loads night.lights beside the scene unless --lights is supplied.\n"
                        "It enables fixed --rt 15, resident deferred rendering, compact draws, ReSTIR DI\n"
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
                        "KRU presets default to 1/3, 50%, 75%, and 100% per axis. --scale overrides.\n"
+                       "Denoising runs on coherent full-rate RT frames with KRU. Default on for --night.\n"
                        "Auto prefers mailbox, then FIFO. --vsync selects FIFO. --no-vsync tries\n"
                        "immediate (can tear), then mailbox, then FIFO. The title shows the active mode.\n"
                     << controls;
@@ -129,6 +136,8 @@ struct Options {
                 config.flags |= VERA_RESTIR_GI;
             else if (arg == "--restir-fast")
                 config.flags |= VERA_RESTIR_FAST;
+            else if (arg == "--sparse-rt")
+                config.flags |= VERA_SPARSE_RT;
             else if (arg == "--night")
                 night = true;
             else if (arg == "--lights") {
@@ -162,13 +171,16 @@ struct Options {
             else if (arg == "--rt") {
                 config.flags |= VERA_ENABLE_RT;
                 frame.effects = (i + 1 < argc && argv[i + 1][0] != '-') ? number<uint32_t>(value()) : 15u;
-            } else if (arg == "--budget")
+            } else if (arg == "--budget") {
+                budgetSet = true;
                 frame.budget_ms = number<float>(value());
-            else if (arg == "--scale") {
+            } else if (arg == "--scale") {
                 scaleSet = true;
                 config.scale_percent = number<uint32_t>(value());
             } else if (arg == "--jitter")
                 config.jitter = 1;
+            else if (arg == "--denoise" || arg == "--no-denoise")
+                denoise = arg == "--denoise";
             else if (arg == "--preset") {
                 presetSet = true;
                 std::string_view name(value());
@@ -187,6 +199,20 @@ struct Options {
             } else
                 throw std::invalid_argument("Unknown option " + std::string(arg));
         }
+        const bool sparse = config.flags & VERA_SPARSE_RT;
+        const auto rtOverride =
+            config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
+        if (sparse) {
+            if (night || rtOverride || (config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI)) ||
+                denoise.value_or(false))
+                throw std::invalid_argument(
+                    "--sparse-rt cannot combine with night lighting, RT overrides or denoising");
+            if (frame.work == VERA_PATCHES || budgetSet || (presetSet && !config.temporal))
+                throw std::invalid_argument("--sparse-rt needs a world scene and KRU without --budget");
+            if (!presetSet)
+                config.temporal = 1;
+            presetSet = true;
+        }
         // Resolve the preset after parsing so explicit settings work in either order.
         if (presetSet && !scaleSet) {
             constexpr uint32_t scale[] = {100, 33, 50, 75, 100};
@@ -197,24 +223,27 @@ struct Options {
         if (!widthSet)
             config.width = night ? 3440 : 1280;
         if (!heightSet)
-            config.height = night ? 1440 : 720;
-        if (night) {
+            config.height = night ? 1440 : sparse ? 800 : 720;
+        if (night || sparse) {
+            const std::string mode = night ? "--night" : "--sparse-rt";
             if (!config.scene || !*config.scene)
-                throw std::invalid_argument("--night needs --scene");
+                throw std::invalid_argument(mode + " needs --scene");
             if (pathSet && !(config.flags & VERA_DEFERRED))
-                throw std::invalid_argument("--night requires deferred rendering");
-            if (config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI))
-                throw std::invalid_argument("--night uses --restir-fast and cannot combine GI modes");
+                throw std::invalid_argument(mode + " requires deferred rendering");
             if (!(config.flags & VERA_ENABLE_RT))
                 frame.effects = 15;
             if (frame.effects != 15 || frame.budget_ms != 0)
-                throw std::invalid_argument("--night requires all four RT effects at a fixed rate");
+                throw std::invalid_argument(mode + " requires all four RT effects at a fixed rate");
             const std::filesystem::path scene(config.scene);
-            if (!(config.flags & VERA_POINT_LIGHTS))
-                lights = (scene.parent_path() / "night.lights").string();
             config.flags &= ~VERA_PREPASS;
-            config.flags |= VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT |
-                            VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_RESTIR_FAST;
+            config.flags |= VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT;
+            if (night) {
+                if (config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI))
+                    throw std::invalid_argument("--night uses --restir-fast and cannot combine GI modes");
+                if (!(config.flags & VERA_POINT_LIGHTS))
+                    lights = (scene.parent_path() / "night.lights").string();
+                config.flags |= VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_RESTIR_FAST;
+            }
             if (!presetSet || config.temporal)
                 config.jitter = 1;
             // Only the Bistro exterior has a known café pose. Other packs keep their route.
@@ -230,8 +259,6 @@ struct Options {
             throw std::invalid_argument("Dimensions must be between 1 and 16384");
         if (frame.effects > 15 || frame.seconds < 0 || frame.budget_ms < 0)
             throw std::invalid_argument("Use effect mask 0..15 and nonnegative time and budget");
-        const auto rtOverride =
-            config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
         if (std::popcount(rtOverride) > 1)
             throw std::invalid_argument(
                 "Choose at most one of --reference-rt, --independent-ao, --restir-gi and --restir-fast");
@@ -264,6 +291,11 @@ struct Options {
             config.temporal = 2;
         if (!config.temporal && config.jitter)
             config.temporal = 4;
+        if (denoise.value_or(night && config.temporal)) {
+            if (!(config.flags & VERA_ENABLE_RT) || !config.temporal)
+                throw std::invalid_argument("--denoise requires --rt and a KRU preset");
+            config.flags |= VERA_DENOISE_RT;
+        }
         frame.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         frame.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         frame.camera_cut = 1;

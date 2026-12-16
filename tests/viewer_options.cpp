@@ -70,7 +70,8 @@ int main() {
     for (const auto &night : {parse({"vera-viewer", "--scene", scene, "--rt", "--night"}),
                               parse({"vera-viewer", "--night", "--scene", scene})}) {
         const auto &cfg = night.config;
-        check(cfg.flags == full.config.flags && night.reuseDirect, "night pipeline differs from launcher");
+        check(cfg.flags == (full.config.flags | VERA_DENOISE_RT) && night.reuseDirect,
+              "night pipeline differs from launcher");
         check(cfg.width == 3440 && cfg.height == 1440 && cfg.scale_percent == 100 && cfg.temporal == 4 &&
                   cfg.jitter,
               "expected native jittered ultrawide rendering");
@@ -92,7 +93,8 @@ int main() {
     const auto other =
         parse({"vera-viewer", "--scene", "another/exterior.vera", "--night", "--preset", "off"});
     check(!other.initialPose && !other.frame.manual_camera && !other.config.temporal &&
-              !other.config.jitter && std::filesystem::path(other.lights) == "another/night.lights",
+              !other.config.jitter && !(other.config.flags & VERA_DENOISE_RT) &&
+              std::filesystem::path(other.lights) == "another/night.lights",
           "night applied the Bistro camera to another pack or ignored --preset off");
     const auto scaled = parse({"vera-viewer", "--scene", scene, "--scale", "75", "--night"});
     check(scaled.config.scale_percent == 75 && scaled.config.temporal == 2 && scaled.config.jitter,
@@ -101,16 +103,62 @@ int main() {
          {std::pair{"quality", 75u}, {"balanced", 50u}, {"performance", 33u}, {"native", 100u}}) {
         const auto mode = parse({"viewer", "--night", "--preset", name, "--scene", scene});
         check(mode.config.scale_percent == scale && mode.config.jitter, "wrong KRU scale or sampling");
+        check(mode.config.flags & VERA_DENOISE_RT, "expected night denoising with KRU");
         for (auto customScale :
              {parse({"viewer", "--night", "--scene", scene, "--scale", "100", "--preset", name}),
               parse({"viewer", "--night", "--scene", scene, "--preset", name, "--scale", "100"})})
             check(customScale.config.scale_percent == 100, "KRU overrode scale");
     }
     reject({"viewer", "--night", "--scene", scene, "--preset", "off", "--scale", "50"});
+    for (const auto &unfiltered :
+         {parse({"viewer", "--no-denoise", "--scene", scene, "--night"}),
+          parse({"viewer", "--night", "--scene", scene, "--preset", "performance", "--no-denoise"}),
+          parse({"viewer", "--scene", scene, "--rt", "--preset", "quality"})})
+        check(!(unfiltered.config.flags & VERA_DENOISE_RT), "unexpected RT denoising");
+    check(parse({"viewer", "--denoise", "--scene", scene, "--rt", "--jitter"}).config.flags & VERA_DENOISE_RT,
+          "denoising ignored on implicit Native AA");
+    reject({"viewer", "--scene", scene, "--night", "--preset", "off", "--denoise"});
+    reject({"viewer", "--scene", scene, "--rt", "--denoise"});
+    reject({"viewer", "--scene", scene, "--preset", "quality", "--denoise"});
     const auto day = parse({"vera-viewer", "--scene", scene, "--rt"});
     check(day.config.width == 1280 && day.config.height == 720 && !day.initialPose && day.lights.empty() &&
-              !day.reuseDirect && !(day.config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_FAST)),
-          "night defaults leaked into a daylight launch");
+              !day.reuseDirect &&
+              !(day.config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_FAST | VERA_SPARSE_RT)),
+          "specialized defaults leaked into a daylight launch");
+    for (const auto &sparse :
+         {parse({"viewer", "--scene", scene, "--sparse-rt"}),
+          parse({"viewer", "--sparse-rt", "--rt", "15", "--scene", scene, "--deferred"})}) {
+        const auto &cfg = sparse.config;
+        check(cfg.flags == (VERA_PRESENT | VERA_SPARSE_RT | VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT |
+                            VERA_DEFERRED | VERA_COMPACT) &&
+                  sparse.lights.empty() && !sparse.reuseDirect,
+              "wrong sparse RT pipeline");
+        check(cfg.width == 1280 && cfg.height == 800 && cfg.scale_percent == 33 && cfg.temporal == 1 &&
+                  cfg.jitter,
+              "expected jittered KRU Performance at 1280x800");
+        const auto &f = sparse.frame;
+        check(f.work == VERA_WORLD && f.effects == 15 && f.budget_ms == 0 && sparse.initialPose &&
+                  f.manual_camera && std::ranges::equal(f.eye, full.frame.eye) &&
+                  std::ranges::equal(f.target, full.frame.target),
+              "wrong sparse RT mask or Bistro camera");
+    }
+    const auto sparseCustom =
+        parse({"viewer", "--gpu", "1", "--height", "900", "--preset", "quality", "--scene", "other.vera",
+               "--sparse-rt", "--width", "1440", "--scale", "60", "--no-denoise"});
+    check(sparseCustom.config.gpu == 1 && sparseCustom.config.height == 900 &&
+              sparseCustom.config.width == 1440 && sparseCustom.config.temporal == 3 &&
+              sparseCustom.config.scale_percent == 60 && sparseCustom.config.jitter &&
+              !sparseCustom.initialPose,
+          "sparse RT overwrote explicit options or applied the Bistro pose to another scene");
+    reject({"viewer", "--sparse-rt"});
+    reject({"viewer", "--sparse-rt", "--scene", scene, "--rt", "0"});
+    reject({"viewer", "--scene", scene, "--rt", "7", "--sparse-rt"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--budget", "16.67"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--preset", "off"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--lights", "other.lights"});
+    for (auto option : {"--night", "--denoise", "--restir-di", "--reference-rt", "--independent-ao",
+                        "--restir-gi", "--restir-fast", "--forward", "--prepass", "--patches"})
+        reject({"viewer", "--scene", scene, option, "--sparse-rt"});
     reject({"vera-viewer", "--night"});
     reject({"vera-viewer", "--scene", scene, "--night", "--rt", "0"});
     reject({"vera-viewer", "--scene", scene, "--budget", "8", "--night"});

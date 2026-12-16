@@ -56,13 +56,17 @@ typedef enum VeraFlags {
     VERA_SER_VALIDATION = 1u << 22,
     VERA_SER_HITS = 1u << 23,
     VERA_SER_STRATUM = 1u << 24,
-    VERA_SER_SURFACE = 1u << 25
+    VERA_SER_SURFACE = 1u << 25,
+    VERA_DENOISE_RT = 1u << 26, /* filter coherent full-rate RT lighting before KRU */
+    // Trace a fixed grid of shadow, reflection and shared AO/GI queries. Requires
+    // resident deferred daylight RT, KRU and mask 15. Overrides adaptive limits.
+    VERA_SPARSE_RT = 1u << 27
 } VeraFlags;
 typedef struct VeraPointLight {
     float position[3], radius; /* world units, finite range */
     float intensity[3];        /* linear RGB radiant intensity */
 } VeraPointLight;
-// Configured path when all four effects run at 100%. Partial frames use fragment lighting.
+// Configured path when all four effects run at 100%. Sparse-only renderers return VERA_GI_NONE.
 typedef enum VeraFullRateGI {
     VERA_GI_NONE = 0,
     VERA_GI_FRAGMENT = 1,
@@ -125,7 +129,7 @@ typedef struct VeraTicket {
 typedef struct VeraMetrics {
     double gpu_ms, reconstruction_ms, cpu_ms;
     uint64_t gpu_end_ticks;
-    float rates[4];
+    float rates[4]; // fraction of input pixels scheduled per effect, including sparse edge cells
     uint64_t revision, bytes_read, ram_bytes, vram_bytes, ray_bytes;
     uint32_t missing_pages, environment;
     uint32_t selected_path, calibration_samples, upload_failures;

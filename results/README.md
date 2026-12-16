@@ -1,6 +1,6 @@
 # Vera measurements on 16 December 2026
 
-The repository includes the timing tables, replay tools, the [native café still](night/meshlet/Vera-Bistro-Cafe-3440x1440.png) and the [KRU motion still](night/kru-motion/motion.png). Other image, video and machine log links in the reports refer to local experiment outputs. Scene data and generated packs stay outside Git. See the [Bistro setup](../docs/bistro.md) for conversion instructions.
+The repository includes the timing tables, replay tools, the [native café still](night/meshlet/Vera-Bistro-Cafe-3440x1440.png), the [KRU motion still](night/kru-motion/motion.png) and the [denoising comparisons](night/kru-rays/README.md). Other image, video and machine log links in the reports refer to local experiment outputs. Scene data and generated packs stay outside Git. See the [Bistro setup](../docs/bistro.md) for conversion instructions.
 
 The RTX 4080 passed the million-triangle baseline. The tuned native scene path passed all 15 raster cases and 11 of 15 ray-traced cases. **The full release gate failed.** The city on the massive pack and the forest on all three packs exceeded their ray-traced deadlines.
 
@@ -8,7 +8,7 @@ The [Amazon Lumberyard Bistro report](bistro/README.md) compares native raster, 
 
 The [full-rate ray scheduling report](coherence/README.md) includes compute and reference paths, ray counts and alpha diagnostics. The [ReSTIR GI report](restir/README.md) compares the current shared-ray default with experimental diffuse path reuse. The [Fast ReSTIR visibility report](visibility/README.md) measures the optimized kernel, including a blocker audit and a slowed comparison.
 
-The [original KRU nighttime comparison](night/kru/README.md) covers Native AA, Quality, Balanced and Performance with synchronized camera motion and [corrected hedge geometry](night/hedge/README.md). The [KRU motion update](night/kru-motion/README.md) measures temporal error, fine edges and frame times before and after changes to Balanced and Performance. Earlier reports retain their original renderer and scene results.
+The [original KRU nighttime comparison](night/kru/README.md) covers Native AA, Quality, Balanced and Performance with synchronized camera motion and [corrected hedge geometry](night/hedge/README.md). The [KRU motion update](night/kru-motion/README.md) measures temporal error, fine edges and frame times before and after changes to Balanced and Performance. The [follow-up motion and ray denoising study](night/kru-rays/README.md) covers Native AA, Quality and Performance with separate measurements of KRU and the filter. Earlier reports retain their original renderer and scene results.
 
 The [meshlet hits and BLAS measurements](night/meshlet/README.md) include the full-resolution café render and paired memory and speed comparisons on the RTX 4080.
 

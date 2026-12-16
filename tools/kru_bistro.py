@@ -38,14 +38,16 @@ def table(path, rows):
         writer.writerows(rows)
 
 
-def run(args, preset, view, stem, raw=None):
+def run(args, preset, view, stem, raw=None, *, denoise=None, pose=None):
     temporal, scale, _, _ = PRESETS[preset]
     settings = ARGS.split()
     settings[settings.index("--scale")+1] = str(scale)
     settings[settings.index("--temporal")+1] = str(temporal)
     frames = 1 if raw and view == "cafe" and args.mode == "capture" else args.frames
+    if denoise is not None:
+        settings.append("--denoise" if denoise else "--no-denoise")
     cmd = [args.build / "vera-bench", "--scene", args.scene, "--lights", RIG, *settings,
-           "--warmup", args.warmup, "--frames", frames, *VIEWS[view].split()]
+           "--warmup", args.warmup, "--frames", frames, *(pose or VIEWS[view]).split()]
     cmd += (["--video-raw", raw, "--video-stride", 2] if raw else ["--csv", stem.with_suffix(".csv")])
     cmd = list(map(str, cmd))
     env = dict(os.environ, LC_ALL="C", VERA_TRACE_PROFILE="1",
@@ -61,6 +63,8 @@ def run(args, preset, view, stem, raw=None):
         raise RuntimeError(f"{log}\n{text[-1500:]}")
     header = next(line for line in text.splitlines() if " 3440x1440 " in line)
     required = set(SETTINGS.split()) - {"scale=100", "temporal=4"}
+    if denoise is not None:
+        required.add(f"denoise={int(denoise)}")
     required.update({f"scale={scale}", f"temporal={temporal}", f"frames={frames}", f"warmup={args.warmup}"})
     if required - set(header.split()):
         raise ValueError(f"Unexpected renderer settings in {log}: {header}")

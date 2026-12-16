@@ -42,6 +42,8 @@ From `build/`, run one command at a time. The first four use the same nighttime 
 ./vera-viewer --scene bistro/exterior.vera --rt --night --preset off
 ```
 
+Night mode enables [ray denoising](reconstruction.md#ray-denoising) with each KRU preset. Append `--no-denoise` to compare the same camera and preset with the filter disabled. The title shows `denoised` while the pass is active. The [motion and noise study](../results/night/kru-rays/README.md) compares Native AA, Quality and Performance with full RT. Use `--denoise` to request filtering explicitly on compatible daylight scenes with RT and KRU.
+
 Native AA uses full resolution. Quality, Balanced and Performance use 75%, 50% and one third per axis. `fast` is an alias for Performance. An explicit `--scale` overrides the preset scale. Native AA and Off require 100%, and Off rejects `--jitter`. Outside `--night`, add `--jitter` for subpixel sampling or omit it for fixed sampling. For the same café in daylight, run the following from `build/`.
 
 ```sh

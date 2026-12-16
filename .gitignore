@@ -13,7 +13,7 @@ __pycache__/
 !.env.example
 
 # Preserve benchmark sources and measurements. Keep bulky captures and
-# machine-specific diagnostics local, with two representative stills.
+# machine-specific diagnostics local, with representative stills.
 /results/**/*.png
 /results/**/*.mp4
 /results/**/*.log
@@ -22,3 +22,8 @@ __pycache__/
 !/results/night/meshlet/Vera-Bistro-Cafe-3440x1440.png
 !/results/night/kru-motion/motion.png
 !/results/night/kru-motion/**/*.log
+!/results/night/kru-rays/**/*.log
+!/results/night/kru-rays/motion.png
+!/results/night/kru-rays/noise.png
+*.csv
+*.log

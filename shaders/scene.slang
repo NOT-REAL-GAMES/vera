@@ -39,8 +39,8 @@ struct SceneUniforms {
     column_major float4x4 shadowVP;
     float4 probe;
     column_major float4x4 inverseVP;
-    float4 indirect; // x enables sparse gather, yz are the field extent, w enables KRU
-#if VERA_RESTIR_GI || VERA_DI_MODE == 1
+    float4 indirect; // x enables sparse gather, yz hold the gather extent or sparse RT stride, w is 0 for display, 1 for HDR, 2 for HDR with a ray guide
+#if VERA_RESTIR_GI || VERA_DI_MODE == 1 || defined(VERA_TRACE_FIELD)
     column_major float4x4 previousJitteredVP;
     column_major float4x4 previousScreenToWorld;
     uint4 reuse; // x is zero on a history reset
