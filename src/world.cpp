@@ -221,7 +221,10 @@ struct Batch {
         // draw them without a coverage shader, so order raster-only scenes too.
         // VERA_SOLID_DRAWS=0 restores one coverage-tested draw list for comparisons.
         const bool separate = enabledByDefault("VERA_SOLID_DRAWS");
-        auto ordered = rt || separate ? Rays::partition(s) : std::vector<uint32_t>{};
+        // VERA_ORDER_RASTER=0 or 1 overrides the index order of raster-only scenes.
+        const char *orderRaster = std::getenv("VERA_ORDER_RASTER");
+        const bool group = rt || (orderRaster ? std::strcmp(orderRaster, "0") != 0 : separate);
+        auto ordered = group ? Rays::partition(s) : std::vector<uint32_t>{};
         const auto &indices = ordered.empty() ? s.indices : ordered;
         auto solid = separate ? Rays::solidMaterials(s) : std::vector<uint8_t>{};
         if (std::ranges::none_of(solid, [](auto flag) { return flag != 0; }))
