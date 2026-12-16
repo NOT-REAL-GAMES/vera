@@ -339,16 +339,16 @@ struct Batch {
         const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
         // Compact culling appends clusters in arbitrary order, which lets
         // overlapping cutouts pass the depth test many times over. The
-        // near-first order built for AMD sparse RT also measured faster on the
-        // RTX 4080, so other devices use it for compact draws by default.
-        // Integrated AMD keeps selecting it through its sparse RT profile only.
-        // The hierarchical depth experiment needs the unordered command stream.
+        // near-first order built for AMD sparse RT also measured faster for
+        // other compact draws on the Raphael iGPU and the RTX 4080, so every
+        // compact scene with cutouts uses it. VERA_NEAR_FIRST=0 restores the
+        // arbitrary order outside the sparse profile. The hierarchical depth
+        // experiment needs the unordered command stream.
 #if VERA_OPT_HIZ
-        const bool nearFirstDefault = false;
+        const bool nearFirst = requested("VERA_NEAR_FIRST", false);
 #else
-        const bool nearFirstDefault = !integratedAMD;
+        const bool nearFirst = requested("VERA_NEAR_FIRST", true);
 #endif
-        const bool nearFirst = requested("VERA_NEAR_FIRST", nearFirstDefault);
         const bool orderCutouts = culling && indirectCount && (sparseAMD || nearFirst) &&
                                   std::ranges::any_of(s.materials, [](const auto &mat) {
                                       return mat.values[assets::Material::alpha_cutoff] != 0;
