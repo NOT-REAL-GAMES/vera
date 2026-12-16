@@ -24,8 +24,19 @@ STAGES = ("cpu_ms", "setup_ms", "ray_build_ms", "visibility_ms", "lighting_ms",
 DEADLINE = 1000 / 60
 
 
+def add_sparse_option(parser):
+    parser.add_argument("--sparse-rt", nargs="?", const="5x4", choices=("5x4", "2x4"),
+                        help="Trace all four effects once per input block (default 5x4)")
+
+
+def matches_sparse(config, grid):
+    return (config.get("sparse_rt") == "1") == bool(grid) and config.get("sparse_grid") == grid
+
+
 def mode(args):
-    return "sparse" if args.sparse_rt else "adaptive" if args.adaptive else "fixed"
+    if args.sparse_rt:
+        return "sparse" if args.sparse_rt == "5x4" else f"sparse-{args.sparse_rt}"
+    return "adaptive" if args.adaptive else "fixed"
 
 
 def summarize(args, text, rows):
@@ -38,15 +49,19 @@ def summarize(args, text, rows):
     if not required <= set(header.split()) or len(rows) != args.frames:
         raise ValueError(f"Unexpected renderer settings or incomplete run ({len(rows)} rows): {header}")
     config = dict(t.split("=", 1) for t in header.split() if "=" in t)
-    if (config.get("sparse_rt") == "1") != args.sparse_rt:
+    if not matches_sparse(config, args.sparse_rt):
         raise ValueError(f"Unexpected sparse RT setting: {header}")
+    if args.sparse_rt:
+        # Partial blocks at the right and bottom still schedule one site each.
+        sx, sy = map(int, args.sparse_rt.split("x"))
+        expected = math.ceil(427 / sx) * math.ceil(267 / sy) / (427 * 267)
     fps = re.search(r"^world indexed mask=15 run=1 fps=([\d.]+)", text, re.M)
     if not fps:
         raise ValueError("Missing host throughput for all four RT effects")
     for i, r in enumerate(rows):
         rates = [float(r[k]) for k in EFFECTS]
         if args.sparse_rt:
-            valid_rates = all(0 < rate < 1 for rate in rates)
+            valid_rates = all(abs(rate - expected) < 1e-7 for rate in rates)
         elif args.adaptive:
             valid_rates = all(0 < rate <= 1 for rate in rates)
         else:
@@ -105,7 +120,7 @@ def main():
     p.add_argument("--view", choices=("corner", "street", "travel"), default="corner")
     rates = p.add_mutually_exclusive_group()
     rates.add_argument("--adaptive", action="store_true", help="Let vera-bench adjust ray rates")
-    rates.add_argument("--sparse-rt", action="store_true", help="Request fixed sparse rates for all four effects")
+    add_sparse_option(rates)
     p.add_argument("--image", action="store_true", help="Render one extra untimed PPM at the final pose")
     p.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Additional vera-bench arguments")
     args = p.parse_args()
@@ -127,7 +142,7 @@ def main():
     if not args.adaptive:
         cmd.append("--fixed")
     if args.sparse_rt:
-        cmd.append("--sparse-rt")
+        cmd += ["--sparse-rt", args.sparse_rt]
     if args.image:
         cmd += ["--image", args.out / (stem + ".ppm")]
     cmd = list(map(str, [*cmd, *args.extra]))

@@ -18,7 +18,10 @@ float2 unpackPair(uint v) {
 // computed from a single offset. Scramble successive cycles relative to KRU.
 uint2 phase(uint2 step, uint frame) {
     uint period = step.x*step.y;
-    uint slot = (7*frame + frame/period) % period;
+    // Both strides visit every site. A stride of 7 would repeat the last
+    // site when the cycle offset advances on a 2x4 grid.
+    uint stride = period == 8u ? 3u : 7u;
+    uint slot = (stride*frame + frame/period) % period;
     return uint2(slot%step.x,slot/step.x);
 }
 

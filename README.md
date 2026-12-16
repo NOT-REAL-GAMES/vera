@@ -14,6 +14,8 @@ On Linux RTX 4080 systems, Vera’s full-rate night compute profile uses [meshle
 
 The [RTX 4080 shader execution reordering experiment](results/night/ser/README.md) includes native night captures, paired frame timings and a direct check of how the GPU regrouped invocations. The original compute pipeline remains the default.
 
+For a [daylight Bistro run on the Ryzen 9 7900X iGPU](results/amd-bistro/README.md), use `./vera-viewer --scene bistro/exterior.vera --gpu 1 --sparse-rt` from `build/`. Adjust the adapter index for your system. This mode defaults to 1280 × 800 with KRU Performance. Use [`--sparse-rt 2x4`](docs/viewer.md#sparse-rt-on-integrated-graphics) to sample all four ray effects more densely than the default 5 × 4 grid.
+
 ## Build on Linux
 
 Use CMake 3.25 or later, Ninja, a C++23 compiler, Python 3, the Vulkan 1.4 headers and loader, GLM and Slang with SPIR-V support. Put `slangc` on PATH, set VULKAN_SDK or pass `-DSLANGC=/path/to/slangc`. SDL3 is required for the viewer. Set `-DVERA_VIEWER=OFF` for a headless build. Install zlib development headers for compressed packs.

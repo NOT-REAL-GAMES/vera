@@ -60,7 +60,8 @@ typedef enum VeraFlags {
     VERA_DENOISE_RT = 1u << 26, /* filter coherent full-rate RT lighting before KRU */
     // Trace a fixed grid of shadow, reflection and shared AO/GI queries. Requires
     // resident deferred daylight RT, KRU and mask 15. Overrides adaptive limits.
-    VERA_SPARSE_RT = 1u << 27
+    VERA_SPARSE_RT = 1u << 27,
+    VERA_SPARSE_2X4 = 1u << 28 /* use with VERA_SPARSE_RT for one site per 2x4 block instead of 5x4 */
 } VeraFlags;
 typedef struct VeraPointLight {
     float position[3], radius; /* world units, finite range */

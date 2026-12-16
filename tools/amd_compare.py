@@ -14,7 +14,7 @@ import subprocess
 
 import numpy as np
 
-from amd_bistro import SETTINGS
+from amd_bistro import SETTINGS, add_sparse_option, matches_sparse
 from night_trials import POSES, SCENE, digest
 
 W, H = 1280, 800
@@ -26,7 +26,7 @@ def capture(args, raw, log):
            "--warmup", args.warmup, "--frames", args.frames, *POSES[args.view].split(),
            "--video-raw", raw, "--video-stride", 1]
     if args.sparse_rt:
-        cmd.append("--sparse-rt")
+        cmd += ["--sparse-rt", args.sparse_rt]
     cmd = list(map(str, cmd))
     env = dict(os.environ, LC_ALL="C", VERA_TRACE_PROFILE="1")
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(args.build.resolve()), env.get("LD_LIBRARY_PATH"))))
@@ -39,8 +39,9 @@ def capture(args, raw, log):
     header = next((line for line in text.splitlines() if " driver=" in line and " frames=" in line), "")
     required = {"1280x800", f"frames={args.frames}", f"warmup={args.warmup}",
                 "pipeline=deferred", "scale=33", "temporal=1", "jitter=1"}
+    config = dict(t.split("=", 1) for t in header.split() if "=" in t)
     if (run.returncode or not re.search(r"\b(AMD|RADV)\b", header, re.I)
-            or not required <= set(header.split()) or ("sparse_rt=1" in header.split()) != args.sparse_rt
+            or not required <= set(header.split()) or not matches_sparse(config, args.sparse_rt)
             or f"untimed RGBA8 frames={args.frames}" not in text.splitlines()):
         raise RuntimeError(f"Check capture settings in {log}\n{text[-1200:]}")
 
@@ -91,7 +92,7 @@ def main():
     p.add_argument("--view", choices=("corner", "travel"), default="corner")
     p.add_argument("--warmup", type=int, default=60)
     p.add_argument("--frames", type=int, default=120)
-    p.add_argument("--sparse-rt", action="store_true")
+    add_sparse_option(p)
     p.add_argument("--analyze-only", action="store_true", help="Read existing raw files without running Vera")
     args = p.parse_args()
     if args.gpu < 0 or args.frames < 2 or args.warmup < 0:
@@ -101,6 +102,8 @@ def main():
     if args.label == args.reference:
         p.error("Use distinct capture and reference labels")
     stem = f"{args.label}-{args.view}"
+    if args.sparse_rt and args.sparse_rt != "5x4":
+        stem += f"-{args.sparse_rt}"
     raw = args.raw / (stem + ".rgba")
     args.out.mkdir(parents=True, exist_ok=True)
     ref = sequence(args.raw / f"{args.reference}-{args.view}.rgba", args.frames) if args.reference else None

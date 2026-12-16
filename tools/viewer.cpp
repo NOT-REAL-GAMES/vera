@@ -70,6 +70,9 @@ struct Display {
     VkSurfaceKHR surface{};
     VkSwapchainKHR chain{};
     VkPresentModeKHR presentMode{};
+    SDL_Renderer *screen{};
+    SDL_Texture *upload{};
+    std::vector<uint32_t> pixels;
     std::vector<VkImage> images;
     std::array<VkSemaphore, VERA_IN_FLIGHT> acquire{};
     std::vector<VkSemaphore> rendered;
@@ -83,11 +86,29 @@ struct Display {
             vkDestroySemaphore(gpu.device, sem, nullptr);
         for (auto sem : acquire)
             vkDestroySemaphore(gpu.device, sem, nullptr);
-        vkDestroySwapchainKHR(gpu.device, chain, nullptr);
+        if (screen)
+            SDL_DestroyRenderer(screen); // Also owns the upload texture.
+        if (chain)
+            vkDestroySwapchainKHR(gpu.device, chain, nullptr);
         if (surface)
             SDL_Vulkan_DestroySurface(gpu.instance, surface, nullptr);
     }
+    const char *presentation() const { return screen ? "CPU copy" : modeName(presentMode); }
     bool init(SDL_Window *window, VkExtent2D requested, VkPresentModeKHR preferred) {
+        if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_VULKAN)) {
+            screen = SDL_CreateRenderer(window, nullptr);
+            sdl(screen != nullptr);
+            if (preferred == VK_PRESENT_MODE_FIFO_KHR)
+                sdl(SDL_SetRenderVSync(screen, 1));
+            upload = SDL_CreateTexture(screen, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
+                                       int(requested.width), int(requested.height));
+            sdl(upload != nullptr);
+            sdl(SDL_SetTextureBlendMode(upload, SDL_BLENDMODE_NONE));
+            pixels.resize(size_t(requested.width) * requested.height);
+            std::cout << "Vera presentation | " << SDL_GetCurrentVideoDriver() << " | CPU copy via "
+                      << SDL_GetRendererName(screen) << std::endl;
+            return true;
+        }
         auto extent = requested;
         sdl(SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &surface));
         VkBool32 supported{};
@@ -177,6 +198,18 @@ struct Display {
     }
     enum class Result { Presented, Retry, Rebuild };
     Result show(VeraFrame &frame) {
+        if (screen) {
+            // The display GPU may be unable to import the rendering GPU's images.
+            frame.capture = 1;
+            auto ticket = renderer.render(frame);
+            stats = renderer.wait(ticket.value);
+            if (!vera_read(renderer.get(), ticket.value, pixels.data(), nullptr, pixels.size()))
+                throw std::runtime_error(vera_error());
+            sdl(SDL_UpdateTexture(upload, nullptr, pixels.data(), upload->w * int(sizeof(uint32_t))));
+            sdl(SDL_RenderTexture(screen, upload, nullptr, nullptr));
+            sdl(SDL_RenderPresent(screen));
+            return Result::Presented;
+        }
         if (pending[slot])
             stats = renderer.wait(pending[slot]);
         uint32_t idx = 0;
@@ -288,7 +321,7 @@ struct Navigation {
             auto eye = f.manual_camera ? f.eye : route.eye;
             auto target = f.manual_camera ? f.target : route.target;
             std::printf("--width %u --height %u --time %.9g --rt %u --eye %.9g %.9g %.9g --target %.9g %.9g "
-                        "%.9g%s%s%s%s%s%s%s%s --scale %u --temporal %u%s%s --gpu %u%s\n",
+                        "%.9g%s%s%s%s%s%s%s%s --scale %u --temporal %u%s%s --gpu %u",
                         o.config.width, o.config.height, f.seconds, f.effects, eye[0], eye[1], eye[2],
                         target[0], target[1], target[2], o.config.flags & VERA_RESIDENT ? " --resident" : "",
                         o.config.flags & VERA_DAYLIGHT ? " --daylight" : "",
@@ -298,8 +331,10 @@ struct Navigation {
                         o.reuseDirect ? " --restir-di" : "",
                         o.config.flags & VERA_RESTIR_FAST ? " --restir-fast" : "", o.config.scale_percent,
                         o.config.temporal, o.config.jitter ? " --jitter" : "",
-                        f.effects && (o.config.flags & VERA_DENOISE_RT) ? " --denoise" : "", o.config.gpu,
-                        o.config.flags & VERA_SPARSE_RT ? " --sparse-rt --fixed" : "");
+                        f.effects && (o.config.flags & VERA_DENOISE_RT) ? " --denoise" : "", o.config.gpu);
+            if (o.config.flags & VERA_SPARSE_RT)
+                std::printf(" --sparse-rt %s --fixed", vera::sparseGrid(o.config));
+            std::putchar('\n');
             std::fflush(stdout);
         }
         if (key == SDL_SCANCODE_SPACE)
@@ -361,12 +396,15 @@ int main(int argc, char **argv) try {
     sdl(SDL_Init(SDL_INIT_VIDEO));
     auto &cfg = opts.config;
     auto &frame = opts.frame;
-    window.handle =
-        SDL_CreateWindow("Vera", int(cfg.width), int(cfg.height),
-                         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (cfg.flags & VERA_PRESENT)
+        flags |= SDL_WINDOW_VULKAN;
+    window.handle = SDL_CreateWindow("Vera", int(cfg.width), int(cfg.height), flags);
     sdl(window.handle != nullptr);
-    cfg.instance_extensions = SDL_Vulkan_GetInstanceExtensions(&cfg.instance_extension_count);
-    sdl(cfg.instance_extensions != nullptr);
+    if (cfg.flags & VERA_PRESENT) {
+        cfg.instance_extensions = SDL_Vulkan_GetInstanceExtensions(&cfg.instance_extension_count);
+        sdl(cfg.instance_extensions != nullptr);
+    }
     std::cout << controls;
     std::unique_ptr<Display> display;
     Navigation nav;
@@ -459,16 +497,16 @@ int main(int argc, char **argv) try {
                 std::snprintf(
                     title, sizeof(title),
                     "Vera | %s | %ux%u | %.1f FPS | %s | GPU %.2f ms | %s | visibility %.2f | shade "
-                    "%.2f | glass %.2f | RT %x%s%s | missing %u%s",
-                    mode, cfg.width, cfg.height, sinceTitle / elapsed, modeName(display->presentMode),
-                    m.gpu_ms, technique, m.visibility_ms, m.lighting_ms, m.glass_ms, frame.effects,
-                    sparse ? " sparse" : labels[gi],
+                    "%.2f | glass %.2f | RT %x%s%s%s | missing %u%s",
+                    mode, cfg.width, cfg.height, sinceTitle / elapsed, display->presentation(), m.gpu_ms,
+                    technique, m.visibility_ms, m.lighting_ms, m.glass_ms, frame.effects,
+                    sparse ? " sparse " : labels[gi], sparse ? vera::sparseGrid(cfg) : "",
                     gi > VERA_GI_FRAGMENT && (cfg.flags & VERA_DENOISE_RT) ? " denoised" : "",
                     m.missing_pages, nav.frozen ? " | streaming paused" : "");
             } else
                 std::snprintf(title, sizeof(title),
                               "Vera | %s | %ux%u | %.1f FPS | %s | GPU %.2f ms | path %u", mode, cfg.width,
-                              cfg.height, sinceTitle / elapsed, modeName(display->presentMode), m.gpu_ms,
+                              cfg.height, sinceTitle / elapsed, display->presentation(), m.gpu_ms,
                               m.selected_path);
             SDL_SetWindowTitle(window.handle, title);
             lastTitle = submitted;

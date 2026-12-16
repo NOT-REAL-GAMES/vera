@@ -1,4 +1,5 @@
 #include "point_lights.hpp"
+#include "sparse_options.hpp"
 #include <vera/vera.hpp>
 #include <algorithm>
 #include <array>
@@ -54,7 +55,8 @@ void usage() {
   --verify   check primitive IDs and depth in an untimed grid run
   --validate enable Khronos validation
   --scene FILE --rt MASK --all-effects --fixed --teleport
-  --sparse-rt   sparse daylight RT with --resident --deferred --compact --rt 15
+  --sparse-rt [5x4|2x4]   sparse daylight RT with --resident --deferred --compact --rt 15
+      Traces one site per input block (default 5x4, higher density 2x4).
       Requires --scene, --fixed and --temporal 1..4. Reports misses against 60 FPS.
   --reference-rt | --independent-ao | --restir-gi | --restir-fast
       Coherent full-rate daylight shares AO and GI by default.
@@ -126,7 +128,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--resident")
             c.flags |= VERA_RESIDENT;
         else if (k == "--sparse-rt")
-            c.flags |= VERA_SPARSE_RT;
+            vera::parseSparseRT(c, i, argc, argv);
         else if (k == "--reference-rt")
             c.flags |= VERA_REFERENCE_RT;
         else if (k == "--independent-ao")
@@ -592,7 +594,7 @@ int main(int argc, char **argv) try {
                  : (o.config.flags & VERA_RESTIR_FAST)    ? "restir-fast"
                                                           : "none");
     if (o.config.flags & VERA_SPARSE_RT)
-        cout << " sparse_rt=1";
+        cout << " sparse_rt=1 sparse_grid=" << vera::sparseGrid(o.config);
     else if (o.config.scene && (o.config.flags & VERA_ENABLE_RT)) {
         constexpr const char *labels[] = {"none", "fragment", "shared", "independent", "restir", "fast"};
         cout << " full_rate_gi=" << labels[v.fullRateGI()];

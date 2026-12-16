@@ -1,4 +1,5 @@
 #pragma once
+#include "sparse_options.hpp"
 #include <vera/vera.h>
 #include <algorithm>
 #include <bit>
@@ -79,21 +80,24 @@ struct Options {
                 std::cout
                     << "vera-viewer [--scene path.vera] [--frames N] [--validate] [--gpu N]\n"
                        "            [--width N] [--height N] [--patches] [--start seconds]\n"
-                       "            [--vsync | --no-vsync | --present auto|mailbox|immediate|fifo]\n"
+                       "            [--vsync | --no-vsync | --present auto|mailbox|immediate|fifo] "
+                       "[--cpu-present]\n"
                        "            [--rt [0..15]] [--budget ms] [--jitter] [--scale 25..100]\n"
                        "            [--reference-rt | --independent-ao | --restir-gi | --restir-fast]\n"
                        "            [--preset performance|balanced|quality|native|off] [--fly]\n"
                        "            [--denoise | --no-denoise]\n"
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
-                       "            [--sparse-rt | --night] [--lights FILE [--restir-di]]\n"
+                       "            [--sparse-rt [5x4|2x4] | --night] [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
                        "--sparse-rt uses all four effects at sparse rates on a resident deferred daylight\n"
-                       "scene with compact draws. Defaults to 1280x800 and jittered KRU Performance.\n"
+                       "scene with compact draws. Defaults to 5x4, 1280x800 and jittered KRU Performance.\n"
+                       "Use --sparse-rt 2x4 for one sample site per 8 input pixels instead of 20.\n"
                        "--night loads night.lights beside the scene unless --lights is supplied.\n"
                        "It enables fixed --rt 15, resident deferred rendering, compact draws, ReSTIR DI\n"
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
                        "KRU presets default to 1/3, 50%, 75%, and 100% per axis. --scale overrides.\n"
                        "Denoising runs on coherent full-rate RT frames with KRU. Default on for --night.\n"
+                       "--cpu-present copies frames through host memory for incompatible display GPUs.\n"
                        "Auto prefers mailbox, then FIFO. --vsync selects FIFO. --no-vsync tries\n"
                        "immediate (can tear), then mailbox, then FIFO. The title shows the active mode.\n"
                     << controls;
@@ -104,6 +108,8 @@ struct Options {
                 limit = number<uint32_t>(value());
             else if (arg == "--gpu")
                 config.gpu = number<uint32_t>(value());
+            else if (arg == "--cpu-present")
+                config.flags &= ~VERA_PRESENT;
             else if (arg == "--vsync")
                 preferredMode = VK_PRESENT_MODE_FIFO_KHR;
             else if (arg == "--no-vsync")
@@ -137,7 +143,7 @@ struct Options {
             else if (arg == "--restir-fast")
                 config.flags |= VERA_RESTIR_FAST;
             else if (arg == "--sparse-rt")
-                config.flags |= VERA_SPARSE_RT;
+                parseSparseRT(config, i, argc, argv);
             else if (arg == "--night")
                 night = true;
             else if (arg == "--lights") {

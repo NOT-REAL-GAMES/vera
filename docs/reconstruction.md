@@ -57,7 +57,7 @@ Two alternating histories each hold RGBA16F color and weight plus R32F depth. Th
 
 ## Ray denoising
 
-The viewer enables `--denoise` with `--night` and any active KRU preset. Use `--no-denoise` for the same reconstruction without ray filtering. The C API flag `VERA_DENOISE_RT` and the benchmark switch `--denoise` are opt-in. They require RT, KRU and a world compatible with [coherent lighting](rendering-pipeline.md). This path currently requires an NVIDIA GPU, a resident deferred scene and the daylight lighting model, which the night preset also uses. Partial ray masks and reduced-rate frames on the fragment path skip filtering.
+The viewer enables `--denoise` with `--night` and any active KRU preset. Use `--no-denoise` for the same reconstruction without ray filtering. The C API flag `VERA_DENOISE_RT` and the benchmark switch `--denoise` are opt-in. They require RT, KRU and a world compatible with [coherent lighting](rendering-pipeline.md). This path currently requires an NVIDIA GPU or an AMD Raphael iGPU (1002:164e), a resident deferred scene and the daylight lighting model, which the night preset also uses. Partial ray masks and reduced-rate frames on the fragment path skip filtering.
 
 ReSTIR selects and reuses light or path samples. A separate [Slang pass](../shaders/denoise.slang) cleans residual variation after full-rate opaque lighting and before glass and KRU. The lighting shader saves the stochastic local light, indirect diffuse lighting with AO and a roughness-weighted share of reflections. It leaves emission, the moon term, sharp reflections and exhaustive local-light reference shading out of the guide. The guide divides out a bounded approximation of base color to preserve texture detail.
 

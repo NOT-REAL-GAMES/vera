@@ -18,7 +18,23 @@ For [Bistro at night](bistro.md#night-lighting), run `./vera-viewer --scene bist
 
 For manual configuration, use `--lights FILE --resident --deferred --rt 15` and optionally add `--restir-di` or `--restir-fast`. Point lights require the coherent compute path and a fixed full ray budget. **R** and **1–4** remain disabled while point lights are active. See [nighttime captures and timings](../results/night/README.md).
 
+## Sparse RT on integrated graphics
+
+From `build/`, run `./vera-viewer --gpu 1 --scene bistro/exterior.vera --sparse-rt`. Use the index of your rendering GPU. The [Raphael benchmark](../results/amd-bistro/README.md) uses jittered KRU Performance with a 427 × 267 input and a 1280 × 800 output. The viewer allows other dimensions and active KRU presets.
+
+On the Steam Deck, try these launch options with `build/` as the working directory.
+
+```sh
+./vera-viewer --scene bistro/exterior.vera --sparse-rt 2x4
+```
+
+The grid specifies how many **input** pixels share one sample site. Bare `--sparse-rt` and `--sparse-rt 5x4` use the original grid. At the default resolution the 2×4 grid schedules 14,338 sites per frame, up from 5,762. KRU and the output resolution stay the same. Check the title for `RT f sparse 2x4`. Press **F6** to print a matching benchmark command line, including the grid and camera pose.
+
+Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It keeps shadows, reflections, AO and GI enabled together. It cannot be combined with night lighting, point lights, adaptive budgets, RT overrides or the separate ray denoiser.
+
 ## Presentation and V-Sync
+
+If the desktop cannot import images from the rendering GPU, append `--cpu-present`. Vera still renders on the selected GPU. The viewer waits for each frame, copies the final color through host memory and uploads it to SDL for display. The title shows **CPU copy**. This adds latency and bandwidth cost. Use `--vsync` to request SDL synchronization. Vulkan swapchain modes apply only to the default presentation path.
 
 From `build/`, try `./vera-viewer --scene bistro/exterior.vera --rt --night --preset balanced --no-vsync`. The viewer lists the available modes for the current SDL window, reports any fallback and shows the active Vulkan presentation mode next to the FPS counter. It checks support again when rebuilding the swapchain.
 

@@ -155,7 +155,7 @@ struct Batch {
     Batch(Context &c, std::shared_ptr<const assets::Scene> src, bool rt, bool skipCulling, bool compact,
           bool primitiveBase, std::unique_ptr<Buffer> reuse, uint64_t maxTexture,
           std::unique_ptr<TextureArray> *cache, uint64_t cacheBudget, bool coherent, bool geometricNormals,
-          VkExtent2D depthExtent)
+          VkExtent2D depthExtent, bool sparseRT)
         : scene(std::move(src)), texture(std::move(reuse)) {
         auto &s = *scene;
         require(!s.vertices.empty() && !s.indices.empty() && !s.materials.empty(), "empty asset");
@@ -181,11 +181,13 @@ struct Batch {
                : 0;
         // CPU metadata always uses the source indices. The uploaded vertex
         // permutation is paired with an inverse index remap for every draw.
-#if VERA_OPT_REMAP || VERA_OPT_VERTEX
         std::vector<uint32_t> mapping;
-#endif
+        // Improve vertex fetch locality on Raphael without allocating a second vertex buffer.
+        bool remap = sparseRT && isRaphael(c.props);
 #if VERA_OPT_REMAP
-        if (cache && coherent && simple) {
+        remap = true;
+#endif
+        if (remap && cache && coherent && simple) {
             mapping = firstUseMap(s.vertices.size(), indices);
             auto vbBytes = s.vertices.size() * sizeof(assets::Vertex);
             auto ibBytes = indices.size() * sizeof(uint32_t);
@@ -199,9 +201,7 @@ struct Batch {
                 static_cast<assets::Vertex *>(vb.mapped)[mapping[i]] = s.vertices[i];
             std::transform(indices.begin(), indices.end(), static_cast<uint32_t *>(ib.mapped),
                            [&](uint32_t id) { return mapping[id]; });
-        } else
-#endif
-        {
+        } else {
             fill(vb, s.vertices, build | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
             fill(ib, indices, build | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         }
@@ -432,7 +432,7 @@ struct World::Impl {
     Layout computeLayout, rayLayout;
     SerPipeline raygen;
     Buffer resolvedDI;
-    static constexpr VkExtent2D sparseStep{5, 4};
+    const VkExtent2D sparseStep;
     VkExtent2D sparseExtent{};
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
     Image rayGuide;
@@ -518,7 +518,8 @@ struct World::Impl {
     vec4 current{1};
     bool rt, discardPending = false;
     Impl(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
-        : ctx(c), config(cfg), input(in), rt(cfg.flags & VERA_ENABLE_RT) {
+        : ctx(c), config(cfg), input(in), sparseStep{(cfg.flags & VERA_SPARSE_2X4) ? 2u : 5u, 4u},
+          rt(cfg.flags & VERA_ENABLE_RT) {
         if (cfg.ram_bytes)
             budget.ram = cfg.ram_bytes;
         if (cfg.vram_bytes)
@@ -653,7 +654,8 @@ struct World::Impl {
                 ? &texArray
                 : nullptr,
             budget.vram, wantsCoherentRT(ctx, config),
-            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input);
+            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input,
+            config.flags & VERA_SPARSE_RT);
     }
     void setupReservoirs() {
         // One 32-byte PackedGI record per pixel or 2x2 quad in each of two histories.

@@ -9,11 +9,10 @@
 #include <vector>
 
 namespace {
-// Performance reconstructs from 87 x 49. Both the 5 x 4 sampling lattice
-// and the compute workgroups have incomplete rows and columns.
+// Performance reconstructs from 87 x 49. Both sampling grids and their
+// compute workgroups have incomplete rows and columns.
 constexpr uint32_t width = 261, height = 147, pixels = width * height;
 constexpr uint32_t w = (width + 1) / 3, h = (height + 1) / 3;
-constexpr float rate = float(((w + 4) / 5) * ((h + 3) / 4)) / float(w * h);
 using Image = std::vector<uint32_t>;
 using Renderer = std::unique_ptr<Vera, decltype(&vera_destroy)>;
 struct Unsupported {};
@@ -61,7 +60,8 @@ void checkFrame(const Image &image, const std::vector<float> &depth) {
 // Use identical frame indices and jitter after the cut, but build up distinct
 // sparse lighting and KRU histories beforehand. Neither history may leak.
 constexpr size_t cut = 3;
-using Sequence = std::array<Image, cut + 3>;
+// Cross a full phase cycle, including the scramble at the cycle boundary.
+using Sequence = std::array<Image, cut + 21>;
 Sequence run(const VeraConfig &cfg, float start) {
     Renderer renderer(vera_create(&cfg), vera_destroy);
     if (!renderer) {
@@ -88,6 +88,8 @@ Sequence run(const VeraConfig &cfg, float start) {
     f.budget_ms = 0;
 
     Sequence images;
+    const auto columns = (cfg.flags & VERA_SPARSE_2X4) ? (w + 1) / 2 : (w + 4) / 5;
+    const float rate = float(columns * ((h + 3) / 4)) / float(w * h);
     std::vector<float> depth(w * h);
     for (size_t i = 0; i < images.size(); ++i) {
         f.camera_cut = i == 0 || i == cut;
@@ -106,6 +108,15 @@ Sequence run(const VeraConfig &cfg, float start) {
     }
     check(!vera_validation_errors(v), "Vulkan validation errors");
     return images;
+}
+
+Image checkReplay(const VeraConfig &cfg) {
+    auto left = run(cfg, -1.f);
+    const auto right = run(cfg, 1.f);
+    check(left[cut - 1] != right[cut - 1], "camera did not change the room");
+    for (size_t i = cut; i < left.size(); ++i)
+        check(left[i] == right[i], "pre-cut lighting or KRU history leaked into replay");
+    return std::move(left[cut]);
 }
 } // namespace
 
@@ -127,11 +138,12 @@ int main(int argc, char **argv) try {
     if (std::getenv("VERA_TEST_VALIDATE"))
         cfg.flags |= VERA_VALIDATE;
     testOptions(cfg);
-    const auto left = run(cfg, -1.f);
-    const auto right = run(cfg, 1.f);
-    check(left[cut - 1] != right[cut - 1], "camera did not change the room");
-    for (size_t i = cut; i < left.size(); ++i)
-        check(left[i] == right[i], "pre-cut lighting or KRU history leaked into replay");
+    const auto baseline = checkReplay(cfg);
+    cfg.flags |= VERA_SPARSE_2X4;
+    testOptions(cfg);
+    check(checkReplay(cfg) != baseline, "2x4 and 5x4 produced identical shading");
+    cfg.flags &= ~VERA_SPARSE_RT;
+    reject(cfg);
     return 0;
 } catch (const Unsupported &) {
     return 77;

@@ -37,9 +37,17 @@ The [RTX 4080 SER experiment](../results/night/ser/README.md) adds a separate, o
 
 The build excludes SER by default. Even with `-DVERA_SER=ON`, leaving out `--ser` uses the standard compute path. Select `--ser raygen` to run the split control. The seven hint variants each insert one static `OpReorderThreadWithHintNV` site. Some invocations skip it, for example when a bounce selects no lamp. The [Khronos instruction definition](https://github.khronos.org/SPIRV-Registry/extensions/NV/SPV_NV_shader_invocation_reorder.html) restricts this operation to ray generation. The normal compute kernel stays intact. Turning DI off on a renderer created with a raygen flag selects fresh direct sampling in compute. Turning it back on invalidates history and restores the selected raygen variant.
 
-Eligible NVIDIA resident daylight scenes use [32-byte triangle records](../src/hit_cache.hpp) containing three half-precision UV pairs, a material ID with flags and three octahedrally encoded normals. UVs must round-trip exactly and normals must be unit length within tolerance. This halves the 64-byte record allocation and saves 86.43 MiB on Bistro. A 528 MiB hardware-filtered base texture array remains. The scene buffer counters exclude acceleration structures and frame targets.
+Eligible resident daylight scenes on NVIDIA and AMD Raphael GPUs use [32-byte triangle records](../src/hit_cache.hpp) containing three half-precision UV pairs, a material ID with flags and three octahedrally encoded normals. UVs must round-trip exactly and normals must be unit length within tolerance. This halves the 64-byte record allocation and saves 86.43 MiB on Bistro. A 528 MiB hardware-filtered base texture array remains. The scene buffer counters exclude acceleration structures and frame targets.
 
 The fast path requires deferred visibility, a supported resident texture cache, all four rates at 100% and simple opaque or qualifying cutout materials. Graphs, coat, fuzz, subsurface, thin film and transmission disqualify the specialized material variant. Unsupported assets, devices or budgets retain the compatible path. Use `--reference-rt` or `VERA_REFERENCE_RT` to force the earlier fragment path and full-precision hit cache where the budget permits. Compact records can also serve the partial-rate fragment shader for an eligible scene.
+
+## Sparse daylight RT
+
+With `VERA_SPARSE_RT`, the [sparse shader](../shaders/sparse.slang) shifts one sample per 5 × 4 block of input pixels each frame. Add `VERA_SPARSE_2X4` at renderer creation for 2 × 4 blocks. The trace workgroup stays 8 × 4 threads in both modes. Each cycle visits every position in a complete block once, over 20 or 8 frames respectively. Partial blocks at the right and bottom clamp their sample to the last valid pixel.
+
+The shader traces all four effects at the selected density. It skips sky, traces sun visibility on sun-facing surfaces and traces reflection and diffuse rays. AO uses the diffuse hit distance. Reprojection checks surface compatibility before accumulating indirect light. Shadow visibility stays current. A second dispatch reconstructs lighting at every input pixel using depth and normals, then KRU resolves the output. Thin shadows, foliage and reflections can lose detail.
+
+On the Raphael iGPU, eligible sparse batches upload vertices in first-use order and apply the corresponding index remap. Rasterization and BLAS construction share the reordered buffers. CPU geometry, triangle order and primitive IDs stay unchanged.
 
 ## Nighttime direct lighting
 

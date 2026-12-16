@@ -84,6 +84,8 @@ struct Vera {
         auto variant =
             cfg.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
         require((variant & (variant - 1u)) == 0, "conflicting ray tracing variants");
+        require(!(cfg.flags & VERA_SPARSE_2X4) || (cfg.flags & VERA_SPARSE_RT),
+                "the 2x4 grid requires sparse RT");
         if (cfg.flags & VERA_SPARSE_RT) {
             constexpr auto required = VERA_ENABLE_RT | VERA_RESIDENT | VERA_DEFERRED | VERA_DAYLIGHT;
             require(cfg.scene && cfg.temporal && (cfg.flags & required) == required,

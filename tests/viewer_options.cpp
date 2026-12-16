@@ -34,6 +34,10 @@ int main() {
     constexpr VkPresentModeKHR synced[] = {fifo, mailbox};
     constexpr VkPresentModeKHR noMailbox[] = {fifo, immediate};
     constexpr VkPresentModeKHR onlyFIFO[] = {fifo};
+    auto copied = parse({"viewer", "--cpu-present", "--gpu", "1", "--scene", scene, "--sparse-rt"});
+    check((parse({"viewer"}).config.flags & VERA_PRESENT) && !(copied.config.flags & VERA_PRESENT) &&
+              (copied.config.flags & VERA_SPARSE_RT) && copied.config.gpu == 1 && copied.frame.effects == 15,
+          "CPU presentation should only remove the Vulkan swapchain requirement");
     check(parse({"viewer"}).preferredMode == mailbox &&
               parse({"viewer", "--present", "auto"}).preferredMode == mailbox &&
               parse({"viewer", "--present", "mailbox"}).preferredMode == mailbox,
@@ -127,6 +131,7 @@ int main() {
           "specialized defaults leaked into a daylight launch");
     for (const auto &sparse :
          {parse({"viewer", "--scene", scene, "--sparse-rt"}),
+          parse({"viewer", "--scene", scene, "--sparse-rt", "5x4"}),
           parse({"viewer", "--sparse-rt", "--rt", "15", "--scene", scene, "--deferred"})}) {
         const auto &cfg = sparse.config;
         check(cfg.flags == (VERA_PRESENT | VERA_SPARSE_RT | VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT |
@@ -142,6 +147,13 @@ int main() {
                   std::ranges::equal(f.target, full.frame.target),
               "wrong sparse RT mask or Bistro camera");
     }
+    const auto denser = parse({"viewer", "--sparse-rt", "2x4", "--scene", scene});
+    const auto baseline = parse({"viewer", "--scene", scene, "--sparse-rt"});
+    check(denser.config.flags == (baseline.config.flags | VERA_SPARSE_2X4) &&
+              denser.config.scale_percent == 33 && denser.config.temporal == 1 &&
+              denser.frame.effects == 15 && std::string_view(vera::sparseGrid(denser.config)) == "2x4" &&
+              std::string_view(vera::sparseGrid(baseline.config)) == "5x4",
+          "2x4 should only change the sparse sampling grid");
     const auto sparseCustom =
         parse({"viewer", "--gpu", "1", "--height", "900", "--preset", "quality", "--scene", "other.vera",
                "--sparse-rt", "--width", "1440", "--scale", "60", "--no-denoise"});
@@ -151,6 +163,9 @@ int main() {
               !sparseCustom.initialPose,
           "sparse RT overwrote explicit options or applied the Bistro pose to another scene");
     reject({"viewer", "--sparse-rt"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--sparse-rt", "5x4"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "0x4"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--night"});
     reject({"viewer", "--sparse-rt", "--scene", scene, "--rt", "0"});
     reject({"viewer", "--scene", scene, "--rt", "7", "--sparse-rt"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "--budget", "16.67"});
