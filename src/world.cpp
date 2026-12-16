@@ -217,13 +217,21 @@ struct Batch {
         : scene(std::move(src)), texture(std::move(reuse)) {
         auto &s = *scene;
         require(!s.vertices.empty() && !s.indices.empty() && !s.materials.empty(), "empty asset");
-        // Grouping solid triangles ahead of cutouts also lets raster passes
-        // draw them without a coverage shader, so order raster-only scenes too.
-        // VERA_SOLID_DRAWS=0 restores one coverage-tested draw list for comparisons.
-        const bool separate = enabledByDefault("VERA_SOLID_DRAWS");
-        // VERA_ORDER_RASTER=0 or 1 overrides the index order of raster-only scenes.
-        const char *orderRaster = std::getenv("VERA_ORDER_RASTER");
-        const bool group = rt || (orderRaster ? std::strcmp(orderRaster, "0") != 0 : separate);
+        const auto requested = [](const char *name, bool fallback) {
+            const char *value = std::getenv(name);
+            return value ? std::strcmp(value, "0") != 0 : fallback;
+        };
+        // Solid geometry can skip the coverage shader in a draw list of its
+        // own. That measured faster on the RTX 4080 and slower on the Raphael
+        // iGPU, whose near-first order relies on one list for both classes.
+        // VERA_SOLID_DRAWS=0 or 1 overrides the choice for comparisons.
+        const bool integratedAMD =
+            c.props.vendorID == 0x1002 && c.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        const bool separate = requested("VERA_SOLID_DRAWS", !integratedAMD);
+        // Ray tracing needs solid triangles grouped ahead of cutouts. Raster-only
+        // scenes keep their source order, where compact draws measured faster,
+        // unless VERA_ORDER_RASTER=1 asks for the same grouping.
+        const bool group = rt || requested("VERA_ORDER_RASTER", false);
         auto ordered = group ? Rays::partition(s) : std::vector<uint32_t>{};
         const auto &indices = ordered.empty() ? s.indices : ordered;
         auto solid = separate ? Rays::solidMaterials(s) : std::vector<uint8_t>{};
@@ -329,10 +337,12 @@ struct Batch {
         }
         const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW);
         const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
-        const bool orderCutouts =
-            culling && indirectCount && sparseAMD && std::ranges::any_of(s.materials, [](const auto &mat) {
-                return mat.values[assets::Material::alpha_cutoff] != 0;
-            });
+        // VERA_NEAR_FIRST=1 tries the AMD near-first draw order on other devices.
+        const bool nearFirst = requested("VERA_NEAR_FIRST", false);
+        const bool orderCutouts = culling && indirectCount && (sparseAMD || nearFirst) &&
+                                  std::ranges::any_of(s.materials, [](const auto &mat) {
+                                      return mat.values[assets::Material::alpha_cutoff] != 0;
+                                  });
         auto makeCuller = [&](std::span<const assets::Material> materials) {
             return std::make_unique<Culler>(
                 c.physical, c.device, spv::cullCS, s.vertices, indices, indirectCount, primitiveBase,
@@ -350,7 +360,11 @@ struct Batch {
                 cull.reset();
                 cull = makeCuller({});
             }
-        }
+        } else if (orderCutouts && nearFirst)
+            cull = makeCuller(s.materials);
+        if (nearFirst && std::getenv("VERA_TRACE_PROFILE"))
+            std::fprintf(stderr, "Vera near-first draws requested active=%d\n",
+                         int(orderCutouts && cull && primitiveBase));
         if (sparseAMD && compactHits && enabledByDefault("VERA_SPARSE_ALPHA_TILES")) {
             const auto used = bytes() + hitRecords->size + (*cache)->bytes;
             if (used < cacheBudget) {
