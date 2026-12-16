@@ -12,7 +12,7 @@ struct Frame {
 struct Draw {
     float4 x,y,z;
     uint4 page;       // vertex base, index base, texture base, width
-    uint4 attr;       // height, stable ID, changed, reserved
+    uint4 attr;       // height, stable ID, changed, alpha-tested impostor
 };
 struct Task { float4 sphere; uint4 part; };
 [[vk::binding(0,0)]] ConstantBuffer<Frame> f;
@@ -82,6 +82,19 @@ float3 ptex(Draw d,float2 uv){
     return lerp(lerp(texel(d.page.z,p,dim),texel(d.page.z,p+int2(1,0),dim),a.x),
                 lerp(texel(d.page.z,p+int2(0,1),dim),texel(d.page.z,p+1,dim),a.x),a.y);
 }
+float coverage(Draw d,float2 uv){
+    uint2 dim=uint2(d.page.w,d.attr.x);
+    float2 xy=uv*float2(dim)-.5;
+    int2 p=int2(floor(xy));float2 a=frac(xy);
+    float4 s;
+    [unroll]for(int i=0;i<4;i++){
+        uint2 q=uint2(clamp(p+int2(i&1,i>>1),0,int2(dim)-1));
+        s[i]=float(arena[d.page.z+q.y*dim.x+q.x]>>24)/255.;
+    }
+    return lerp(lerp(s.x,s.y,a.x),lerp(s.z,s.w,a.x),a.y);
+}
+static const float cutoutThreshold=.3;
+float2 unpackUV(uint flags){return float2((flags>>1)&32767,flags>>16)/float2(32767,65535);}
 float3 xyz(uint at){return asfloat(uint3(arena[at],arena[at+1],arena[at+2]));}
 struct Varying {
     float4 clip:SV_Position;
@@ -99,20 +112,34 @@ Varying stageVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID){
     o.n=normal(d,xyz(at+3));
     o.base=unpack(arena[at+6]);
     uint flags=arena[at+7];
-    o.uv=float2((flags>>1)&32767,flags>>16)/float2(32767,65535);
+    o.uv=unpackUV(flags);
     o.info=uint2(id,flags&1);
     return o;
 }
+struct ShadowVarying {
+    float4 clip:SV_Position;
+    float2 uv:TEXCOORD0;
+    nointerpolation uint id:TEXCOORD1;
+};
 [shader("vertex")]
-float4 stageShadowVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID):SV_Position{
+ShadowVarying stageShadowVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID){
     Draw d=draws[id];
-    return mul(f.shadow,float4(position(d,xyz(d.page.x+8*vertex)),1));
+    uint at=d.page.x+8*vertex;
+    ShadowVarying o;
+    o.clip=mul(f.shadow,float4(position(d,xyz(at)),1));
+    o.uv=unpackUV(arena[at+7]);
+    o.id=id;
+    return o;
 }
 [shader("fragment")]
-void stageDepth(){}
+void stageDepth(ShadowVarying i){
+    Draw d=draws[i.id];
+    if(d.attr.w!=0&&coverage(d,i.uv)<cutoutThreshold)discard;
+}
 [shader("fragment")]
 uint4 stageSurface(Varying i):SV_Target0{
     Draw d=draws[i.info.x];
+    if(d.attr.w!=0&&coverage(d,i.uv)<cutoutThreshold)discard;
     float3 albedo=i.base;
     if(d.page.w!=0 && any(i.uv>0)) albedo=ptex(d,i.uv);
     return uint4(pack(albedo),pack(normalize(i.n)*.5+.5),i.info.y|((d.attr.z==f.state.w?1u:0u)<<1),d.attr.y);
@@ -171,11 +198,24 @@ float visibility(float3 p,float3 n){
     return lerp(lerp(vis.x,vis.y,w.x),lerp(vis.z,vis.w,w.x),w.y);
 }
 #if STAGE_RT
+// Only impostor cards are built non-opaque, so opaque geometry never reaches this test.
+bool cardHit(uint instance,uint primitive,float2 b){
+    Draw d=draws[instance];
+    uint first=d.page.y+3*primitive;
+    float3 weights=float3(1-b.x-b.y,b);
+    float2 uv=0;
+    [unroll]for(uint i=0;i<3;i++)uv+=unpackUV(arena[d.page.x+arena[first+i]*8+7])*weights[i];
+    return coverage(d,uv)>=cutoutThreshold;
+}
+#define STAGE_PROCEED(q) while(q.Proceed()){ \
+    if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&& \
+       cardHit(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics())) \
+        q.CommitNonOpaqueTriangleHit();}
 float3 trace(float3 p,float3 dir,float tmax,out float distance){
     RayDesc r={p,.004,dir,tmax};
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene,0,255,r);
-    while(q.Proceed()){}
+    STAGE_PROCEED(q)
     distance=tmax;
     if(q.CommittedStatus()!=COMMITTED_TRIANGLE_HIT)return environment(dir,true);
     distance=q.CommittedRayT();
@@ -207,8 +247,9 @@ void stageTrace(uint3 id:SV_DispatchThreadID){
         float3 start=p+n*.007;
         if(((f.state.z&1)!=0)&&dot(n,f.sun.xyz)>0){
             RayDesc r={start,.002,f.sun.xyz,3000.};
-            RayQuery<RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-            q.TraceRayInline(scene,0,255,r);while(q.Proceed()){}
+            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+            q.TraceRayInline(scene,0,255,r);
+            STAGE_PROCEED(q)
             light.bounce.w=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT?0.:1.;
         }
         if((f.state.z&12)!=0){

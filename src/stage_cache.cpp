@@ -139,9 +139,11 @@ Manifest inspect(const fs::path &p){
             in>>id>>a.offset>>a.vertices>>a.indices;
             check(id && a.vertices && a.indices && !(a.indices%3) && a.offset<=geo && a.geometryBytes()<=geo-a.offset &&
                   m.meshes.emplace(id,a).second,"invalid mesh range or duplicate mesh");
-        }else if(key=="texture"){
+        }else if(key=="texture"||key=="impostor"){
             uint32_t id{};in>>id;
+            check(m.meshes.contains(id),"texture without mesh");
             auto& a=m.meshes.at(id);
+            a.cutout=key=="impostor";
             in>>a.texture>>a.width>>a.height;
             check(a.width&&a.height&&a.width<=32768&&a.height<=32768&&a.texture<=tex&&a.textureBytes()<=tex-a.texture,"invalid texture range");
         }else if(key=="cell"){
@@ -235,6 +237,7 @@ struct Cache::Impl {
     bool paused{},dirty{},drop{},stop{};
     std::thread worker;
     std::ifstream geo,inst,texture;
+    std::unordered_map<uint64_t,std::weak_ptr<const Texture>> shared;
     fs::file_time_type stamp;
     Impl(const char* scene,const char*dest,uint64_t ram,uint64_t gpu,uint32_t limit)
         :file(scene),ramLimit(ram),geoLimit(gpu),maxInstances(limit){
@@ -261,8 +264,22 @@ struct Cache::Impl {
     std::shared_ptr<const Page> load(uint32_t id,const Mesh&m,bool textured){
         auto page=std::make_shared<Page>();
         page->info=m;
-        if(!textured)page->info.width=page->info.height=0;
-        auto n=m.geometryBytes(),t=page->info.textureBytes();
+        // Impostor cards are meaningless without their alpha, and their atlas is
+        // small and shared, so they always carry it.
+        if(!textured&&!m.cutout)page->info.width=page->info.height=0;
+        auto n=m.geometryBytes(),t=m.cutout?0:page->info.textureBytes();
+        if(m.cutout){
+            auto&slot=shared[m.texture];
+            auto tex=slot.lock();
+            if(!tex){
+                auto fresh=std::make_shared<Texture>();
+                fresh->offset=m.texture;fresh->data.resize(m.textureBytes()/4);
+                readRange(texture,m.texture,fresh->data.data(),m.textureBytes());
+                read+=m.textureBytes();
+                slot=tex=fresh;
+            }
+            page->texture=tex;
+        }
         check(n+t<=geoLimit && n+t<=ramLimit,"page exceeds scene budget");
         page->data.resize((n+t)/4);
         readRange(geo,m.offset,page->data.data(),n);
@@ -278,6 +295,7 @@ struct Cache::Impl {
         next->manifest=manifest;
         next->generation=old?old->generation+1:1;
         uint64_t used=0,instances=0,meshlets=0;
+        std::unordered_set<uint64_t> atlases;
         auto page=[&](uint32_t id,bool detailed){
             if(next->pages.contains(id))return;
             auto &info=m.meshes.at(id);
@@ -286,6 +304,7 @@ struct Cache::Impl {
             bool textured=detailed && used+info.geometryBytes()+info.textureBytes()<geoLimit*9/10;
             if(!p)p=load(id,info,textured);
             used+=p->bytes()+256;
+            if(p->texture&&atlases.insert(p->texture->offset).second)used+=p->texture->data.size()*4+256;
             check(used<=geoLimit&&used<=ramLimit,"pinned geometry exceeds cache budget");
             next->pages.emplace(id,p);
         };

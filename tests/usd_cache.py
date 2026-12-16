@@ -236,6 +236,41 @@ class CacheTests(unittest.TestCase):
             np.testing.assert_allclose(u2, (u + 1) / 2, atol=1e-4)
             np.testing.assert_allclose(v2, v, atol=1e-4)
 
+    def test_impostor_cards(self):
+        import usd_stream
+
+        usd_stream.lib = usd_stream.native()
+        # A flat green leaf in the XZ plane with a hole-free top view. Seen along X
+        # or Z it is edge-on, so only the top card may survive.
+        v = np.zeros(4, usd_stream.VERTEX)
+        v["p"] = [[0, 0, 0], [2, 0, 0], [2, 0, 1], [0, 0, 1]]
+        v["n"][:, 1] = 1
+        v["color"] = usd_stream.color32(np.array([0.0, 0.5, 0.0]))
+        idx = np.array([[0, 1, 2], [2, 3, 0]], np.uint32)
+        quads, tris, pixels = usd_stream.cards(v, idx)
+        r = usd_stream.CARD_TEXELS
+        self.assertEqual(pixels.shape, (r, 3 * r, 4))
+        self.assertEqual((len(quads), tris.shape), (4, (2, 3)))
+        top = pixels[:, 2 * r :]
+        self.assertTrue((top[1:-1, 1:-1, 3] == 255).all())
+        self.assertGreater(int(top[r // 2, r // 2, 1]), 150)  # sRGB-encoded linear 0.5
+        self.assertEqual(int(top[r // 2, r // 2, 0]), 0)
+        np.testing.assert_allclose(quads["p"][:, 1], 0, atol=0.05)
+        u, t = usd_surface._unpack(quads["flags"])
+        self.assertTrue((u > 2 / 3).all() and (u < 1).all() and (t > 0).all() and (t < 1).all())
+        # A tetrahedron is visible from every axis and keeps all three cards.
+        v = np.zeros(4, usd_stream.VERTEX)
+        v["p"] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        v["color"] = 0xFF808080
+        quads, tris, pixels = usd_stream.cards(v, np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], np.uint32))
+        self.assertEqual((len(quads), len(tris)), (12, 6))
+        for view in range(3):
+            alpha = pixels[:, view * r : (view + 1) * r, 3]
+            self.assertTrue(0.3 < (alpha > 127).mean() < 0.7)  # a triangle fills half its tile
+        # Water keeps its real surface.
+        v["flags"] = 1
+        self.assertIsNone(usd_stream.cards(v, idx))
+
 
 if __name__ == "__main__":
     unittest.main()
