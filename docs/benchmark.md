@@ -71,7 +71,19 @@ build/vera-bench --scene build/route.vera --width 1280 --height 720 \
 python3 tools/foliage.py --images --out results/foliage-check
 ```
 
-`--eye` and `--target` take distinct world-space points. The camera and scene time stay fixed during warmup, measurement and the extra untimed capture. Stochastic sample selection still advances each frame. `--fixed` holds enabled ray effects at their maximum sampling rates. Manual poses cannot be used with `--gate`, `--teleport` or a nonzero `--step`.
+`--eye` and `--target` take distinct world-space points. With no motion options the camera and scene time stay fixed during warmup and measurement. Stochastic sampling still advances each frame. `--fixed` holds enabled ray effects at their maximum sampling rates. Manual poses cannot be used with `--gate` or `--teleport`.
+
+For a moving replay, add `--dolly X Y Z` to translate both points over the measured frames, `--yaw-swing DEGREES FRAMES` to oscillate the view about world Y, or both. The camera holds the initial pose during warmup. Yaw starts at zero and follows a sine wave with the supplied amplitude (up to 180°) and period (at least four frames). Only moving manual cameras accept a nonzero `--step`.
+
+To [check sparse lighting during rapid turns](../results/amd-bistro/README.md#sparse-lighting-in-motion), record three cycles with no translation. The analysis compares tiles at identical camera poses one period apart. Use `--reference full.rgba` instead of `--period 16` to compare adjacent frame changes against a matched full-rate capture, including during translation.
+
+```sh
+build/vera-bench --scene build/bistro/exterior.vera --sparse-rt 2x4 --budget 16.67 \
+    --width 960 --height 600 --temporal 4 --scale 100 --jitter \
+    --eye -12 3.7 5 --target -2.2 3.5 -1.3 --yaw-swing 14 16 \
+    --warmup 48 --frames 48 --video-raw build/swing.rgba
+python3 tools/sparse_motion.py 960 600 build/swing.rgba --period 16
+```
 
 The foliage script compares the close-up against a street control with `--eye 0 2 -21 --target 0 2 -8 --time 12`. It tests forward shading, depth prepass and deferred visibility with masks 15 and 0. It reverses path order between rounds and checks for stable residency, no missing detail, no upload failures and full scheduled ray rates. Increase warmup if streaming has not settled.
 

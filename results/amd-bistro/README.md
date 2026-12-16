@@ -161,3 +161,40 @@ Each build ran twice in opposite order with separate timed and capture runs. The
 The cypress replay stayed at the 8 × 8 floor and missed 16.67 ms throughout. Both Performance runs on the iGPU stayed under 16.67 ms. These small average timing differences can vary between runs. Steam Deck timings require a separate device run.
 
 For the café use the pose above with `--dolly 0 0 0.90` for the pan. Use the cypress pose above with `--dolly -0.61 0.035 -0.27` for the approach. The 8 × 8 stress test uses `--sparse-rt 2x4 --budget 0.1` to force the coarsest grid during warmup. The native cypress uses the normal 16.67 ms budget. For night replace sparse sampling with `--fixed --rt 15 --daylight --resident --deferred --compact --lights bistro/night.lights --restir-di --restir-fast --denoise`. Use `--video-raw` in place of `--csv` for separate image checks.
+
+## Sparse lighting in motion
+
+The baseline is `a146e99`. Newly visible sites could spread one bright ray across a whole cell, especially along the edge of the screen during a turn. The [updated trace shader](../../shaders/sparse.slang) uses an occlusion-aware estimate wherever history is weak and limits the contribution of a sudden bright hit. Ray counts and KRU settings stay fixed between builds.
+
+### Camera shake and strafing
+
+Each capture used 48 warmup and 48 measured frames. The [yaw replay](../../docs/benchmark.md#close-up-foliage-and-open-street) swings 14° to either side every 16 frames. The [analysis](../../tools/sparse_motion.py) averages each 8 × 8 tile of output pixels, then compares the changes in red minus green and blue minus green. The reported chroma change is the average of the two absolute differences in 8-bit levels. This measures the final picture, including sampling and reconstruction.
+
+| Repeated view, same pose one cycle apart | Mean chroma change before → after | P99 before → after |
+| --- | ---: | ---: |
+| Ryzen iGPU, café, Native AA | 1.66 → 0.68 | 10.36 → 3.43 |
+| RTX 4080, café, Native AA | 1.66 → 0.68 | 10.36 → 3.45 |
+| RTX 4080, alley, Native AA | 1.98 → 0.73 | 10.99 → 3.32 |
+| RTX 4080, café, Performance 2 × 4 | 1.68 → 0.81 | 10.81 → 4.60 |
+
+Native AA runs used 960 × 600 output at the 8 × 8 sampling floor. As above, the RTX stress runs forced the floor with a 0.1 ms budget. Performance used 1280 × 800 output. For lateral moves there is no repeating pose. The table below measures adjacent frame changes after subtracting a matching full-rate, denoised Native AA replay from the baseline build. The reference still contains stochastic noise. Both builds ran on the RTX 4080 with Native AA and the same sparse grid.
+
+| Sideways move | Mean chroma change before → after | Mean absolute RGB error before → after |
+| --- | ---: | ---: |
+| Café, 0.90 m | 0.44 → 0.33 | 7.02 → 7.52 |
+| Alley, 0.90 m | 1.29 → 0.90 | 6.94 → 7.79 |
+| Cypress, 0.42 m | 1.13 → 0.86 | 7.21 → 6.91 |
+
+The café and alley were steadier but slightly less accurate against full-rate shading. Some indirect color is muted on newly revealed surfaces. Use the earlier poses with `--dolly 0 0 0.90` for the café and alley or `--dolly 0 0 0.42` for the cypress.
+
+### Ryzen 9 7900X iGPU timing
+
+Each build ran two passes in reverse order, each with 48 warmup and 144 timed frames. The native runs used the adaptive 2 × 4 profile with a 16.67 ms target. Both builds remained at the 8 × 8 floor throughout the measured intervals. The Performance run used fixed 5 × 4. No pages were missing or uploads failed.
+
+| Replay | Offscreen FPS before → after | Median GPU ms before → after | P99 interval ms before → after |
+| --- | ---: | ---: | ---: |
+| Café shake, 960 × 600 Native AA | 52.6 → 53.0 | 18.79 → 18.69 | 20.82 → 20.55 |
+| Cypress strafe, 960 × 600 Native AA | 38.2 → 38.0 | 26.06 → 26.24 | 28.33 → 27.43 |
+| Alley strafe, 1280 × 800 Performance | 95.5 → 95.3 | 10.44 → 10.45 | 11.10 → 11.18 |
+
+The two native stress tests still missed the 60 FPS target. Steam Deck timings need a separate measurement.

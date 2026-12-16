@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -39,6 +40,8 @@ struct Options {
     bool verify = false, gate = false, allEffects = false, teleport = false, fixed = false, calibrate = false;
     bool manual = false;
     array<float, 3> eye{}, target{}, dolly{};
+    float yawDegrees = 0;
+    unsigned yawPeriod = 0;
     bool moving = false;
     unsigned ser = 0;
     double time = 0, step = 0;
@@ -69,6 +72,7 @@ void usage() {
   --resident (pin finest LOD) --daylight (omit synthetic street lamps)
   --eye X Y Z --target X Y Z   hold camera and scene time at --time
   --dolly X Y Z   translate both points by this vector over the timed frames
+  --yaw-swing DEGREES FRAMES   oscillate the manual camera about Y, amplitude and period
   --unculled --compact --forward|--prepass|--deferred
   --time SECONDS --step SECONDS --scale PERCENT --temporal 0..4 --jitter
   --denoise | --no-denoise   coherent full-rate RT and --temporal 1..4 (default off)
@@ -196,6 +200,13 @@ Options parse(int argc, char **argv) {
         } else if (k == "--dolly") {
             o.dolly = {coordinate(), coordinate(), coordinate()};
             o.moving = true;
+        } else if (k == "--yaw-swing") {
+            o.yawDegrees = coordinate();
+            o.yawPeriod = number();
+            if (o.yawDegrees <= 0 || o.yawDegrees > 180 || o.yawPeriod < 4)
+                throw runtime_error(
+                    "--yaw-swing requires 0 < degrees <= 180 and at least four frames per cycle");
+            o.moving = true;
         } else if (k == "--time")
             o.time = seconds();
         else if (k == "--step")
@@ -284,7 +295,7 @@ Options parse(int argc, char **argv) {
     if (o.manual && (!eyeSet || !targetSet || o.eye == o.target || !c.scene))
         throw runtime_error("manual camera requires --scene and distinct --eye X Y Z and --target X Y Z");
     if (o.moving && (!o.manual || o.frames < 2))
-        throw runtime_error("--dolly needs --eye, --target and at least two timed frames");
+        throw runtime_error("camera motion needs --eye, --target and at least two timed frames");
     if (o.manual && (o.gate || o.teleport || (o.step && !o.moving)))
         throw runtime_error("manual camera holds time and cannot be used with --gate, --teleport or --step");
     if ((c.flags & VERA_RESIDENT) && (o.teleport || o.gate))
@@ -454,6 +465,13 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
                 f.eye[axis] = o.eye[axis] + t * o.dolly[axis];
                 f.target[axis] = o.target[axis] + t * o.dolly[axis];
             }
+            if (o.yawPeriod) {
+                const double phase = 2 * numbers::pi * (i % o.yawPeriod) / o.yawPeriod;
+                const float angle = float(o.yawDegrees * numbers::pi / 180 * sin(phase));
+                const float dx = o.target[0] - o.eye[0], dz = o.target[2] - o.eye[2];
+                f.target[0] = f.eye[0] + cos(angle) * dx + sin(angle) * dz;
+                f.target[2] = f.eye[2] - sin(angle) * dx + cos(angle) * dz;
+            }
         }
         f.camera_cut = (i == 0 && (o.teleport || !last));
     };
@@ -586,6 +604,8 @@ int main(int argc, char **argv) try {
     Timestamp clock{props.limits.timestampPeriod * 1e-6, UINT64_MAX >> (64 - bits)};
     cout << props.deviceName << " driver=" << props.driverVersion << " " << o.config.width << "x"
          << o.config.height << " frames=" << o.frames << " warmup=" << o.warmup;
+    if (o.yawPeriod)
+        cout << " yaw_degrees=" << o.yawDegrees << " yaw_period=" << o.yawPeriod;
     if (o.config.scene)
         cout << " pipeline="
              << ((o.config.flags & VERA_DEFERRED)  ? "deferred"

@@ -15,6 +15,10 @@ float2 unpackPair(uint v) {
 }
 
 #if VERA_TRACE_FIELD
+float nearVisibility(float distance) {
+    return distance < 0 ? 1 : lerp(.22,1,saturate(distance/1.3));
+}
+
 [shader("compute")]
 [numthreads(8,4,1)]
 void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
@@ -51,8 +55,17 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Hit refl = traceScene(origin,reflDir,250,false,seed);
     Hit gi = traceScene(origin,giDir,250,false,seed);
     float3 specular = shadeRay(origin,reflDir,refl);
-    float ao = gi.distance < 0 ? 1 : lerp(.22,1,saturate(gi.distance/1.3));
+    float ao = nearVisibility(gi.distance);
     float3 irradiance = shadeRay(origin,giDir,gi)*ao;
+
+    // On a turn, newly visible sites have no history. Seed them with a
+    // sky/ground estimate so a single colored hit cannot light a whole cell.
+    // A rough reflection already samples a second direction for local AO.
+    float visibility = lerp(ao,nearVisibility(refl.distance),.42*s.specular_roughness);
+    float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5));
+    float3 diffuseBase = ambient*gain(camera.extras.w)*visibility;
+    float3 reflectionBase = lerp(.42*sky(r),diffuseBase,s.specular_roughness);
+    float support = 0;
     // Reproject the fresh ray origin into the preceding sparse lattice.
     // Keep the shadow test current. Limit history for view-dependent lobes.
     if (scene.reuse.x!=0) {
@@ -80,12 +93,19 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                 total += weight;
             }
             // Low coverage reduces trust instead of amplifying one weak tap.
-            float support = saturate(total/.42);
+            support = saturate(total/.24);
             float norm = rcp(max(.0001,total));
-            irradiance = lerp(irradiance,light*norm,.86*support);
-            specular = lerp(specular,gloss*norm,.80*support*saturate(2*s.specular_roughness));
+            diffuseBase = lerp(diffuseBase,light*norm,support);
+            reflectionBase = lerp(reflectionBase,gloss*norm,support);
         }
     }
+    // Limit bright excursions with one scale for RGB. Consistent hits can
+    // build up over time as the accepted lighting raises the threshold.
+    float3 delta = irradiance-diffuseBase;
+    float peak = max(.0001,max(delta.x,max(delta.y,delta.z)));
+    float allowance = (.035+1.35*kruLuma(diffuseBase))*(1+2.5*support);
+    irradiance = diffuseBase+delta*(saturate(allowance/peak)*lerp(.24,.09,support));
+    specular = lerp(specular,reflectionBase,lerp(.82,.89,support)*saturate(2.4*s.specular_roughness));
     // Each cell uses 16 bytes. Depth sign stores shadow visibility, zero means sky.
     float z = mul(camera.viewProjection,float4(a.world,1)).w;
     field[start+cell] = uint4(packPair(min(irradiance.rg,65504)),
