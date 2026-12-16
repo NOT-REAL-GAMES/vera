@@ -36,6 +36,8 @@
 #include "fsVisibility.hpp"
 #include "vsCutoutVisibility.hpp"
 #include "fsCutoutVisibility.hpp"
+#include "vsTileVisibility.hpp"
+#include "fsTileVisibility.hpp"
 #if VERA_OPT_ALPHA
 #include "fsFilteredVisibility.hpp"
 #endif
@@ -64,7 +66,6 @@
 #if VERA_AUTO_NIGHT
 #include "csNightShuffleHit.hpp"
 #include "csNightShuffleHitHDR.hpp"
-#include <cstdlib>
 #endif
 #endif
 #include "csIndependent.hpp"
@@ -75,6 +76,7 @@
 #include "csRestirFastHDR.hpp"
 #include "hit_cache.hpp"
 #include "geometry_cache.hpp"
+#include "alpha_tiles.hpp"
 #include "texture_array.hpp"
 #include "fsGlass.hpp"
 #include "fsShadow.hpp"
@@ -83,6 +85,9 @@
 #include "reconstructCS.hpp"
 #include "denoiseCS.hpp"
 #include "csSparseTrace.hpp"
+#if VERA_AUTO_MESHLETS
+#include "csSparseMeshletTrace.hpp"
+#endif
 #include "csSparseResolve.hpp"
 #include "cullCS.hpp"
 #include <vera/assets.hpp>
@@ -90,6 +95,7 @@
 #include <glm/ext.hpp>
 #include <future>
 #include <bit>
+#include <cstdlib>
 #include <thread>
 namespace vera {
 namespace {
@@ -106,6 +112,10 @@ bool useSparseVisibility([[maybe_unused]] const Context &ctx, [[maybe_unused]] b
 #else
     return false;
 #endif
+}
+bool enabledByDefault(const char *name) {
+    const char *value = std::getenv(name);
+    return !value || std::strcmp(value, "0") != 0;
 }
 constexpr auto stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 constexpr VkExtent2D probeSize{128, 128};
@@ -139,6 +149,36 @@ constexpr uint32_t coverageBuffers = 1;
 #else
 constexpr uint32_t coverageBuffers = 0;
 #endif
+// Optional cache for primary cutouts. The table and image are immutable after
+// upload. Drop the transfer buffer once the first submission completes.
+struct CutoutCache {
+    Buffer table;
+    std::unique_ptr<TextureArray> layers;
+    std::unique_ptr<Buffer> upload;
+    uint64_t bytes() const { return table.size + layers->bytes + (upload ? upload->size : 0); }
+
+    static std::unique_ptr<CutoutCache> create(Context &ctx, const assets::Scene &scene, uint64_t budget) {
+        static_assert(AlphaTiles::side == TextureArray::side);
+        const auto &limits = ctx.props.limits;
+        if (limits.maxPerStageDescriptorStorageBuffers < 6 || limits.maxDescriptorSetStorageBuffers < 6)
+            return {};
+        auto data = AlphaTiles::build(scene, budget);
+        const auto tableBytes = data.table.size() * sizeof(uint32_t);
+        if (data.alpha.empty() || tableBytes > limits.maxStorageBufferRange)
+            return {};
+        const uint32_t count = uint32_t(data.alpha.size() / (AlphaTiles::side * AlphaTiles::side));
+        auto cache = std::make_unique<CutoutCache>();
+        cache->layers = TextureArray::alpha(ctx, count, budget - tableBytes - data.alpha.size());
+        if (!cache->layers)
+            return {};
+        cache->table.init(ctx, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, data.table.data());
+        cache->upload = std::make_unique<Buffer>();
+        cache->upload->init(ctx, data.alpha.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true,
+                            data.alpha.data());
+        return cache;
+    }
+};
+
 struct Batch {
     std::shared_ptr<const assets::Scene> scene;
     AtlasClusters atlasData;
@@ -153,10 +193,11 @@ struct Batch {
     std::unique_ptr<Buffer> texture;
     std::unique_ptr<Rays> rays;
     std::unique_ptr<Culler> cull;
+    std::unique_ptr<CutoutCache> cutouts;
     bool pending = true, simple = false, compactHits = false, meshletHits = false;
     size_t bytes() const {
         size_t result = vb.size + glassIB.size + ib.size + materials.size + texture->size +
-                        (cull ? cull->allocatedBytes() : 0);
+                        (cull ? cull->allocatedBytes() : 0) + (cutouts ? cutouts->bytes() : 0);
 #if VERA_OPT_PREFIX || VERA_OPT_DICT
         result += coverage.size;
 #endif
@@ -242,17 +283,25 @@ struct Batch {
             *static_cast<uint32_t *>(texture->mapped) = ~0u;
         else
             std::memcpy(texture->mapped, s.texels.data(), required);
-        if (rt)
+        const bool sparseAMD = useSparseVisibility(c, sparseRT);
+        if (rt) {
+            auto profile = Rays::MeshletProfile::none;
+            if (cache && simple && coherent) {
+                if (c.nightProfile)
+                    profile = Rays::MeshletProfile::night;
+                else if (sparseAMD && enabledByDefault("VERA_SPARSE_MESHLETS"))
+                    profile = Rays::MeshletProfile::sparse;
+            }
             rays = std::make_unique<Rays>(c.physical, c.device, vb.buffer, uint32_t(s.vertices.size()),
                                           ib.buffer, uint32_t(indices.size()), &s, indices,
-                                          c.opacityMicromap && cache && simple && coherent,
-                                          c.nightProfile && cache && simple && coherent);
+                                          c.opacityMicromap && cache && simple && coherent, profile, mapping);
+        }
         const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW);
         const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
-        const bool orderCutouts = culling && indirectCount && useSparseVisibility(c, sparseRT) &&
-                                  std::ranges::any_of(s.materials, [](const auto &mat) {
-                                      return mat.values[assets::Material::alpha_cutoff] != 0;
-                                  });
+        const bool orderCutouts =
+            culling && indirectCount && sparseAMD && std::ranges::any_of(s.materials, [](const auto &mat) {
+                return mat.values[assets::Material::alpha_cutoff] != 0;
+            });
         auto makeCuller = [&](std::span<const assets::Material> materials) {
             return std::make_unique<Culler>(
                 c.physical, c.device, spv::cullCS, s.vertices, indices, indirectCount, primitiveBase,
@@ -269,6 +318,18 @@ struct Batch {
             if (bytes() + hitRecords->size + (*cache)->bytes > cacheBudget) {
                 cull.reset();
                 cull = makeCuller({});
+            }
+        }
+        if (sparseAMD && compactHits && enabledByDefault("VERA_SPARSE_ALPHA_TILES")) {
+            const auto used = bytes() + hitRecords->size + (*cache)->bytes;
+            if (used < cacheBudget) {
+                try {
+                    cutouts = CutoutCache::create(c, s, cacheBudget - used);
+                } catch (const std::bad_alloc &) {
+                    // Existing base-color gathers remain available.
+                } catch (const std::runtime_error &e) {
+                    std::fprintf(stderr, "Vera alpha tile fallback (%s)\n", e.what());
+                }
             }
         }
 #if VERA_OPT_VERTEX
@@ -743,6 +804,11 @@ struct World::Impl {
                     bindings.push_back(
                         {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
         }
+        if (coarse->cutouts) {
+            bindings.push_back({29, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages});
+            bindings.push_back(
+                {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
+        }
         if (lightGrid)
             bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
         if (directHistory)
@@ -781,11 +847,11 @@ struct World::Impl {
         }
         VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-             (5u + extraBuffers + coverageBuffers + (reservoirs ? 2u : 0u) + (lightGrid ? 1u : 0u) +
-              (directHistory ? 2u : 0u) + (resolvedDI.size ? 1u : 0u)) *
+             (5u + extraBuffers + coverageBuffers + (coarse->cutouts ? 1u : 0u) + (reservoirs ? 2u : 0u) +
+              (lightGrid ? 1u : 0u) + (directHistory ? 2u : 0u) + (resolvedDI.size ? 1u : 0u)) *
                  VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 18},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (coarse->cutouts ? 7u : 6u) * VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VERA_IN_FLIGHT * (rayGuide.view.h ? 2u : 1u)}};
@@ -800,7 +866,15 @@ struct World::Impl {
     }
     void setupCoherent() {
         if (config.flags & VERA_SPARSE_RT) {
-            createCompute(coherentPass, spv::csSparseTrace);
+            std::span<const uint32_t> trace = spv::csSparseTrace;
+#if VERA_AUTO_MESHLETS
+            if (coarse->meshletHits)
+                trace = spv::csSparseMeshletTrace;
+#endif
+            if (std::getenv("VERA_TRACE_PROFILE"))
+                std::fprintf(stderr, "Vera sparse RT alpha_tiles=%d meshlet_hits=%d\n",
+                             int(bool(coarse->cutouts)), int(coarse->meshletHits));
+            createCompute(coherentPass, trace);
             createCompute(sparseResolve, spv::csSparseResolve);
             return;
         }
@@ -933,7 +1007,10 @@ struct World::Impl {
             if (ctx.nightProfile && coarse->compactHits && ctx.props.limits.subTexelPrecisionBits >= 8)
                 coverage = spv::fsFilteredVisibility;
 #endif
-            if (useSparseVisibility(ctx, config.flags & VERA_SPARSE_RT) && coarse->compactHits) {
+            if (coarse->cutouts) {
+                vertex = spv::vsTileVisibility;
+                coverage = spv::fsTileVisibility;
+            } else if (useSparseVisibility(ctx, config.flags & VERA_SPARSE_RT) && coarse->compactHits) {
                 vertex = spv::vsCutoutVisibility;
                 coverage = spv::fsCutoutVisibility;
             }
@@ -958,9 +1035,9 @@ struct World::Impl {
                  {spv::fsShadow, "fsShadow"}, false, &vi);
     }
     void updateSet(uint32_t slot, const Image &depth, const Image &color) {
-        VkWriteDescriptorSet w[29]{};
-        VkDescriptorImageInfo images[29]{};
-        VkDescriptorBufferInfo buffers[28]{};
+        VkWriteDescriptorSet w[31]{};
+        VkDescriptorImageInfo images[31]{};
+        VkDescriptorBufferInfo buffers[30]{};
         unsigned n = 0;
         auto add = [&](uint32_t i, VkDescriptorType type) -> VkWriteDescriptorSet & {
             auto &a = w[n++];
@@ -1025,6 +1102,10 @@ struct World::Impl {
         img(9, linear, cube.view);
         if (texArray)
             img(15, texArray->sampler, texArray->view);
+        if (active->cutouts) {
+            buf(29, active->cutouts->table);
+            img(30, active->cutouts->layers->sampler, active->cutouts->layers->view);
+        }
         if (visibilityPipe.h) {
             images[12] = {VK_NULL_HANDLE, visibility.view, sample};
             add(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &images[12];
@@ -1347,6 +1428,8 @@ struct World::Impl {
         if (texArray) {
             metrics.vram_bytes += texArray->bytes + active->hitRecords->size;
             texArray->record(cmd, active->texture->buffer, resolvedDI.size != 0);
+            if (active->cutouts && active->pending)
+                active->cutouts->layers->record(cmd, active->cutouts->upload->buffer);
         }
 #if VERA_HAS_HITCOMPACT
         if (rt && !active->pending)
@@ -1387,7 +1470,7 @@ struct World::Impl {
         // The sparse resolve supplies all four terms without the probe/gather passes.
         const bool allRays = f.effects == 15 && cam.rates == vec4(1);
         const bool coherent = coherentPass.h && (allRays || sparseResolve.h);
-#if !VERA_AUTO_NIGHT && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
+#if !VERA_AUTO_MESHLETS && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
         require(coherent && lightGrid, "Meshlet trial requires the full-rate night compute kernel");
 #endif
         const bool full = coherent || (fullDay.h && active->simple && allRays);
@@ -1551,8 +1634,11 @@ World::World(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
 World::~World() = default;
 void World::releaseBuildInputs(uint32_t slot) noexcept {
     auto &batch = impl->slots[slot];
-    if (batch && batch->rays && !batch->pending)
+    if (batch && batch->rays && !batch->pending) {
         batch->rays->releaseBuildInputs(slot);
+        if (batch->cutouts)
+            batch->cutouts->upload.reset();
+    }
 }
 VeraFullRateGI World::fullRateGI() const {
     if (!impl->rt || impl->sparseResolve.h)

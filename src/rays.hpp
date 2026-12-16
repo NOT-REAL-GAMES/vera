@@ -24,12 +24,15 @@ class Rays final {
     // culling and ray queries, keeping the streaming snapshot immutable.
     static std::vector<std::uint32_t> partition(const assets::Scene &scene);
 
+    enum class MeshletProfile { none, night, sparse };
+
     // Pass the matching CPU snapshot to let the builder classify opaque runs.
     // A null snapshot keeps the entire geometry available for alpha testing.
+    // Indices refer to CPU vertices. An optional mapping gives their GPU indices.
     Rays(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::uint32_t vertexCount,
          VkBuffer indices, std::uint32_t indexCount, const assets::Scene *scene = nullptr,
          std::span<const std::uint32_t> uploadedIndices = {}, bool opacityMicromap = false,
-         bool meshletHits = false);
+         MeshletProfile profile = MeshletProfile::none, std::span<const std::uint32_t> mapping = {});
     ~Rays();
     Rays(const Rays &) = delete;
     Rays &operator=(const Rays &) = delete;

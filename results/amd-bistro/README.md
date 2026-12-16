@@ -98,3 +98,30 @@ Run from `build/` with the appropriate GPU index. For KRU Performance use `--wid
   --eye -15.78757 3.74745 -10.92935 --target -24.9039 4.27057 -15.00597 \
   --warmup 24 --frames 120 --csv cypress.csv
 ```
+
+## Alpha tiles and meshlet hits
+
+The next comparison uses the same Ryzen 9 7900X iGPU, daylight and adaptive 2 × 4 configuration as the [cypress replay](#close-cypress-at-the-arched-doorway). Each row covers 120 offscreen frames after 24 warmup frames. The baseline is `955b1b2`, which already uses near-first draws and alpha gathers. All four effects remained enabled. No pages were missing and no uploads failed.
+
+| View and output | Median visibility before → after | FPS before → after | P99 before → after | New frames within 16.67 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Cypress, 960 × 600 Native AA | 26.23 → 2.73 ms | 19.3 → 37.3 | 57.20 → 28.97 ms | 0/120 |
+| 0.67 m closer, 960 × 600 Native AA | 10.43 → 2.46 ms | 30.9 → 45.2 | 34.44 → 22.99 ms | 0/120 |
+| Café, 960 × 600 Native AA | 3.88 → 2.06 ms | 49.4 → 53.7 | 20.60 → 20.42 ms | 0/120 |
+| Alley, 960 × 600 Native AA | 5.07 → 2.04 ms | 54.7 → 63.7 | 18.72 → 15.95 ms | 120/120 |
+| Cypress, 1280 × 800 Performance | 8.40 → 1.16 ms | 56.6 → 69.6 | 19.18 → 15.11 ms | 120/120 |
+
+The native runs used the same 8 × 8 sampling floor throughout. At 1280 × 800 with KRU Performance the controller increased sampling from 1.61% to 4.07% of input pixels. For the closer pose use `--eye -16.4 3.78 -11.20` with the original target.
+
+The following runs isolate the two optimizations at the original native cypress view. Use the [profile switches](../../docs/experiments.md#sparse-visibility-on-amd-integrated-gpus) before the replay command.
+
+| Configuration | Median visibility | Median lighting | FPS |
+| --- | ---: | ---: | ---: |
+| Previous build | 26.23 ms | 23.66 ms | 19.3 |
+| Meshlet hits and BLAS compaction only | 26.28 ms | 21.78 ms | 20.0 |
+| Alpha tiles only | 2.73 ms | 23.68 ms | 35.7 |
+| Both | 2.73 ms | 22.43 ms | 37.3 |
+
+The alpha cache saved most of the frame time. The lighting improvement varied by view. Median lighting in the alley rose from 11.74 to 12.19 ms. The alpha table and R8 layers added 12.20 MiB after upload. Compaction saved 112.07 MiB in acceleration structures, for a net reduction of about 100 MiB in steady-state scene and acceleration storage. The upload buffer and overlapping BLAS allocations temporarily require more memory. With a 1719 MiB scene budget Vera skipped the alpha cache and kept meshlet hits active.
+
+Three separate 32-frame Native AA captures followed 12 warmup frames each. The cypress approach used `--dolly -0.61 0.035 -0.27`. The lateral cypress and alley moves used `--dolly 0 0 0.35`. All 55,296,000 D32 depth samples matched the previous build bit for bit. Mean absolute RGB differences on the 0–255 scale were 0.000010, 0.000024 and 0.001704 respectively. The largest channel differences were 3, 14 and 35. These results cover the local iGPU. Steam Deck performance needs a separate measurement.

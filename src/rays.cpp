@@ -441,7 +441,7 @@ struct Rays::Impl {
     Impl(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::uint32_t vertexCount,
          VkBuffer indices, std::uint32_t indexCount, const assets::Scene *scene,
          std::span<const std::uint32_t> uploadedIndices, [[maybe_unused]] bool opacityMicromap,
-         [[maybe_unused]] bool meshletHits) {
+         [[maybe_unused]] MeshletProfile profile, [[maybe_unused]] std::span<const uint32_t> mapping) {
         if (!physical || !device || !vertices || !indices || vertexCount < 3 || indexCount < 3 ||
             indexCount % 3)
             throw std::invalid_argument("Expected non-empty indexed triangle buffers for ray queries");
@@ -520,8 +520,8 @@ struct Rays::Impl {
         // candidate's primitive index directly addresses meshlet-ordered UVs.
         std::vector<uint32_t> reordered;
         const bool solidFirst = scene && opaque.size() == 2 && opaque.front() && !opaque.back();
-#if VERA_AUTO_NIGHT
-        if (meshletHits && solidFirst)
+#if VERA_AUTO_MESHLETS
+        if (profile != MeshletProfile::none && solidFirst)
 #endif
         {
             if (!solidFirst || clusterCutoutStart(*scene, uploadedIndices) != stride)
@@ -535,10 +535,7 @@ struct Rays::Impl {
                 hitOrder[stride + i] = stride + meshlets.source[i];
                 std::copy_n(suffix.data() + 3ull * meshlets.source[i], 3, reordered.data() + i * 3);
             }
-            cutoutIndices.allocate(physical, device, reordered.size() * sizeof(uint32_t),
-                                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                                   reordered.data());
-#if VERA_AUTO_NIGHT
+#if VERA_AUTO_MESHLETS
             if (std::getenv("VERA_TRACE_PROFILE"))
 #endif
                 std::fprintf(stderr, "Vera KHR meshlet hit order cap=64 clusters=%zu cutouts=%zu\n",
@@ -561,6 +558,21 @@ struct Rays::Impl {
                 mask = &ommMap.attachment;
         }
 #endif
+#if VERA_OPT_HITORDER
+        if (!reordered.empty()) {
+            // Keep CPU indices for meshlet construction and opacity cooking. The
+            // BLAS reads the same first-use vertex permutation as rasterization.
+            if (!mapping.empty()) {
+                if (mapping.size() != vertexCount)
+                    throw std::invalid_argument("Meshlet vertex mapping differs from vertex count");
+                for (auto &index : reordered)
+                    index = mapping[index];
+            }
+            cutoutIndices.allocate(physical, device, reordered.size() * sizeof(uint32_t),
+                                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                                   reordered.data());
+        }
+#endif
 #if VERA_OPT_HITSPLIT
         // Isolate OMM storage and scratch to the short masked range. Each
         // instance has just one geometry, so both hit bases are constants.
@@ -575,10 +587,11 @@ struct Rays::Impl {
         std::fprintf(stderr, "Vera split KHR opaque=%u masked=%u\n", stride, count - stride);
 #else
         bool compactBlas = false;
-#if VERA_AUTO_NIGHT
+#if VERA_AUTO_MESHLETS
         if (!reordered.empty()) {
-            const auto *option = std::getenv("VERA_COMPACT_NIGHT_BLAS");
-            // The standard meshlet profile compacts after the build ticket.
+            const auto *option = std::getenv(profile == MeshletProfile::sparse ? "VERA_COMPACT_SPARSE_BLAS"
+                                                                               : "VERA_COMPACT_NIGHT_BLAS");
+            // Both meshlet profiles compact after the build ticket.
             // Keep the original layout available for diagnosis and low headroom.
             compactBlas = !option || std::strcmp(option, "0") != 0;
         }
@@ -664,13 +677,13 @@ struct Rays::Impl {
 Rays::Rays(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::uint32_t vertexCount,
            VkBuffer indices, std::uint32_t indexCount, const assets::Scene *scene,
            std::span<const std::uint32_t> uploadedIndices, [[maybe_unused]] bool opacityMicromap,
-           bool meshletHits) {
+           MeshletProfile profile, std::span<const std::uint32_t> mapping) {
     auto make = [&](bool enabled) {
         return std::make_unique<Impl>(physical, device, vertices, vertexCount, indices, indexCount, scene,
-                                      uploadedIndices, enabled, meshletHits);
+                                      uploadedIndices, enabled, profile, mapping);
     };
-#if VERA_AUTO_NIGHT
-    if (meshletHits) {
+#if VERA_AUTO_MESHLETS
+    if (profile != MeshletProfile::none) {
         // An incompatible cutout layout or a failed optional allocation must
         // leave both the original BLAS and its hit-record order available.
         try {
@@ -681,7 +694,7 @@ Rays::Rays(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::u
         } catch (const std::bad_alloc &) {
             std::fprintf(stderr, "Vera meshlet profile fallback (allocation)\n");
         }
-        meshletHits = false;
+        profile = MeshletProfile::none;
     }
 #endif
 #if VERA_OPT_OMM

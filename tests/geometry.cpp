@@ -1,4 +1,6 @@
 #include "geometry_cache.hpp"
+#include "alpha_tiles.hpp"
+#include <limits>
 #include <stdexcept>
 
 using namespace vera;
@@ -8,7 +10,61 @@ static void expect(bool ok) {
         throw std::runtime_error("geometry cache mismatch");
 }
 
+static void checkAlphaTiles() {
+    using M = assets::Material;
+    constexpr auto pixels = AlphaTiles::side * AlphaTiles::side;
+    constexpr auto bytes = 3 * AlphaTiles::wordsPerLayer * sizeof(uint32_t) + 4 * pixels;
+    assets::Scene scene;
+    scene.materials.resize(4);
+    for (auto &m : scene.materials)
+        m.values[M::alpha_cutoff] = 0;
+    auto rejected = [&](uint64_t budget = UINT64_MAX) {
+        const auto data = AlphaTiles::build(scene, budget);
+        expect(data.table.empty() && data.alpha.empty());
+    };
+    rejected();
+    for (auto i : {1, 3}) {
+        auto &m = scene.materials[i].values;
+        m[M::alpha_cutoff] = .5f;
+        m[M::texture_width] = m[M::texture_height] = AlphaTiles::side;
+        m[M::texel_offset] = i == 1 ? 3 : 3 + pixels;
+    }
+    scene.texels.resize(3 + pixels, 0x7fffffff);
+    scene.texels.resize(3 + 2 * pixels, 0x80000000);
+    scene.texels[3] = 0xff000000;                             // shared by all four corner tiles
+    scene.texels[3 + pixels + 6 * AlphaTiles::side + 64] = 0; // crosses a packed word boundary
+    rejected(bytes - 1);
+    auto data = AlphaTiles::build(scene, bytes);
+    expect(data.table.size() == 3 * AlphaTiles::wordsPerLayer && data.alpha.size() == 2 * pixels);
+    expect(data.table[0] == 0 && data.table[1] == 1 && data.table[2] == 0 && data.table[3] == 2);
+    expect(data.alpha[0] == 255 && data.alpha[pixels - 1] == 127 && data.alpha[pixels] == 128);
+    auto state = [&](uint32_t id, uint32_t x, uint32_t y) {
+        const auto word = data.table[data.table[id] * 4096 + y * 16 + (x >> 4)];
+        return (word >> (2 * (x & 15))) & 3;
+    };
+    for (uint32_t y = 0; y < 256; ++y)
+        for (uint32_t x = 0; x < 256; ++x) {
+            expect(state(1, x, y) == ((x == 0 || x == 255) && (y == 0 || y == 255) ? 2u : 0u));
+            expect(state(3, x, y) == (y == 1 && (x == 15 || x == 16) ? 2u : 1u));
+        }
+    auto &m = scene.materials[3].values;
+    for (float offset : {-1.f, .5f, float(4 + pixels), std::numeric_limits<float>::quiet_NaN()}) {
+        m[M::texel_offset] = offset;
+        rejected();
+    }
+    m[M::texel_offset] = 3 + pixels;
+    m[M::alpha_cutoff] = .25f;
+    rejected();
+    m[M::alpha_cutoff] = .5f;
+    m[M::texture_height] = 512;
+    rejected();
+    m[M::texture_height] = AlphaTiles::side;
+    scene.materials.resize(AlphaTiles::wordsPerLayer + 1, scene.materials[0]);
+    rejected();
+}
+
 int main() {
+    checkAlphaTiles();
     assets::Scene scene;
     scene.vertices = {{{1, 2, 3}, {0, 0, 1}, {0, 0}, 0},
                       {{4, 5, 6}, {0, 0, 1}, {0, .25f}, 1},

@@ -95,7 +95,7 @@ struct HitCompaction {
         dependency(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
         pendingSlot = slot;
-#if VERA_AUTO_NIGHT
+#if VERA_AUTO_MESHLETS
         if (std::getenv("VERA_TRACE_PROFILE"))
 #endif
             std::fprintf(stderr, "Vera compact KHR original=%llu packed=%llu\n",

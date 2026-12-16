@@ -4,12 +4,10 @@
 #include <vera/assets.hpp>
 
 namespace vera {
-// Optional cache for a resident scene. Match the packed base color byte for
-// byte. The layer number is the material index, so a divergent ray hit needs
-// neither another buffer lookup nor non-uniform descriptor indexing.
+// Optional resident texture arrays. Base color layers match material IDs so
+// divergent ray hits need no indirection. Alpha layers use the compact tile map.
 struct TextureArray {
     static constexpr uint32_t side = 1024; // Keep in sync with texture_array.slang.
-    static constexpr VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
     static constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     Handle<VkDeviceMemory, vkFreeMemory> memory;
     Handle<VkImage, vkDestroyImage> image;
@@ -25,8 +23,7 @@ struct TextureArray {
         constexpr VkDeviceSize pixels = VkDeviceSize(side) * side;
         if (!count || count > ctx.props.limits.maxImageArrayLayers || count > available / (4 * pixels))
             return {};
-        auto cache = std::make_unique<TextureArray>();
-        cache->layers = uint32_t(count);
+        std::vector<VkBufferImageCopy> regions;
         for (uint32_t i = 0; i < count; ++i) {
             using M = assets::Material;
             const auto &m = scene.materials[i].values;
@@ -40,12 +37,32 @@ struct TextureArray {
             region.bufferOffset = first * 4;
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1};
             region.imageExtent = {side, side, 1};
-            cache->regions.push_back(region);
+            regions.push_back(region);
         }
         // Avoid reserving a mostly empty image when the dominant format differs.
-        if (cache->regions.size() * 2 < count)
+        if (regions.size() * 2 < count)
             return {};
+        return allocate(ctx, VK_FORMAT_R8G8B8A8_SRGB, uint32_t(count), std::move(regions), available);
+    }
 
+    // The alpha cache packs only cutout layers, contiguously in its upload buffer.
+    static std::unique_ptr<TextureArray> alpha(Context &ctx, uint32_t count, VkDeviceSize available) {
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, count};
+        region.imageExtent = {side, side, 1};
+        return allocate(ctx, VK_FORMAT_R8_UNORM, count, {region}, available);
+    }
+
+  private:
+    static std::unique_ptr<TextureArray> allocate(Context &ctx, VkFormat format, uint32_t count,
+                                                  std::vector<VkBufferImageCopy> regions,
+                                                  VkDeviceSize available) {
+        const auto size = VkDeviceSize(side) * side * count * (format == VK_FORMAT_R8_UNORM ? 1 : 4);
+        if (!count || count > ctx.props.limits.maxImageArrayLayers || size > available)
+            return {};
+        auto cache = std::make_unique<TextureArray>();
+        cache->layers = count;
+        cache->regions = std::move(regions);
         VkFormatProperties features{};
         vkGetPhysicalDeviceFormatProperties(ctx.physical, format, &features);
         constexpr auto needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -60,7 +77,7 @@ struct TextureArray {
             return {};
         VK(supported);
         if (limits.maxArrayLayers < count || limits.maxExtent.width < side ||
-            limits.maxExtent.height < side || limits.maxResourceSize < 4 * pixels * count)
+            limits.maxExtent.height < side || limits.maxResourceSize < size)
             return {};
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType = VK_IMAGE_TYPE_2D;
@@ -116,8 +133,8 @@ struct TextureArray {
         return cache;
     }
 
-    // First frame only. Upload on the same queue as the first consumer,
-    // without allocating another staging buffer or waiting on the CPU.
+  public:
+    // First frame only. Upload on the same queue as the first consumer.
     void record(VkCommandBuffer cmd, VkBuffer source, bool raygen = false) {
         if (regions.empty())
             return;

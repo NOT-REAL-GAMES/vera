@@ -12,7 +12,15 @@ The host Vulkan device contract and public ABI are unchanged. Host-provided devi
 
 ## Sparse visibility on AMD integrated GPUs
 
-Default builds use [alpha gathers and near-first draw ordering](rendering-pipeline.md) for eligible sparse RT scenes on AMD integrated GPUs. The [Bistro comparison](../results/amd-bistro/README.md#close-cypress-at-the-arched-doorway) uses a Ryzen 9 7900X iGPU. Explicit experiment lists and `-DVERA_EXPERIMENTS=control` disable both changes.
+Default builds combine [near-first visibility, alpha tiles and meshlet-ordered ray hits](rendering-pipeline.md) for eligible sparse RT scenes on AMD integrated GPUs. The [Bistro comparison](../results/amd-bistro/README.md#alpha-tiles-and-meshlet-hits) uses a Ryzen 9 7900X iGPU. Explicit experiment lists and `-DVERA_EXPERIMENTS=control` bypass automatic selection.
+
+Use `VERA_TRACE_PROFILE=1` to check activation. The following environment settings isolate each change without rebuilding or changing the ray grid.
+
+| Setting | Effect |
+| --- | --- |
+| `VERA_SPARSE_ALPHA_TILES=0` | Use RGBA alpha gathers for every primary cutout. Keep near-first ordering. |
+| `VERA_SPARSE_MESHLETS=0` | Keep the ordinary ray hit order and candidate shader. Also disables sparse BLAS compaction. |
+| `VERA_COMPACT_SPARSE_BLAS=0` | Keep meshlet hit ordering but skip the temporary second BLAS and TLAS. |
 
 ## Isolate a change
 

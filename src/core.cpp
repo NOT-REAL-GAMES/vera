@@ -13,7 +13,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL report(VkDebugUtilsMessageSeverityFlagBits
 }
 void Context::init(const VeraConfig &cfg) {
     owned = !cfg.host;
-#if !VERA_AUTO_NIGHT && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
+#if !VERA_AUTO_MESHLETS && (VERA_OPT_CLAS || VERA_OPT_HITORDER || VERA_SHORT_CANDIDATE)
     constexpr auto required = VERA_ENABLE_RT | VERA_POINT_LIGHTS | VERA_RESIDENT;
     require(owned && !(cfg.flags & raygenFlags) && (cfg.flags & required) == required,
             "Meshlet benchmark requires owned resident compute night RT");
@@ -79,6 +79,9 @@ void Context::init(const VeraConfig &cfg) {
     constexpr auto night = VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_RESTIR_FAST;
     nightProfile =
         owned && !ser && props.vendorID == 0x10de && props.deviceID == 0x2704 && (cfg.flags & night) == night;
+#elif VERA_AUTO_MESHLETS
+    // The sparse profile can be compiled without the RTX night profile.
+    nightProfile = false;
 #endif
     if (ser) {
         VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV hint{

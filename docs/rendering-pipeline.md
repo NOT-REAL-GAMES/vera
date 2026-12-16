@@ -51,11 +51,13 @@ By default the grid stays fixed. A positive `VeraFrame.budget_ms` enables the [s
 
 The two halves of the lighting guide retain their original allocation. Each dispatch uses the current and previous grid extents, strides and offsets to reproject history across density changes. At 5 × 5 and coarser, four previous samples contribute according to normal and depth agreement. A camera cut invalidates history and returns the grid to its selected density.
 
-On AMD integrated GPUs, sparse RT uses the [visibility shader](../shaders/deferred.slang) to classify solid and cutout vertices. For cutouts it gathers the four alpha values at their shared texel corner, then applies the original bilinear weights and 0.5 cutoff. This uses the resident texture array already required by compact ray hits.
+On AMD integrated GPUs, sparse RT can build an [alpha tile table](../src/alpha_tiles.hpp) for primary visibility. Each cutout layer stores its original alpha bytes in an R8 image. Each two-bit table entry covers 4 × 4 bilinear cells, including the shared row and column that make up their 5 × 5 texel footprint. Tiles wrap at texture seams. The [visibility shader](../shaders/deferred.slang) accepts or discards whole tiles only if every texel agrees on the 0.5 cutoff. For mixed tiles it gathers the four alpha values and applies the original bilinear weights. Without enough space for the table, image and upload buffer, the shader gathers from the resident RGBA array instead.
 
 For scenes with cutouts, compact indirect-count draws can also run near to far. Groups starting with a cutout use up to 32 triangles and others use up to 128. The first compute dispatch ranks visible groups in 16 depth bins. The second scatters draws in bin order, keeping the source triangle IDs. This lets nearer leaves occlude later layers. If draw limits, storage range or the scene budget rule out the extra buffers, Vera keeps ordinary culling. See the [close-up measurements](../results/amd-bistro/README.md#close-cypress-at-the-arched-doorway).
 
-On the Raphael iGPU, eligible sparse batches also upload vertices in first-use order and apply the corresponding index remap. Rasterization and BLAS construction share the reordered buffers. The remap preserves CPU geometry, triangle order in the index buffer and primitive IDs.
+Ray queries can independently use the 64-triangle meshlet ordering from the RTX 4080 night path. The builder checks for one opaque range followed by one cutout range. It reorders only the BLAS cutout indices and their compact hit records. Only cutouts can produce a candidate, so the shader adds the instance's base offset directly to the local primitive index. It still tests alpha through the full-color array. Other layouts keep the general lookup. Vera compacts the ordinary KHR triangle BLAS when space permits.
+
+On the Raphael iGPU, eligible sparse batches also upload vertices in first-use order. Both the raster indices and the separately ordered cutout indices use that same vertex mapping. Raster primitive IDs remain unchanged.
 
 ## Nighttime direct lighting
 

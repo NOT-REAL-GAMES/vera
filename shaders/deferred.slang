@@ -5,6 +5,11 @@
 #ifndef VERA_CLUSTER_IDS
 #define VERA_CLUSTER_IDS 0
 #endif
+#ifdef VERA_TILE_COVERAGE
+// Page zero maps material IDs to one-based R8 layers. See AlphaTiles.
+[[vk::binding(29,0)]] StructuredBuffer<uint> alphaTiles;
+[[vk::binding(30,0)]] Sampler2DArray<float4> alphaLayers;
+#endif
 #if VERA_CLUSTER_IDS
 struct VisibilityVarying {
     float4 clip : SV_Position;
@@ -18,7 +23,9 @@ VisibilityVarying vsVisibility(Vertex a, uint primitiveBase : SV_VulkanInstanceI
     VisibilityVarying o;
     o.clip = mul(camera.viewProjection,float4(a.position,1));
     o.uv = a.uv;
-#ifdef VERA_GATHER_COVERAGE
+#ifdef VERA_TILE_COVERAGE
+    o.material = alphaTiles[a.material];
+#elif defined(VERA_GATHER_COVERAGE)
     // Zero means solid. Resolve the cutout layer once per vertex, before overdraw.
     o.material = parameter(a.material,67) != 0 ? a.material+1 : 0;
 #else
@@ -33,17 +40,32 @@ typedef ShadowVarying VisibilityVarying;
 
 [shader("fragment")]
 uint fsVisibility(VisibilityVarying a, uint primitive : SV_PrimitiveID) : SV_Target0 {
-#ifdef VERA_GATHER_COVERAGE
+#if defined(VERA_TILE_COVERAGE) || defined(VERA_GATHER_COVERAGE)
     // CompactHit::tags guarantees unit opacity and a 1024-square layer at
     // cutoff 0.5 for every cutout. Gather at the common corner of the four
     // texels so sampler coordinate rounding cannot change the footprint.
     if (a.material != 0) {
         float2 p = frac(a.uv)*1024.0 - 0.5;
-        float2 f = frac(p);
-        float3 uvw = float3((floor(p)+1.0)/1024.0, float(a.material-1));
-        float4 alpha = baseArray.GatherAlpha(uvw).wzxy;
-        if (lerp(lerp(alpha.x,alpha.y,f.x),lerp(alpha.z,alpha.w,f.x),f.y) < 0.5)
-            discard;
+#ifdef VERA_TILE_COVERAGE
+        // A 4x4 group of bilinear cells has a 5x5 texel footprint.
+        // Skip texture reads only when all 25 agree on the cutoff.
+        uint2 tile = (uint2(int2(floor(p))) & 1023u) >> 2;
+        uint word = alphaTiles[a.material*4096u + tile.y*16u + (tile.x>>4)];
+        uint state = (word >> (2u*(tile.x & 15u))) & 3u;
+        if (state == 0) discard;
+        [branch] if (state == 2)
+#endif
+        {
+            float2 f = frac(p);
+            float3 uvw = float3((floor(p)+1.0)/1024.0, float(a.material-1));
+#ifdef VERA_TILE_COVERAGE
+            float4 alpha = alphaLayers.GatherRed(uvw).wzxy;
+#else
+            float4 alpha = baseArray.GatherAlpha(uvw).wzxy;
+#endif
+            if (lerp(lerp(alpha.x,alpha.y,f.x),lerp(alpha.z,alpha.w,f.x),f.y) < 0.5)
+                discard;
+        }
     }
 #elif defined(VERA_FILTERED_COVERAGE)
     // CompactHit::tags proves opacity=1, no transmission, and either
