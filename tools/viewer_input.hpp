@@ -18,6 +18,29 @@ inline bool quitRequested(const SDL_Event &e, bool focused) {
             e.gbutton.button == SDL_GAMEPAD_BUTTON_START);
 }
 
+// Right-drag and the gamepad toggle can independently request mouse look.
+class CursorLock {
+    SDL_JoystickID owner{};
+    bool dragging{};
+
+  public:
+    bool active() const { return owner || dragging; }
+
+    void event(const SDL_Event &e, bool focused) {
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            *this = {};
+        } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED && e.gdevice.which == owner) {
+            owner = 0;
+        } else if (focused && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                   e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
+            owner = owner ? 0 : e.gbutton.which;
+        } else if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                   e.button.button == SDL_BUTTON_RIGHT) {
+            dragging = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        }
+    }
+};
+
 struct GamepadInput {
     SDL_FPoint move{}, look{};
     float lift{};

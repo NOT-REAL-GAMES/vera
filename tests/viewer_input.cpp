@@ -20,17 +20,22 @@ void testInput() {
     auto id = SDL_AttachVirtualJoystick(&desc);
     check(id && SDL_InitSubSystem(SDL_INIT_GAMEPAD), "could not initialize virtual gamepad");
     Gamepads pads;
+    CursorLock cursor;
     auto pump = [&](bool focused = true) {
         bool quit = false;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             // Leave physical controllers out of this test.
             if ((e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) &&
-                e.gdevice.which == id)
+                e.gdevice.which == id) {
                 pads.deviceEvent(e);
+                cursor.event(e, focused);
+            }
             if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
-                e.gbutton.which == id)
+                e.gbutton.which == id) {
+                cursor.event(e, focused);
                 quit |= quitRequested(e, focused);
+            }
         }
         return quit;
     };
@@ -88,16 +93,45 @@ void testInput() {
     pump();
     check(pads.poll(true).lift == -1.f, "left trigger descent");
 
+    auto pressView = [&](bool focused = true) {
+        button(SDL_GAMEPAD_BUTTON_BACK, true);
+        check(!pump(focused), "View should not quit");
+        const bool locked = cursor.active();
+        button(SDL_GAMEPAD_BUTTON_BACK, false);
+        check(!pump(focused) && cursor.active() == locked, "View release changed the lock");
+    };
+    pressView(false);
+    check(!cursor.active(), "View captured the cursor without focus");
+    pressView();
+    check(cursor.active(), "View did not lock the cursor");
+    SDL_Event mouse{};
+    mouse.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    mouse.button.button = SDL_BUTTON_RIGHT;
+    cursor.event(mouse, true);
+    mouse.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    cursor.event(mouse, true);
+    check(cursor.active(), "right mouse release cancelled the gamepad lock");
+    pressView();
+    check(!cursor.active(), "second View press did not unlock");
+    mouse.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    cursor.event(mouse, true);
+    check(cursor.active(), "right drag failed after unlocking");
+    pressView();
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    cursor.event(lost, false);
+    check(!cursor.active(), "focus loss did not release both inputs");
+    pressView();
+    check(cursor.active(), "could not relock after focus loss");
     check(SDL_DetachVirtualJoystick(id), "could not disconnect");
     pump();
+    check(!cursor.active(), "gamepad disconnect left the cursor locked");
     check(!SDL_GetGamepadFromID(id) && !pads.poll(true).active() && !pads.poll(true).fast,
           "stuck input or open gamepad after disconnect");
     id = SDL_AttachVirtualJoystick(&desc);
     pump();
     check(id && SDL_GetGamepadFromID(id), "missed hotplug");
     joystick = SDL_GetGamepadJoystick(SDL_GetGamepadFromID(id));
-    button(SDL_GAMEPAD_BUTTON_BACK, true);
-    check(!pump(), "Back should not quit");
     button(SDL_GAMEPAD_BUTTON_START, true);
     check(!pump(false), "Options quit without focus");
     button(SDL_GAMEPAD_BUTTON_START, false);

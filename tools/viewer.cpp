@@ -246,21 +246,29 @@ struct Display {
 
 struct Navigation {
     vera::viewer::FlyCamera camera;
+    vera::viewer::CursorLock cursor;
     bool frozen = false;
     uint32_t savedEffects = 15;
-    void event(SDL_Window *window, const SDL_Event &e, Options &o, Display *display) {
+    void releaseCursor(SDL_Window *window) {
+        cursor = {};
+        SDL_SetWindowRelativeMouseMode(window, false);
+    }
+    void event(SDL_Window *window, const SDL_Event &e, bool focused, Options &o, Display *display) {
         auto &f = o.frame;
-        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT &&
-            f.work == VERA_WORLD) {
-            if (!f.manual_camera)
-                camera.takeControl(f);
-            SDL_SetWindowRelativeMouseMode(window, true);
+        if (f.work == VERA_WORLD) {
+            const bool wasLocked = cursor.active();
+            cursor.event(e, focused);
+            if (cursor.active() != wasLocked) {
+                if (!SDL_SetWindowRelativeMouseMode(window, cursor.active())) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot change cursor lock: %s", SDL_GetError());
+                    cursor = {};
+                } else if (cursor.active() && !f.manual_camera) {
+                    camera.takeControl(f);
+                }
+            }
+            if (e.type == SDL_EVENT_MOUSE_MOTION && cursor.active())
+                camera.turn(.003f * e.motion.xrel, .003f * e.motion.yrel);
         }
-        if ((e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_RIGHT) ||
-            e.type == SDL_EVENT_WINDOW_FOCUS_LOST)
-            SDL_SetWindowRelativeMouseMode(window, false);
-        if (e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(window))
-            camera.turn(.003f * e.motion.xrel, .003f * e.motion.yrel);
         if (e.type != SDL_EVENT_KEY_DOWN || e.key.repeat)
             return;
         auto key = e.key.scancode;
@@ -299,7 +307,7 @@ struct Navigation {
         if (key == SDL_SCANCODE_SPACE)
             camera.paused = !camera.paused;
         if (key == SDL_SCANCODE_TAB) {
-            SDL_SetWindowRelativeMouseMode(window, false);
+            releaseCursor(window);
             if (f.work != VERA_WORLD)
                 f.work = f.work == VERA_SINGLE ? VERA_PATCHES : VERA_SINGLE;
             else if (f.manual_camera)
@@ -334,7 +342,7 @@ struct Navigation {
             f.seconds = 10.f * float(key - SDL_SCANCODE_F1);
             f.camera_cut = 1;
             f.manual_camera = 0;
-            SDL_SetWindowRelativeMouseMode(window, false);
+            releaseCursor(window);
         }
         if (display && f.work == VERA_WORLD && !(o.config.flags & VERA_RESIDENT) &&
             (key == SDL_SCANCODE_P || key == SDL_SCANCODE_X)) {
@@ -387,10 +395,11 @@ int main(int argc, char **argv) try {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             gamepads.deviceEvent(event);
-            if (vera::viewer::quitRequested(event, SDL_GetKeyboardFocus() == window.handle))
+            const bool focused = SDL_GetKeyboardFocus() == window.handle;
+            if (vera::viewer::quitRequested(event, focused))
                 done = true;
             else
-                nav.event(window.handle, event, opts, display.get());
+                nav.event(window.handle, event, focused, opts, display.get());
         }
         if (done)
             break;

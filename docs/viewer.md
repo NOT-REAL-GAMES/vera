@@ -87,9 +87,12 @@ Steam Deck and other SDL3 gamepads work automatically. If the sticks act like a 
 | Right stick | Look around |
 | L2 / R2 | Descend / ascend |
 | Hold L3 (click the left stick) | Move faster |
+| View (Select/Back, left of the screen) | Toggle cursor lock in a world |
 | Options ☰ (Start) | Quit the viewer |
 
 Moving either stick or squeezing a trigger switches from the automatic route to fly mode at the current camera position. Press **Tab** to return to the route.
+
+Press **View** once to hide and lock the cursor for mouse or trackpad look without holding the right mouse button. Press it again to free the cursor. The sticks work either way. Switching back to the route, losing window focus or disconnecting the controller clears the toggle.
 
 | Control | Action |
 | --- | --- |
