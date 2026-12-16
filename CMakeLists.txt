@@ -98,7 +98,7 @@ vera_shader(csSparseTrace sparse csFull compute ${coherent} -DVERA_KRU=1 -DVERA_
 if(vera_auto_meshlets)
   vera_shader(csSparseMeshletTrace sparse csFull compute ${coherent} -DVERA_KRU=1 -DVERA_TRACE_FIELD=1 -DVERA_OPT_HITORDER=1)
 endif()
-vera_shader(csSparseResolve sparse csFull compute ${coherent} -DVERA_KRU=1 -DVERA_TRACE_FIELD=0)
+vera_shader(csSparseResolve sparse csFull compute ${coherent} -DVERA_KRU=1 -DVERA_TRACE_FIELD=0 -capability spvImageGatherExtended)
 vera_shader(csIndependent coherent csFull compute ${coherent} -DVERA_INDEPENDENT_AO=1)
 vera_shader(csRestir coherent csFull compute ${coherent} -DVERA_RESTIR_GI=1)
 set(VERA_GI_VISIBILITY_LIMIT 12 CACHE STRING "Fast GI non-writer visibility tolerance in RGB8 levels (0 checks all)")

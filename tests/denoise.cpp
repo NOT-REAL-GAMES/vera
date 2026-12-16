@@ -7,7 +7,7 @@
 
 using namespace vera_test;
 namespace {
-constexpr uint32_t width = 57, height = 9, pixels = width * height;
+constexpr uint32_t width = 73, height = 9, pixels = width * height;
 constexpr vk::Extent3D extent(width, height, 1);
 constexpr auto aspect = vk::ImageAspectFlagBits::eColor;
 constexpr vk::ImageSubresourceRange range(aspect, 0, 1, 0, 1);
@@ -74,11 +74,11 @@ int main(int argc, char **argv) try {
     auto module = device.createShaderModuleUnique({{}, code});
     auto pipe = device.createComputePipelineUnique({}, {{}, {{}, stage, *module, "csFull"}, *layout}).value;
 
-    // Seven isolated samples on one plane, with the same bright ray except
+    // Isolated samples on one plane, with the same bright ray except
     // where the extra energy is emission and the ray signal stays constant.
     constexpr uint32_t spike = 4 * width + 4, emission = spike + 8, material = emission + 8,
                        depth = material + 8, normal = depth + 8, reactive = normal + 8,
-                       invalid = reactive + 8;
+                       invalid = reactive + 8, hole = invalid + 8, line = hole + 8;
     auto half = [](float a, float b) { return glm::packHalf2x16({a, b}); };
     Fixture data;
     data.guides.fill({half(.125f, .125f), half(.125f, 5), 0x18080u, 0x00ffffffu});
@@ -92,6 +92,15 @@ int main(int argc, char **argv) try {
     data.guides[depth][1] = half(1, 20);
     data.guides[normal][2] = 0x1ffffu; // octahedral -Z
     data.guides[invalid] = {};
+    // A missing stochastic contribution and a continuous thin shadow look
+    // identical at the center. Only the first should borrow the surrounding light.
+    auto dark = [&](uint32_t i) {
+        data.colors[i] = {half(0, 0), half(0, 30)};
+        data.guides[i] = {half(0, 0), half(0, 5), 0x18080u, 0x00ffffffu};
+    };
+    dark(hole);
+    for (uint32_t y = 0; y < height; ++y)
+        dark(y * width + line % width);
 
     vk::UniqueDeviceMemory memory;
     auto staging = device.createBufferUnique(
@@ -136,6 +145,9 @@ int main(int argc, char **argv) try {
     expect(preserved(normal), "ray filter crossed normal boundary");
     expect(preserved(reactive), "ray filter modified fully reactive sample");
     expect(preserved(invalid), "ray filter modified sample without guide data");
+    auto filled = glm::unpackHalf2x16(output.colors[hole][1]);
+    expect(filled.x > .08f && filled.x <= .126f && filled.y == 30, "isolated dark ray missed its fill");
+    expect(glm::unpackHalf2x16(output.colors[line][1]).x < .01f, "filter filled a thin shadow");
     expect(preserved(pixels - 1), "ray filter changed a constant image corner");
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -229,13 +229,14 @@ void reconstruct(uint3 id : SV_DispatchThreadID)
                 // A steady diffuse surface can remain grainy even when its
                 // current-frame neighborhood happens to agree. Retain its
                 // converged value through short runs of correlated samples.
-                float steady = (1-reactive)*(.72+.23*noise);
+                float steady = (1-reactive)*(.92+.08*noise);
                 trust = max(trust,steady);
-                cap += 12*steady;
+                cap += 16*steady;
             }
             cap += 10*trust;
             robust = lerp(robust,1,.95*trust);
-            previous = lerp(previous,h.rgb,.80*trust);
+            float retention = denoised ? lerp(.90,.80,reactive) : .80;
+            previous = lerp(previous,h.rgb,retention*trust);
         }
         cap /= 1 + .035*velocity;
         float change = saturate(reactive*(.2+min(1,velocity*.12)+disagreement*3));

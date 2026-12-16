@@ -38,6 +38,8 @@ To keep native resolution and aim for 60 FPS through expensive views, give the G
 
 The title shows `RT f sparse auto` and the percentage of input pixels scheduled for ray sampling. Vera adjusts the ray grid from the selected density down to one site per 8×8 block. All four effects stay on. Reflections and thin shadows can soften. If the GPU is still over budget at the lowest density, frame rate will fall. Omit `--budget` for a fixed grid. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare the two modes.
 
+Both sparse modes automatically [fill gaps in lighting](rendering-pipeline.md#sparse-daylight-rt) using the visible surface, nearby rays and the daylight shadow map. Leave off `--denoise` with `--sparse-rt`. That switch selects the separate full-rate ray filter.
+
 On AMD integrated GPUs the default build automatically combines [alpha tiles and meshlet-ordered ray hits](../results/amd-bistro/README.md#alpha-tiles-and-meshlet-hits) with `--sparse-rt` on compatible scenes. Both fixed and adaptive grids use it. Existing Bistro packs work without conversion. Set `VERA_TRACE_PROFILE=1` before the command to check for `alpha_tiles=1 meshlet_hits=1` at startup. See the [independent switches](experiments.md#sparse-visibility-on-amd-integrated-gpus) for comparisons.
 
 Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It cannot be combined with night lighting, point lights, RT overrides or the separate ray denoiser.

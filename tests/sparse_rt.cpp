@@ -140,6 +140,41 @@ Image checkReplay(const VeraConfig &cfg) {
         check(left[i] == right[i], "pre-cut lighting or KRU history leaked into replay");
     return std::move(left[cut]);
 }
+
+void checkColdFill(VeraConfig cfg) {
+    // With native, fixed sampling the first frame has neither history nor
+    // upscaling to cover a gap. The white box in restir_scene.py presents
+    // its sun-facing front at x=35 and the back wall is visible at x=40.
+    // Its shaded +X face occupies just x=37, between the frame-zero ray sites.
+    cfg.width = w;
+    cfg.height = h;
+    cfg.scale_percent = 100;
+    cfg.temporal = 4;
+    cfg.jitter = 0;
+    vera::Renderer renderer(cfg);
+    auto f = vera_default_frame();
+    f.work = VERA_WORLD;
+    f.manual_camera = f.capture = f.camera_cut = 1;
+    f.effects = 15;
+    f.eye[0] = f.target[0] = -.26f;
+    f.eye[1] = f.target[1] = 1.f;
+    f.eye[2] = 3.5f;
+    auto ticket = renderer.render(f);
+    auto m = renderer.wait(ticket.value);
+    check(!m.missing_pages && !m.upload_failures && m.ray_bytes, "incomplete cold-start scene");
+    Image image(w * h);
+    std::vector<float> depth(w * h);
+    if (!vera_read(renderer.get(), ticket.value, image.data(), depth.data(), w * h))
+        throw std::runtime_error(vera_error());
+    for (unsigned y = 20; y <= 28; ++y) {
+        const unsigned i = y * w + 37;
+        check(depth[i - 1] < depth[i] && depth[i] < depth[i + 1] && depth[i + 1] < 1,
+              "expected a one-pixel box side between the front and wall");
+        unsigned red = image[i] & 255u;
+        check(red > 20 && red < 135, "untraced box side is black or leaking direct sunlight");
+    }
+    check(!vera_validation_errors(renderer.get()), "cold-start validation error");
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -161,6 +196,7 @@ int main(int argc, char **argv) try {
         cfg.flags |= VERA_VALIDATE;
     testOptions(cfg);
     const auto baseline = checkReplay(cfg);
+    checkColdFill(cfg);
     cfg.flags |= VERA_SPARSE_2X4;
     testOptions(cfg);
     check(checkReplay(cfg) != baseline, "2x4 and 5x4 produced identical shading");

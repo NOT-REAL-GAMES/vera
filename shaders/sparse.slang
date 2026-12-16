@@ -61,45 +61,29 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         float2 raster = uv*camera.controls.zw-.5;
         float2 q = (raster-float2(scene.sparseOffsets.zw))/float2(scene.reuse.zw);
         if (prev.w>0 && all(uv>=0) && all(uv<1)) {
-            [branch] if (step.y > 4) {
-                // Wide cells span several output pixels. Reproject four guide
-                // samples, rejecting depth and normal mismatches independently.
-                int2 baseCell = int2(floor(q));
-                float2 f = frac(q);
-                float total = 0;
-                float3 light = 0, gloss = 0;
-                [unroll] for (int i=0;i<4;i++) {
-                    int2 delta = int2(i&1, i>>1);
-                    uint2 prior = uint2(clamp(baseCell+delta,0,int2(scene.sparseExtents.zw)-1));
-                    prior.y += scene.reuse.y-start.y;
-                    uint4 data = field[prior];
-                    float oldZ = abs(unpackPair(data.w&65535u).x);
-                    float relative = abs(oldZ-prev.w)/prev.w;
-                    float2 xy = lerp(1-f,f,float2(delta));
-                    float weight = xy.x*xy.y*saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
-                    float2 pair = unpackPair(data.y);
-                    light += float3(unpackPair(data.x),pair.x)*weight;
-                    gloss += float3(pair.y,unpackPair(data.z))*weight;
-                    total += weight;
-                }
-                // Low coverage reduces trust instead of amplifying one weak tap.
-                float support = saturate(total/.52);
-                float norm = rcp(max(.0001,total));
-                irradiance = lerp(irradiance,light*norm,.82*support);
-                specular = lerp(specular,gloss*norm,.76*support*saturate(2*s.specular_roughness));
-            } else {
-                uint2 prior = uint2(clamp(round(q),0,float2(scene.sparseExtents.zw-1)));
+            int2 baseCell = int2(floor(q));
+            float2 f = frac(q);
+            float total = 0;
+            float3 light = 0, gloss = 0;
+            [unroll] for (int i=0;i<4;i++) {
+                int2 delta = int2(i&1, i>>1);
+                uint2 prior = uint2(clamp(baseCell+delta,0,int2(scene.sparseExtents.zw)-1));
                 prior.y += scene.reuse.y-start.y;
                 uint4 data = field[prior];
                 float oldZ = abs(unpackPair(data.w&65535u).x);
                 float relative = abs(oldZ-prev.w)/prev.w;
-                float support = saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
+                float2 xy = lerp(1-f,f,float2(delta));
+                float weight = xy.x*xy.y*saturate(1-18*relative)*saturate(5*dot(n,normalDI(data.w>>16))-4);
                 float2 pair = unpackPair(data.y);
-                float3 oldLight = float3(unpackPair(data.x),pair.x);
-                float3 oldRefl = float3(pair.y,unpackPair(data.z));
-                irradiance = lerp(irradiance,oldLight,.76*support);
-                specular = lerp(specular,oldRefl,.70*support*saturate(2*s.specular_roughness));
+                light += float3(unpackPair(data.x),pair.x)*weight;
+                gloss += float3(pair.y,unpackPair(data.z))*weight;
+                total += weight;
             }
+            // Low coverage reduces trust instead of amplifying one weak tap.
+            float support = saturate(total/.42);
+            float norm = rcp(max(.0001,total));
+            irradiance = lerp(irradiance,light*norm,.86*support);
+            specular = lerp(specular,gloss*norm,.80*support*saturate(2*s.specular_roughness));
         }
     }
     // Each cell uses 16 bytes. Depth sign stores shadow visibility, zero means sky.
@@ -110,6 +94,25 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                         (packPair(float2(blocked ? -z : z,0)) & 65535u) | (packDI(n,0)<<16));
 }
 #else
+// Reconstruct direct light from the raster map at the actual receiver.
+// Bilinear weights preserve fine edges when the four nearby rays disagree.
+float rasterSun(float3 p, float3 normal) {
+    // The sun uses an orthographic projection (w = 1).
+    float3 ndc = mul(scene.shadowVP,float4(p,1)).xyz;
+    float2 uv = ndc.xy*.5+.5;
+    if (any(uv<0) || any(uv>1) || ndc.z<=0 || ndc.z>=1) return 1;
+    uint width, height;
+    shadowDepth.GetDimensions(width,height);
+    float2 f = frac(uv*float2(width,height)-.5);
+    // One gather, reordered into two rows. A smaller bias on receivers
+    // facing the sun keeps small contact shadows attached to their casters.
+    float4 z = shadowDepth.GatherRed(uv).wzxy;
+    float cosine = abs(dot(normal,sunDirection()));
+    float bias = min(.00065,.00006+.00016*(1-cosine)/max(cosine,.05));
+    float4 lit = step(ndc.z-bias,z);
+    return lerp(lerp(lit.x,lit.y,f.x),lerp(lit.z,lit.w,f.x),f.y);
+}
+
 [shader("compute")]
 [numthreads(8,8,1)]
 void csFull(uint3 id : SV_DispatchThreadID) {
@@ -135,7 +138,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float z = mul(camera.viewProjection,float4(a.world,1)).w;
     // At grazing incidence a few input pixels can span a large depth range.
     float invZ = rcp(max(.003,z*lerp(.09,.025,abs(dot(v,n)))));
-    float weight = 0, sun = 0;
+    float weight = 0, sun = 0, enclosure = 0;
     float3 irradiance = 0, specular = 0;
     [unroll] for (int i=0;i<4;i++) {
         int2 offset = int2(i&1,i>>1);
@@ -144,32 +147,41 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         float3 sampleN = normalDI(data.w>>16);
         float dz = (abs(sampleZ)-z)*invZ;
         float2 xy = lerp(1-uv,uv,float2(offset));
-        float w = xy.x*xy.y*saturate(2.5*dot(n,sampleN)-1.5)*saturate(1-dz*dz);
+        // A short depth discontinuity suggests a recessed surface, but a
+        // distant foreground silhouette must not darken the background.
+        float gap = z-abs(sampleZ);
+        enclosure += xy.x*xy.y*saturate(-dz)*saturate(1-gap/1.3)*float(sampleZ!=0);
+        float w = xy.x*xy.y*saturate(3*dot(n,sampleN)-2)*saturate(1-dz*dz);
         float2 pair = unpackPair(data.y);
         irradiance += float3(unpackPair(data.x),pair.x)*w;
         specular += float3(pair.y,unpackPair(data.z))*w;
         sun += sampleZ>0 ? w : 0;
         weight += w;
     }
-    // Keep high-frequency sun edges when adjacent ray samples disagree.
-    // The shadow map used for secondary hits also supplies uncovered edges.
-    float fill = max(0,.25-weight);
-    float total = max(.25,weight);
-    irradiance += sky(n)*(.33*fill);
-    specular += sky(reflect(-v,n))*(.42*fill);
+    float shadow = 0;
     if (dot(n,sunDirection())>0) {
-        float mapSun = sunVisibility(a.world);
-        float raySun = (sun+mapSun*fill)/total;
-        // Preserve blockers thinner than the grid spacing. Trust a traced
-        // occluder over a light leak from the biased shadow map.
+        float mapSun = rasterSun(a.world,s.offsetNormal);
+        // A quarter of a cell's support is sufficient for direct visibility.
+        // Preserve thin blockers in the map. Trust a consistent ray shadow
+        // when the map misses a caster or lies outside its coverage.
+        float raySun = (sun+mapSun*max(0,.25-weight))/max(.25,weight);
         float disagreement = 4*raySun*(1-raySun);
-        float assist = mapSun<raySun ? .85 : .60*disagreement;
-        sun = total*lerp(raySun,mapSun,assist);
+        shadow = lerp(raySun,mapSun,mapSun<raySun ? 1 : .95*disagreement);
     }
+    // Below half coverage, fill only the missing indirect light. The
+    // rasterized normal picks a ground/sky gradient, nearby occluders
+    // dim it, and smooth surfaces retain a directional reflection.
+    float fill = max(0,.5-weight);
+    float total = max(.5,weight);
+    float ao = 1-.75*enclosure;
+    float hemi = saturate(n.y*.5+.5);
+    float3 ambient = lerp(float3(.034,.029,.026),float3(.12,.167,.23),hemi)*gain(camera.extras.w);
+    irradiance += ambient*(ao*fill);
+    specular += lerp(sky(reflect(-v,n))*.33,ambient,s.specular_roughness)*(ao*fill);
     float3 f = indirectFresnel(s,saturate(dot(n,v)));
     float3 diffuse = (1-f)*s.base_weight*s.base_color*(1-s.base_metalness);
-    float3 light = direct(s,v,sunDirection())*sunlight()*sun;
-    float3 result = (diffuse*irradiance + f*specular + light)/total;
+    float3 light = direct(s,v,sunDirection())*sunlight()*shadow;
+    float3 result = (diffuse*irradiance + f*specular)/total + light;
     result += s.emission_color*s.emission_luminance;
     float noise = .66+.20*kruLuma(diffuse*irradiance)/(.01+total*kruLuma(result));
     targetColor[pixel] = kruSource(result,kruReactivity(s,f),noise);

@@ -37,6 +37,8 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float centerY = dot(center.rgb*tint,luma);
     float3 sum = 0;
     float weight = 0;
+    float support = 0, votes = 0;
+    float invContrast = rcp(.008+.45*centerY);
     [unroll] for (int y=-1;y<=1;y++)
     [unroll] for (int x=-1;x<=1;x++) {
         if (x==0 && y==0) continue;
@@ -47,17 +49,25 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         float w = saturate(10*dot(normal,normalDI(other.z))-9);
         w *= (x*y==0 ? .85 : .55)*saturate(1-.25*dz*dz);
         if ((other.z>>16)!=(key.z>>16) || tap.w<=0 || any(q<0) || any(q>=int2(extent))) w = 0;
-        // Range weighting protects shadow boundaries. A rare very bright
-        // ray mustn't be copied into all eight surrounding texels.
         float tapY = dot(tap.rgb*tint,luma);
+        // Vote before range rejection. A dark miss surrounded by light would
+        // otherwise reject the very samples that could reconstruct it. A
+        // single bright ray gets at most one vote, regardless of its energy.
+        support += w;
+        votes += w*clamp((tapY-centerY)*invContrast,-1,1);
         float rel = (tapY-centerY)/(.018+centerY+min(tapY,centerY));
         w *= rcp(1 + (rel>0 ? 2.4 : 5.0)*rel*rel);
         sum += w*tap.rgb;
         weight += w;
     }
-    float3 delta = (sum-center.rgb*weight)/(1+weight);
-    float strength = (1-reactive)*lerp(.58,1,saturate(noise*2));
+    // Require broad geometric support and at least 80% agreement in one
+    // direction. Two matching axial neighbors protect a one-pixel line.
+    float isolated = saturate((abs(votes)-.8*support)*.95)*saturate((support-1.6)*.5);
+    float confidence = saturate(noise*2);
+    float3 smooth = (sum-center.rgb*weight)/(1+weight);
+    float3 repair = sum/max(weight,1e-12)-center.rgb;
+    float3 delta = lerp(smooth*lerp(.58,1,confidence),repair*lerp(.83,.96,confidence),isolated);
     // Apply only the change in ray lighting. Reactive surfaces, texture
     // detail and the alpha metadata for the temporal pass stay local.
-    color[id.xy] = float4(clamp(hdr.rgb+strength*tint*delta,0,65504),hdr.a);
+    color[id.xy] = float4(clamp(hdr.rgb+(1-reactive)*tint*delta,0,65504),hdr.a);
 }

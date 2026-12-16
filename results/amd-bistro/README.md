@@ -125,3 +125,39 @@ The following runs isolate the two optimizations at the original native cypress 
 The alpha cache saved most of the frame time. The lighting improvement varied by view. Median lighting in the alley rose from 11.74 to 12.19 ms. The alpha table and R8 layers added 12.20 MiB after upload. Compaction saved 112.07 MiB in acceleration structures, for a net reduction of about 100 MiB in steady-state scene and acceleration storage. The upload buffer and overlapping BLAS allocations temporarily require more memory. With a 1719 MiB scene budget Vera skipped the alpha cache and kept meshlet hits active.
 
 Three separate 32-frame Native AA captures followed 12 warmup frames each. The cypress approach used `--dolly -0.61 0.035 -0.27`. The lateral cypress and alley moves used `--dolly 0 0 0.35`. All 55,296,000 D32 depth samples matched the previous build bit for bit. Mean absolute RGB differences on the 0–255 scale were 0.000010, 0.000024 and 0.001704 respectively. The largest channel differences were 3, 14 and 35. These results cover the local iGPU. Steam Deck performance needs a separate measurement.
+
+## Filling gaps in sparse lighting
+
+Compared with `724879c`, the [sparse resolve](../../docs/rendering-pipeline.md#sparse-daylight-rt) fills weakly sampled surfaces using the existing raster visibility and shadow map. The [full-rate filter](../../docs/reconstruction.md#ray-denoising) repairs isolated bright and dark speckles. Both get longer history on steady jittered views. No ray counts, render scales or acceleration structures changed.
+
+### Image checks
+
+The RTX 4080 captured 32 frames after 36 warmup frames at 1280 × 800 with jittered KRU Performance. The reference used the previous build with full-rate RT, denoising and jittered Native AA at the same output resolution. It still has sampling noise. The night rows use 427 lights, ReSTIR DI and Fast GI with denoising enabled on both builds.
+
+| View | Stationary luma deviation before → after | Moving RGB error before → after | Frame-to-frame error before → after |
+| --- | ---: | ---: | ---: |
+| Café 2 × 4 | 2.24 → 1.20 | 8.49 → 8.03 | 6.61 → 6.06 |
+| Café 5 × 4 | 2.64 → 1.28 | — | — |
+| Café 8 × 8 | 2.97 → 1.56 | 10.44 → 9.69 | 7.01 → 6.52 |
+| Alley 8 × 8 | 2.74 → 1.40 | — | — |
+| Cypress approach 8 × 8 | — | 10.31 → 7.98 | 9.80 → 8.28 |
+| Café at night, full rate | 1.19 → 1.06 | 3.86 → 3.82 | 3.59 → 3.56 |
+
+The [image metrics](../../tools/amd_compare.py) use uncompressed 8-bit levels. Stationary deviation averages the temporal standard deviation of luma per pixel. Moving error is mean absolute RGB difference from the matching reference frame. Frame-to-frame error measures the mean absolute change in that signed difference. Lower is better. The railing shadow beside the scooter holds together better. Some fine foliage and chair edges still break up at the lowest density.
+
+On the Ryzen iGPU, a separate 960 × 600 Native AA cypress approach compared adaptive sparse RT to full-rate RT on that same GPU. Over 32 frames after 32 warmup frames, moving RGB error fell from 8.46 to 6.98 and frame-to-frame error fell from 8.61 to 7.27. The leaves look a little darker and softer. Mean luma fell from 59.52 to 57.48.
+
+### Offscreen timing
+
+Each build ran twice in opposite order with separate timed and capture runs. The Ryzen 9 7900X iGPU ran 48 warmup and 144 timed frames per run. The RTX 4080 ran 100 warmup and 480 timed frames. FPS uses the reciprocal of the pooled mean completion interval. GPU time uses the median device duration and P99 uses completion intervals. No missing pages or failed uploads were reported.
+
+| GPU and scene | FPS before → after | GPU ms before → after | P99 ms before → after |
+| --- | ---: | ---: | ---: |
+| Ryzen, 1280 × 800 Performance, café 5 × 4 | 88.7 → 88.0 | 11.240 → 11.277 | 11.72 → 13.20 |
+| Ryzen, 1280 × 800 Performance, café pan 8 × 8 | 110.6 → 110.5 | 8.971 → 8.990 | 9.86 → 9.89 |
+| Ryzen, 960 × 600 Native AA, cypress approach adaptive | 40.1 → 40.5 | 25.387 → 25.109 | 28.41 → 27.24 |
+| RTX 4080, 3440 × 1440 Performance, café pan at night | 670.0 → 667.6 | 1.390 → 1.391 | 2.26 → 2.27 |
+
+The cypress replay stayed at the 8 × 8 floor and missed 16.67 ms throughout. Both Performance runs on the iGPU stayed under 16.67 ms. These small average timing differences can vary between runs. Steam Deck timings require a separate device run.
+
+For the café use the pose above with `--dolly 0 0 0.90` for the pan. Use the cypress pose above with `--dolly -0.61 0.035 -0.27` for the approach. The 8 × 8 stress test uses `--sparse-rt 2x4 --budget 0.1` to force the coarsest grid during warmup. The native cypress uses the normal 16.67 ms budget. For night replace sparse sampling with `--fixed --rt 15 --daylight --resident --deferred --compact --lights bistro/night.lights --restir-di --restir-fast --denoise`. Use `--video-raw` in place of `--csv` for separate image checks.

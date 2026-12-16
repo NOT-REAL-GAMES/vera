@@ -1618,7 +1618,7 @@ struct World::Impl {
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
                            config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter,
-                           motion, coherent && denoisePass.h);
+                           motion, coherent && (denoisePass.h || sparseResolve.h));
         }
         stamp(6);
         lastTime = f.seconds;
