@@ -181,6 +181,67 @@ def create(folder):
     return source
 
 
+def meadow(folder, count=20000):
+    """One tuft instanced often enough that its stand-in must be baked impostor cards."""
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / "meadow.usda"
+    stage = Usd.Stage.CreateNew(str(source))
+    UsdGeom.SetStageUpAxis(stage, "Y")
+    UsdGeom.SetStageMetersPerUnit(stage, 1)
+    grid(stage, "/ground", (-60, 0, -60), 120, 4, 0, (0.5, 0.4, 0.3), "none")
+    field = UsdGeom.PointInstancer.Define(stage, "/field")
+    x, y = np.meshgrid(np.linspace(-0.4, 0.4, 9), np.linspace(0, 1.5, 9), indexing="ij")
+    points = np.stack([x * (1.6 - y), y, 0.3 * np.sin(4 * y) + 0 * x], -1).reshape(-1, 3)
+    i, j = np.meshgrid(np.arange(8), np.arange(8), indexing="ij")
+    a = (i * 9 + j).ravel()
+    quads = np.stack([a, a + 1, a + 10, a + 9], 1)
+    tuft = UsdGeom.Mesh.Define(stage, "/field/tuft")
+    tuft.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points.astype("f")))
+    tuft.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(quads), 4, "i4")))
+    tuft.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(quads.ravel().astype("i4")))
+    tuft.CreateSubdivisionSchemeAttr("none")
+    tuft.CreateDisplayColorPrimvar("constant").Set([(0.1, 0.55, 0.1)])
+    rng = np.random.default_rng(3)
+    spots = rng.uniform(-55, 55, (count, 3)) * [1, 0, 1]
+    field.CreatePrototypesRel().SetTargets(["/field/tuft"])
+    field.CreateProtoIndicesAttr(Vt.IntArray.FromNumpy(np.zeros(count, "i4")))
+    field.CreatePositionsAttr(Vt.Vec3fArray.FromNumpy(spots.astype("f")))
+    cam = UsdGeom.Camera.Define(stage, "/overview")
+    cam.AddTranslateOp().Set(Gf.Vec3d(0, 45, 110))
+    cam.AddRotateXOp().Set(-22.0)
+    cam.CreateFocalLengthAttr(24.0)
+    cam.CreateVerticalApertureAttr(24.0)
+    cam.CreateClippingRangeAttr(Gf.Vec2f(0.1, 5000))
+    stage.GetRootLayer().Save()
+    return source
+
+
+def test_impostors(stream, bench, folder, validate):
+    source = meadow(folder / "meadow")
+    cache = folder / "meadow-cache" / "meadow.vera"
+    run(stream, "prepare", source, cache)
+    baked = records(cache, "impostor")
+    assert baked, "the instanced tuft was not baked into impostor cards"
+    # Every cell shares the one atlas of three 32 x 32 views.
+    assert {tuple(r[1:]) for r in baked} == {("0", "96", "32")}, baked[:3]
+    assert Path(str(cache) + ".tex").stat().st_size == 96 * 32 * 4
+    portable = folder / "meadow-portable" / "meadow.vera"
+    run(stream, "export", cache, portable)
+    image = folder / "meadow.ppm"
+    for mode in ([], ["--rt", 15]):
+        out = run(bench, "--scene", portable, "--camera", "overview", "--width", 192, "--height", 108,
+                  "--fixed", *validate, "--frames", 3, "--warmup", 3, "--settle-ms", 300, "--image", image,
+                  *mode, optional=["ray quer"] if mode else ())
+        if out is None:
+            continue
+        rgb = np.frombuffer(image.read_bytes()[-192 * 108 * 3:], "u1").reshape(108, 192, 3).astype(int)
+        green = (rgb[..., 1] > rgb[..., 0] + 12) & (rgb[..., 1] > rgb[..., 2] + 12)
+        ground = (rgb[..., 0] > rgb[..., 2] + 8) & ~green
+        # Cutout cards show tufts with the ground visible between them. Opaque quads
+        # would hide it, and a broken alpha test would leave no vegetation.
+        assert green.mean() > 0.03 and ground.mean() > 0.03, (mode, green.mean(), ground.mean())
+
+
 def records(cache, kind):
     return [line.split()[1:] for line in cache.read_text().splitlines() if line.startswith(kind + " ")]
 
@@ -272,6 +333,8 @@ def test(stream, bench, folder):
             break
         frames *= 4
         assert frames < 200000, "no eviction and reload under the constrained budget"
+
+    test_impostors(stream, bench, folder, validate)
 
     # Opening the stage directly reuses the finished cache and needs no second import.
     stamp = Path(str(cache) + ".geo").stat().st_mtime_ns

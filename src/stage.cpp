@@ -100,6 +100,7 @@ struct AS {
 };
 struct PageGPU{
     Block geometry;
+    std::shared_ptr<Block> texture; // impostor atlas, shared between pages
     std::shared_ptr<AS> blas;
     uint32_t firstFrame;
     explicit PageGPU(Arena&a,const Page&p,uint32_t frame):geometry(a,p.data.size()*4),firstFrame(frame){
@@ -189,7 +190,8 @@ struct Acceleration {
     }
     void bottom(VkCommandBuffer cmd,Slot&s,std::shared_ptr<PageGPU> page,const Mesh& m){
         VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-        g.geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;g.flags=VK_GEOMETRY_OPAQUE_BIT_KHR;
+        // Impostor cards go through the alpha test in each ray query's candidate loop.
+        g.geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;g.flags=m.cutout?0:VK_GEOMETRY_OPAQUE_BIT_KHR;
         auto&t=g.geometry.triangles;t.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
         t.vertexData.deviceAddress=base+page->geometry.off;t.vertexFormat=VK_FORMAT_R32G32B32_SFLOAT;
         t.vertexStride=32;t.maxVertex=m.vertices-1;t.indexType=VK_INDEX_TYPE_UINT32;t.indexData.deviceAddress=t.vertexData.deviceAddress+32ull*m.vertices;
@@ -235,6 +237,7 @@ struct Stage::Impl {
     Pipeline cull,visibility,trace,shade,shadowPass;
     std::unique_ptr<Reconstruct> kru;
     std::unordered_map<uint32_t,std::weak_ptr<PageGPU>> resident;
+    std::unordered_map<uint64_t,std::weak_ptr<Block>> atlases;
     Slot slots[VERA_IN_FLIGHT];
     std::string cameraName;
     uint32_t frame{},visible{},active{};
@@ -271,8 +274,28 @@ struct Stage::Impl {
             stream.read(reinterpret_cast<char*>(&skyWidth),4).read(reinterpret_cast<char*>(&skyHeight),4);
             auto len=8+20ull*skyWidth*skyHeight;
             require(skyWidth&&skyHeight&&skyWidth<=8192&&skyHeight<=4096&&len<=limit,"invalid sky dimensions");
-            sky.init(ctx,len,storage);
+            constexpr uint32_t hazeBins=64; // matches stage.slang
+            sky.init(ctx,len+hazeBins*16,storage);
             require(bool(stream.seekg(0).read(static_cast<char*>(sky.mapped),len)),"truncated sky");
+            // Blur the visible sky just above the horizon into a ring of haze colours.
+            auto*texels=static_cast<const uint8_t*>(sky.mapped)+8;
+            auto*ring=reinterpret_cast<float*>(static_cast<char*>(sky.mapped)+len);
+            uint32_t top=skyHeight/2-std::min(skyHeight/2,std::max(1u,skyHeight/12)),span=std::max(1u,skyWidth/hazeBins);
+            for(uint32_t b=0;b<hazeBins;b++){
+                glm::dvec3 sum(0);uint64_t n=0;
+                int64_t center=(2ll*b+1)*skyWidth/(2*hazeBins);
+                for(uint32_t y=top;y<std::max(top+1,skyHeight/2);y++)for(int64_t dx=-int64_t(span);dx<=int64_t(span);dx++){
+                    auto x=uint32_t((center+dx+skyWidth)%skyWidth);
+                    auto*t=texels+4ull*(uint64_t(y)*skyWidth+x);
+                    for(int k=0;k<3;k++){
+                        double c=t[k]/255.;
+                        sum[k]+=c<.04045?c/12.92:std::pow((c+.055)/1.055,2.4);
+                    }
+                    n++;
+                }
+                for(int k=0;k<3;k++)ring[4*b+k]=float(sum[k]/double(n));
+                ring[4*b+3]=1;
+            }
         }else sky.init(ctx,8,storage);
         initSets();
         graphics(ctx,visibility,layout,surface.format,{spv::stageVS,"stageVS"},{spv::stageSurface,"stageSurface"});
@@ -372,6 +395,15 @@ struct Stage::Impl {
             auto page=resident[id].lock();
             if(!page){
                 page=std::make_shared<PageGPU>(arena,p,frame);
+                if(p.texture){
+                    auto&slot=atlases[p.texture->offset];
+                    page->texture=slot.lock();
+                    if(!page->texture){
+                        auto bytes=p.texture->data.size()*4;
+                        slot=page->texture=std::make_shared<Block>(arena,bytes);
+                        std::memcpy(static_cast<char*>(arena.buffer.mapped)+page->texture->off,p.texture->data.data(),bytes);
+                    }
+                }
                 if(rt)acceleration->bottom(cmd,s,page,m);
                 resident[id]=page;
             }
@@ -381,7 +413,8 @@ struct Stage::Impl {
             auto index=s.count++;
             require(s.count<=capacity&&s.clusters+p.clusters.size()<=maxClusters,"stage working set overflows draw capacity");
             Draw draw{glm::make_vec4(matrix),glm::make_vec4(matrix+4),glm::make_vec4(matrix+8),
-                     {base,first,first+m.indices,m.width},{m.height,stable,page->firstFrame,0}};
+                     {base,first,page->texture?uint32_t(page->texture->off/4):first+m.indices,m.width},
+                     {m.height,stable,page->firstFrame,m.cutout?1u:0u}};
             d[index]=draw;shadows[index]={m.indices,1,first,0,index};
             vec3 a(draw.x),b(draw.y),c(draw.z);
             // sqrt(||A||_1 ||A||_inf) bounds singular values, including nonuniform scale and shear.

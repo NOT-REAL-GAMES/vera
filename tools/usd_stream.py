@@ -54,6 +54,7 @@ def native():
     lib.normals.argtypes = [p, p, n, p, n]
     lib.compact.argtypes = [p, n, p, n, p]
     lib.order.argtypes = [p, n, p, n]
+    lib.impostor.argtypes = [p, p, n, p, p, n, p]
     return lib
 
 
@@ -192,7 +193,14 @@ class Writer:
         atomic(self.dest, "\n".join(lines) + "\n")
         self.signal()
 
-    def mesh(self, v, idx, texture=None):
+    def atlas(self, pixels):
+        """Store one texture that any number of later meshes may share."""
+        h, w = pixels.shape[:2]
+        offset = self.texture.tell()
+        self.texture.write(memoryview(np.ascontiguousarray(pixels, np.uint8)))
+        return offset, w, h
+
+    def mesh(self, v, idx, texture=None, impostor=None):
         if not len(v) or not len(idx):
             raise ValueError("empty mesh")
         self.mesh_id += 1
@@ -205,6 +213,9 @@ class Writer:
             h, w = texture.shape[:2]
             self.records.append(f"texture {self.mesh_id} {self.texture.tell()} {w} {h}")
             self.texture.write(memoryview(np.ascontiguousarray(texture, np.uint8)))
+        if impostor is not None:
+            # Alpha-tested cards. Every cell of one prototype page points at the same atlas.
+            self.records.append("impostor {} {} {} {}".format(self.mesh_id, *impostor))
         return self.mesh_id
 
     def cell(self, center, radius, error, coarse, instances=None):
@@ -336,6 +347,55 @@ def pages(meshes, relative):
         yield combine()
 
 
+CARD_TEXELS = 32
+# Corner order and the (u, v, fixed) axes of the three baked views in usd_geometry.cpp.
+CARD_AXES = ((2, 1, 0), (0, 1, 2), (0, 2, 1))
+CARD_CORNERS = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
+
+
+def cards(v, idx):
+    """Bake a prototype page into up to three crossed, alpha-tested quads.
+
+    Returns card vertices in prototype space, their triangles and the RGBA atlas,
+    or None when the page is water or has no visible coverage.
+    """
+    if not len(idx) or np.any(v["flags"] & 1):
+        return None
+    lo, hi = v["p"].min(axis=0), v["p"].max(axis=0)
+    size = hi - lo
+    pad = np.maximum(size.max() * .02, 1e-6) - size
+    lo, hi = lo - np.maximum(pad, 0) * .5, hi + np.maximum(pad, 0) * .5
+    lo, hi = np.ascontiguousarray(lo, np.float32), np.ascontiguousarray(hi, np.float32)
+    v, idx = np.ascontiguousarray(v), np.ascontiguousarray(idx, np.uint32)
+    r = CARD_TEXELS
+    pixels = np.zeros((r, 3*r, 4), np.uint8)
+    lib.impostor(v.ctypes.data, idx.ctypes.data, idx.size, lo.ctypes.data, hi.ctypes.data, r, pixels.ctypes.data)
+    center, half = (lo + hi) * .5, (hi - lo) * .5
+    rgb = np.array([(v["color"] >> s & 255).mean() for s in (0, 8, 16)]) / 255
+    out, tris = [], []
+    for view, (ua, va, fixed) in enumerate(CARD_AXES):
+        tile = pixels[:, view*r:(view+1)*r, 3]
+        if (tile > 63).mean() < .02:
+            continue  # seen edge-on, this card would be an invisible sliver
+        q = np.zeros(4, VERTEX)
+        q["p"] = center
+        q["p"][:, ua] = lo[ua] + CARD_CORNERS[:, 0] * (hi[ua] - lo[ua])
+        q["p"][:, va] = lo[va] + CARD_CORNERS[:, 1] * (hi[va] - lo[va])
+        # Round normals shade a card like the volume it stands for.
+        n = (q["p"] - center) / np.maximum(half, 1e-9) + [0, .6, 0]
+        q["n"] = n / np.linalg.norm(n, axis=1, keepdims=True)
+        q["color"] = color32(rgb)
+        # Half a texel inside the tile, so filtering never reads its neighbour.
+        u = (view*r + .5 + CARD_CORNERS[:, 0] * (r - 1)) / (3*r)
+        t = (.5 + CARD_CORNERS[:, 1] * (r - 1)) / r
+        q["flags"] = surface._pack(u, t)
+        tris.append(np.array([[0, 1, 2], [2, 3, 0]], np.uint32) + 4*len(out))
+        out.append(q)
+    if not out:
+        return None
+    return np.concatenate(out), np.concatenate(tris), pixels
+
+
 def direct(writer, root, meshes, relative, transforms, budget):
     # Base geometry lives once on disk, even for millions of placements.
     # Keep only a small temporary reduction per page for distant clusters.
@@ -353,7 +413,15 @@ def direct(writer, root, meshes, relative, transforms, budget):
     for mesh_id, tris, pivot, extent, v, idx in proto:
         page_budget = max(4, int(budget*tris/tri_total))
         target = max(4, page_budget//len(transforms))
-        v, idx = simplify(v, idx, target)
+        # Far stand-in for instanced prototypes. Simplifying a leaf or frond to a
+        # handful of triangles leaves floating fragments, so bake cards instead.
+        card = cards(v, idx) if len(transforms) >= 8 and target < len(idx) else None
+        atlas = None
+        if card:
+            v, idx, pixels = card
+            atlas = writer.atlas(pixels)
+        else:
+            v, idx = simplify(v, idx, target)
         chunk_size = max(1, min(4096, 2000000//tris))
         cells = (len(transforms)+chunk_size-1)//chunk_size
         samples = max(1, page_budget//cells//len(idx))
@@ -370,9 +438,15 @@ def direct(writer, root, meshes, relative, transforms, budget):
             # A regular sample over the spatially ordered group avoids noisy
             # per-frame points and persists while detail pages are unavailable.
             selected = np.linspace(0,len(m)-1,min(len(m),samples),dtype=int)
-            coarse = join([(transform(v, m[k]),idx) for k in selected])
+            shown = v
+            if card and len(selected) < len(m):
+                # Enlarge the survivors so the group keeps its coverage and silhouette.
+                shown = v.copy()
+                grow = min(3., (len(m)/len(selected))**.5)
+                shown["p"] = pivot + (v["p"] - pivot) * grow
+            coarse = join([(transform(shown, m[k]),idx) for k in selected])
             error = max(.0001, radius.max()/max(1., len(idx)**.5))
-            writer.cell(center, r.max(), error, writer.mesh(*coarse), inst)
+            writer.cell(center, r.max(), error, writer.mesh(*coarse, impostor=atlas), inst)
 
 
 class Compiler:
@@ -512,7 +586,7 @@ def resume(writer, source):
         writer.revision = int(lines[0].split()[1])
         writer.total = int(lines[1].split()[2])
         for line in lines[2:]:
-            (writer.records if line.split()[0] in ("mesh","cell","texture") else writer.metadata).append(line)
+            (writer.records if line.split()[0] in ("mesh","cell","texture","impostor") else writer.metadata).append(line)
         writer.signal()
         return True
     except (FileNotFoundError, ValueError, IndexError, KeyError):

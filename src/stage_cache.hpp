@@ -14,6 +14,7 @@ namespace fs = std::filesystem;
 struct Mesh {
     uint64_t offset{}, texture{};
     uint32_t vertices{}, indices{}, width{}, height{};
+    bool cutout{}; // alpha-tested impostor cards whose texture other meshes may share
     uint64_t geometryBytes() const { return vertices * 32ull + indices * 4ull; }
     uint64_t textureBytes() const { return width * 4ull * height; }
 };
@@ -45,10 +46,16 @@ Manifest inspect(const fs::path&);
 int streamTool(int argc, char**argv);
 
 struct Cluster { glm::vec4 sphere; uint32_t first,count; };
+// Texels live apart from geometry, so every page that names the same offset shares them.
+struct Texture {
+    uint64_t offset{};
+    std::vector<uint32_t> data;
+};
 struct Page {
     Mesh info;
     std::vector<uint32_t> data;
     std::vector<Cluster> clusters;
+    std::shared_ptr<const Texture> texture;
     uint64_t bytes() const { return data.size()*4+clusters.size()*sizeof(Cluster); }
 };
 struct Detail {
