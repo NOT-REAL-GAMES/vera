@@ -14,25 +14,12 @@ float2 unpackPair(uint v) {
     return spirv_asm { result:$$float2 = OpExtInst glsl450 62 $v };
 }
 
-// Move the entire lattice together, so the interpolation weights can be
-// computed from a single offset. Scramble successive cycles relative to KRU.
-uint2 phase(uint2 step, uint frame) {
-    uint period = step.x*step.y;
-    // Both strides visit every site. A stride of 7 would repeat the last
-    // site when the cycle offset advances on a 2x4 grid.
-    uint stride = period == 8u ? 3u : 7u;
-    uint slot = (stride*frame + frame/period) % period;
-    return uint2(slot%step.x,slot/step.x);
-}
-
 #if VERA_TRACE_FIELD
 [shader("compute")]
 [numthreads(8,4,1)]
 void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
-    uint2 extent;
-    field.GetDimensions(extent.x,extent.y);
-    extent.y /= 2;
-    uint2 start = uint2(0,(camera.controls.y&1u)*extent.y);
+    uint2 extent = scene.sparseExtents.xy;
+    uint2 start = uint2(0,(camera.controls.y&1u)*scene.reuse.y);
     uint2 base = group.xy*uint2(8,4);
     uint stratum = tid/8u;
     uint2 corner = base+2u*uint2(tid%4u,(tid%8u)/4u);
@@ -41,7 +28,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     if (any(cell>=extent)) return;
 
     uint2 step = uint2(scene.indirect.yz);
-    uint2 pixel = min(cell*step+phase(step,camera.controls.y), camera.controls.zw-1);
+    uint2 pixel = min(cell*step+scene.sparseOffsets.xy, camera.controls.zw-1);
     uint primitive = visibilityBuffer.Load(int3(pixel,0));
     if (primitive == 0xffffffffu) {
         field[start+cell] = 0;
@@ -72,19 +59,47 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         float4 prev = mul(scene.previousJitteredVP,float4(a.world,1));
         float2 uv = prev.xy/max(prev.w,1e-6)*.5+.5;
         float2 raster = uv*camera.controls.zw-.5;
-        float2 q = (raster-float2(phase(step,camera.controls.y-1)))/float2(step);
+        float2 q = (raster-float2(scene.sparseOffsets.zw))/float2(scene.reuse.zw);
         if (prev.w>0 && all(uv>=0) && all(uv<1)) {
-            uint2 prior = uint2(clamp(round(q),0,float2(extent-1)));
-            prior.y += extent.y-start.y;
-            uint4 data = field[prior];
-            float oldZ = abs(unpackPair(data.w&65535u).x);
-            float relative = abs(oldZ-prev.w)/prev.w;
-            float support = saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
-            float2 pair = unpackPair(data.y);
-            float3 oldLight = float3(unpackPair(data.x),pair.x);
-            float3 oldRefl = float3(pair.y,unpackPair(data.z));
-            irradiance = lerp(irradiance,oldLight,.76*support);
-            specular = lerp(specular,oldRefl,.70*support*saturate(2*s.specular_roughness));
+            [branch] if (step.y > 4) {
+                // Wide cells span several output pixels. Reproject four guide
+                // samples, rejecting depth and normal mismatches independently.
+                int2 baseCell = int2(floor(q));
+                float2 f = frac(q);
+                float total = 0;
+                float3 light = 0, gloss = 0;
+                [unroll] for (int i=0;i<4;i++) {
+                    int2 delta = int2(i&1, i>>1);
+                    uint2 prior = uint2(clamp(baseCell+delta,0,int2(scene.sparseExtents.zw)-1));
+                    prior.y += scene.reuse.y-start.y;
+                    uint4 data = field[prior];
+                    float oldZ = abs(unpackPair(data.w&65535u).x);
+                    float relative = abs(oldZ-prev.w)/prev.w;
+                    float2 xy = lerp(1-f,f,float2(delta));
+                    float weight = xy.x*xy.y*saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
+                    float2 pair = unpackPair(data.y);
+                    light += float3(unpackPair(data.x),pair.x)*weight;
+                    gloss += float3(pair.y,unpackPair(data.z))*weight;
+                    total += weight;
+                }
+                // Low coverage reduces trust instead of amplifying one weak tap.
+                float support = saturate(total/.52);
+                float norm = rcp(max(.0001,total));
+                irradiance = lerp(irradiance,light*norm,.82*support);
+                specular = lerp(specular,gloss*norm,.76*support*saturate(2*s.specular_roughness));
+            } else {
+                uint2 prior = uint2(clamp(round(q),0,float2(scene.sparseExtents.zw-1)));
+                prior.y += scene.reuse.y-start.y;
+                uint4 data = field[prior];
+                float oldZ = abs(unpackPair(data.w&65535u).x);
+                float relative = abs(oldZ-prev.w)/prev.w;
+                float support = saturate(1-23*relative)*saturate(6*dot(n,normalDI(data.w>>16))-5);
+                float2 pair = unpackPair(data.y);
+                float3 oldLight = float3(unpackPair(data.x),pair.x);
+                float3 oldRefl = float3(pair.y,unpackPair(data.z));
+                irradiance = lerp(irradiance,oldLight,.76*support);
+                specular = lerp(specular,oldRefl,.70*support*saturate(2*s.specular_roughness));
+            }
         }
     }
     // Each cell uses 16 bytes. Depth sign stores shadow visibility, zero means sky.
@@ -111,12 +126,10 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
     n = s.geometry_normal;
 
-    uint2 extent;
-    field.GetDimensions(extent.x,extent.y);
-    extent.y /= 2;
-    uint2 start = uint2(0,(camera.controls.y&1u)*extent.y);
+    uint2 extent = scene.sparseExtents.xy;
+    uint2 start = uint2(0,(camera.controls.y&1u)*scene.reuse.y);
     uint2 step = uint2(scene.indirect.yz);
-    float2 grid = (float2(pixel)-float2(phase(step,camera.controls.y)))/float2(step);
+    float2 grid = (float2(pixel)-float2(scene.sparseOffsets.xy))/float2(step);
     int2 base = int2(floor(grid));
     float2 uv = frac(grid);
     float z = mul(camera.viewProjection,float4(a.world,1)).w;

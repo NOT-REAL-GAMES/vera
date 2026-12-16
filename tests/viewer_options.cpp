@@ -168,7 +168,13 @@ int main() {
     reject({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--night"});
     reject({"viewer", "--sparse-rt", "--scene", scene, "--rt", "0"});
     reject({"viewer", "--scene", scene, "--rt", "7", "--sparse-rt"});
-    reject({"viewer", "--scene", scene, "--sparse-rt", "--budget", "16.67"});
+    auto adaptive =
+        parse({"viewer", "--scene", scene, "--preset", "native", "--budget", "16.67", "--sparse-rt", "2x4"});
+    check(adaptive.frame.budget_ms == 16.67f && adaptive.frame.effects == 15 &&
+              adaptive.config.flags == denser.config.flags && adaptive.config.temporal == 4 &&
+              adaptive.config.scale_percent == 100 && adaptive.config.jitter,
+          "adaptive sparse grid changed native AA or the ray mask");
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--budget", "-1"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "--preset", "off"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "--lights", "other.lights"});
     for (auto option : {"--night", "--denoise", "--restir-di", "--reference-rt", "--independent-ao",

@@ -30,7 +30,15 @@ On the Steam Deck, try these launch options with `build/` as the working directo
 
 The grid specifies how many **input** pixels share one sample site. Bare `--sparse-rt` and `--sparse-rt 5x4` use the original grid. At the default resolution the 2×4 grid schedules 14,338 sites per frame, up from 5,762. KRU and the output resolution stay the same. Check the title for `RT f sparse 2x4`. Press **F6** to print a matching benchmark command line, including the grid and camera pose.
 
-Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It keeps shadows, reflections, AO and GI enabled together. It cannot be combined with night lighting, point lights, adaptive budgets, RT overrides or the separate ray denoiser.
+To keep native resolution and aim for 60 FPS through expensive views, give the GPU 16.67 ms per frame.
+
+```sh
+./vera-viewer --scene bistro/exterior.vera --sparse-rt 2x4 --preset native --budget 16.67
+```
+
+The title shows `RT f sparse auto` and the percentage of input pixels scheduled for ray sampling. Vera adjusts the ray grid from the selected density down to one site per 8×8 block. All four effects stay on. Reflections and thin shadows can soften. If the GPU is still over budget at the lowest density, frame rate will fall. Omit `--budget` for a fixed grid. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare the two modes.
+
+Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It cannot be combined with night lighting, point lights, RT overrides or the separate ray denoiser.
 
 ## Presentation and V-Sync
 

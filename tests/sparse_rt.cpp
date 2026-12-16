@@ -83,8 +83,8 @@ Sequence run(const VeraConfig &cfg, float start) {
     f.effects = 7;
     check(!vera_render(v, &f, &ticket) && std::strstr(vera_error(), "sparse RT"), "partial mask accepted");
     f.effects = 15;
-    f.budget_ms = 16;
-    check(!vera_render(v, &f, &ticket) && std::strstr(vera_error(), "sparse RT"), "adaptive budget accepted");
+    f.budget_ms = -1;
+    check(!vera_render(v, &f, &ticket) && std::strstr(vera_error(), "sparse RT"), "negative budget accepted");
     f.budget_ms = 0;
 
     Sequence images;
@@ -106,6 +106,28 @@ Sequence run(const VeraConfig &cfg, float start) {
             check(std::abs(r - rate) < 1e-7f, "unexpected sparse RT sampling rate");
         checkFrame(image, depth);
     }
+    // Force both directions of a resize on the same guide. Keep capturing so
+    // the new bounds, reprojected history and final resolve are exercised.
+    Image resized(pixels);
+    auto advance = [&](float budget, bool reset) {
+        f.budget_ms = budget;
+        f.camera_cut = reset;
+        f.eye[0] += .01f;
+        VeraMetrics m{};
+        if (!vera_render(v, &f, &ticket) || !vera_wait(v, ticket.value, &m) ||
+            !vera_read(v, ticket.value, resized.data(), depth.data(), pixels))
+            throw std::runtime_error(vera_error());
+        checkFrame(resized, depth);
+        for (float r : m.rates)
+            check(r > 0 && r <= rate && r == m.rates[0], "sparse effects used inconsistent grids");
+        return m.rates[0];
+    };
+    const float floor = float(((w + 7) / 8) * ((h + 7) / 8)) / float(w * h);
+    for (int i = 0; i < 34; ++i)
+        advance(.00001f, false);
+    check(advance(.00001f, false) == floor, "sparse overload failed to lower ray density");
+    check(advance(0, false) == rate, "fixed grid did not restore immediately");
+    check(advance(16.67f, true) == rate, "camera cut inherited an old grid");
     check(!vera_validation_errors(v), "Vulkan validation errors");
     return images;
 }

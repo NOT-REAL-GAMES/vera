@@ -44,6 +44,12 @@ struct SceneUniforms {
     column_major float4x4 previousJitteredVP;
     column_major float4x4 previousScreenToWorld;
     uint4 reuse; // x is zero on a history reset
+#if defined(VERA_TRACE_FIELD)
+    // XY is this frame, ZW the preceding frame. The physical guide stride
+    // (reuse.y) stays fixed even when the active ray grid changes.
+    uint4 sparseExtents;
+    uint4 sparseOffsets;
+#endif
 #endif
 };
 [[vk::binding(6,0)]] ConstantBuffer<SceneUniforms> scene;

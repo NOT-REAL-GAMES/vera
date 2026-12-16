@@ -332,8 +332,13 @@ struct Navigation {
                         o.config.flags & VERA_RESTIR_FAST ? " --restir-fast" : "", o.config.scale_percent,
                         o.config.temporal, o.config.jitter ? " --jitter" : "",
                         f.effects && (o.config.flags & VERA_DENOISE_RT) ? " --denoise" : "", o.config.gpu);
-            if (o.config.flags & VERA_SPARSE_RT)
-                std::printf(" --sparse-rt %s --fixed", vera::sparseGrid(o.config));
+            if (o.config.flags & VERA_SPARSE_RT) {
+                std::printf(" --sparse-rt %s", vera::sparseGrid(o.config));
+                if (f.budget_ms > 0)
+                    std::printf(" --budget %.9g", f.budget_ms);
+                else
+                    std::printf(" --fixed");
+            }
             std::putchar('\n');
             std::fflush(stdout);
         }
@@ -489,6 +494,9 @@ int main(int argc, char **argv) try {
                                         : (cfg.flags & VERA_PREPASS)      ? "prepass"
                                                                           : "forward";
                 const bool sparse = cfg.flags & VERA_SPARSE_RT;
+                char density[32]{};
+                if (sparse && frame.budget_ms > 0)
+                    std::snprintf(density, sizeof(density), "auto %.2f%%", 100 * m.rates[0]);
                 const bool full = !sparse && frame.effects == 15 && m.rates[0] == 1 && m.rates[1] == 1 &&
                                   m.rates[2] == 1 && m.rates[3] == 1;
                 const auto gi = full ? display->renderer.fullRateGI() : VERA_GI_NONE;
@@ -500,7 +508,8 @@ int main(int argc, char **argv) try {
                     "%.2f | glass %.2f | RT %x%s%s%s | missing %u%s",
                     mode, cfg.width, cfg.height, sinceTitle / elapsed, display->presentation(), m.gpu_ms,
                     technique, m.visibility_ms, m.lighting_ms, m.glass_ms, frame.effects,
-                    sparse ? " sparse " : labels[gi], sparse ? vera::sparseGrid(cfg) : "",
+                    sparse ? " sparse " : labels[gi],
+                    sparse ? (density[0] ? density : vera::sparseGrid(cfg)) : "",
                     gi > VERA_GI_FRAGMENT && (cfg.flags & VERA_DENOISE_RT) ? " denoised" : "",
                     m.missing_pages, nav.frozen ? " | streaming paused" : "");
             } else

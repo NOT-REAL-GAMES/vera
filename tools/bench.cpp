@@ -42,6 +42,7 @@ struct Options {
     bool moving = false;
     unsigned ser = 0;
     double time = 0, step = 0;
+    float sparseBudget = 0;
     string csv, image, lights, video;
     unsigned videoStride = 1;
 };
@@ -57,7 +58,8 @@ void usage() {
   --scene FILE --rt MASK --all-effects --fixed --teleport
   --sparse-rt [5x4|2x4]   sparse daylight RT with --resident --deferred --compact --rt 15
       Traces one site per input block (default 5x4, higher density 2x4).
-      Requires --scene, --fixed and --temporal 1..4. Reports misses against 60 FPS.
+      Requires --scene, --temporal 1..4 and either --fixed (60 FPS deadline)
+      or --budget MS (adaptive grid, e.g. --budget 16.67 for 60 FPS).
   --reference-rt | --independent-ao | --restir-gi | --restir-fast
       Coherent full-rate daylight shares AO and GI by default.
       --independent-ao and both experimental ReSTIR modes apply to that path only.
@@ -127,7 +129,11 @@ Options parse(int argc, char **argv) {
             c.flags |= VERA_COMPACT;
         else if (k == "--resident")
             c.flags |= VERA_RESIDENT;
-        else if (k == "--sparse-rt")
+        else if (k == "--budget") {
+            o.sparseBudget = coordinate();
+            if (o.sparseBudget <= 0)
+                throw runtime_error("--budget needs a positive number of milliseconds");
+        } else if (k == "--sparse-rt")
             vera::parseSparseRT(c, i, argc, argv);
         else if (k == "--reference-rt")
             c.flags |= VERA_REFERENCE_RT;
@@ -255,9 +261,11 @@ Options parse(int argc, char **argv) {
         throw runtime_error("--video-raw needs one untimed scene run without --csv, --image or --teleport");
     const auto rtOverride =
         c.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
+    if (o.sparseBudget && (!(c.flags & VERA_SPARSE_RT) || o.fixed))
+        throw runtime_error("--budget requires --sparse-rt without --fixed");
     if (c.flags & VERA_SPARSE_RT) {
-        if (!c.scene || !*c.scene || !o.fixed || !c.temporal || c.temporal > 4)
-            throw runtime_error("--sparse-rt requires --scene, --fixed and --temporal 1..4");
+        if (!c.scene || !*c.scene || (!o.fixed && !o.sparseBudget) || !c.temporal || c.temporal > 4)
+            throw runtime_error("--sparse-rt requires --scene, --temporal 1..4 and --fixed or --budget MS");
         if (o.gate || o.allEffects || (maskSet && o.mask != 15))
             throw runtime_error("--sparse-rt requires all four effects without --gate or --all-effects");
         if (workSet || o.calibrate || (pipelineSet && !(c.flags & VERA_DEFERRED)) || (c.flags & VERA_NO_CULL))
@@ -416,7 +424,7 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
     const unsigned hz = sparse ? 60u : targetFPS(f.work, f.effects);
     // Replay the same camera positions for every mask in --all-effects.
     const double step = (o.manual && !o.moving) ? 0. : o.step ? o.step : 1. / targetFPS(f.work, o.mask);
-    const double budget = 1000. / hz;
+    const double budget = o.sparseBudget ? o.sparseBudget : 1000. / hz;
     f.seconds = float(o.time);
     if (o.manual) {
         f.manual_camera = 1;
@@ -593,9 +601,11 @@ int main(int argc, char **argv) try {
                  : (o.config.flags & VERA_RESTIR_GI)      ? "restir-gi"
                  : (o.config.flags & VERA_RESTIR_FAST)    ? "restir-fast"
                                                           : "none");
-    if (o.config.flags & VERA_SPARSE_RT)
+    if (o.config.flags & VERA_SPARSE_RT) {
         cout << " sparse_rt=1 sparse_grid=" << vera::sparseGrid(o.config);
-    else if (o.config.scene && (o.config.flags & VERA_ENABLE_RT)) {
+        if (o.sparseBudget)
+            cout << " sparse_budget_ms=" << o.sparseBudget;
+    } else if (o.config.scene && (o.config.flags & VERA_ENABLE_RT)) {
         constexpr const char *labels[] = {"none", "fragment", "shared", "independent", "restir", "fast"};
         cout << " full_rate_gi=" << labels[v.fullRateGI()];
     }

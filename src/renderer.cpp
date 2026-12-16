@@ -14,6 +14,8 @@ struct Slot {
     Image color, depth, output;
     Buffer pixels, depthReadback;
     VeraMetrics metrics{};
+    double sparseTraceMs{};
+    bool measureSparse{};
     uint64_t value = 0;
     bool captured = false, collected = false, sampling = false;
     uint32_t work{};
@@ -26,7 +28,7 @@ struct Slot {
         VK(vkAllocateCommandBuffers(c.device, &ca, &cmd));
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 8;
+        qi.queryCount = 9; // Index 8 separates sparse ray traversal from full-resolution resolve.
         VK(vkCreateQueryPool(c.device, &qi, nullptr, queries.put(c.device)));
         auto flags =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -165,8 +167,9 @@ struct Vera {
             }
         }
 #endif
-        uint64_t q[8]{};
-        VK(vkGetQueryPoolResults(ctx.device, s.queries, 0, grid || !passTimestamps ? 2u : 8u, sizeof(q), q, 8,
+        uint64_t q[9]{};
+        VK(vkGetQueryPoolResults(ctx.device, s.queries, 0,
+                                 grid || !passTimestamps ? 2u : 8u + s.measureSparse, sizeof(q), q, 8,
                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         uint64_t mask = ~uint64_t(0) >> (64 - ctx.timestampBits);
         auto span = [&](int a, int b) {
@@ -174,6 +177,7 @@ struct Vera {
         };
         unsigned end = grid || !passTimestamps ? 1 : 7;
         s.metrics.gpu_ms = span(0, end);
+        s.sparseTraceMs = s.measureSparse ? span(3, 8) : 0;
         s.metrics.gpu_end_ticks = q[end];
         if (!grid && passTimestamps) {
             s.metrics.ray_build_ms = span(0, 1);
@@ -196,7 +200,8 @@ struct Vera {
                 "workload does not match renderer");
         require(f.effects <= 15 && (!f.effects || (cfg.flags & VERA_ENABLE_RT)), "ray queries not enabled");
         if (cfg.flags & VERA_SPARSE_RT)
-            require(f.effects == 15 && f.budget_ms == 0, "sparse RT requires mask 15 and a fixed budget");
+            require(f.effects == 15 && std::isfinite(f.budget_ms) && f.budget_ms >= 0,
+                    "sparse RT requires mask 15 and a nonnegative budget");
         if (cfg.flags & VERA_POINT_LIGHTS)
             require(f.effects == 15 && f.budget_ms == 0 &&
                         std::all_of(f.maximum, f.maximum + 4, [](float r) { return r == 1.f; }),
@@ -209,12 +214,13 @@ struct Vera {
             lastGpu = collect(s.value).metrics.gpu_ms;
         auto start = Clock::now();
         s.metrics = {};
+        s.measureSparse = passTimestamps && (cfg.flags & VERA_SPARSE_RT) && f.budget_ms > 0;
         auto c = s.cmd;
         VK(vkResetCommandPool(ctx.device, s.pool, 0));
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK(vkBeginCommandBuffer(c, &begin));
-        vkCmdResetQueryPool(c, s.queries, 0, grid || !passTimestamps ? 2u : 8u);
+        vkCmdResetQueryPool(c, s.queries, 0, grid || !passTimestamps ? 2u : 8u + s.measureSparse);
         vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s.queries, 0);
         Image &dst = cfg.temporal ? s.output : s.color;
         if (grid) {
@@ -229,7 +235,8 @@ struct Vera {
         }
 #ifdef VERA_HAS_WORLD
         else
-            world->record(c, s.queries, index, s.color, s.depth, s.output, f, s.metrics, lastGpu, motion);
+            world->record(c, s.queries, index, s.color, s.depth, s.output, f, s.metrics, lastGpu,
+                          s.sparseTraceMs, motion);
 #else
         (void)lastGpu;
 #endif

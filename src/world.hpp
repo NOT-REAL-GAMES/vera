@@ -13,7 +13,7 @@ class World {
     void setRestirDI(bool enabled);
     void setPointLights(std::span<const VeraPointLight> lights);
     void record(VkCommandBuffer, VkQueryPool, uint32_t, Image &, Image &, Image &, const VeraFrame &,
-                VeraMetrics &, double, VkImageView motion);
+                VeraMetrics &, double, double traceMs, VkImageView motion);
     void control(bool pause, bool evict);
 };
 } // namespace vera

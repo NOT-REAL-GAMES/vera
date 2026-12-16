@@ -53,3 +53,24 @@ for grid in 5x4 2x4; do
     python3 tools/amd_compare.py --gpu 1 --raw build/grid-test/raw --label grid --reference full --sparse-rt "$grid" --view travel --warmup 48 --frames 240
 done
 ```
+
+## Native cafe alley
+
+This camera approximates the view from the café table toward the blue scooter. The test used a 1280 × 745 drawable, jittered KRU Native AA, daylight, all four ray effects and a resident exterior. Each run measured 120 offscreen frames on the Ryzen 9 7900X iGPU after 24 warmup frames. The scene, camera and input resolution stayed fixed.
+
+| Mode | FPS | Median GPU time | Median visibility | Median lighting | P99 completion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed 2 × 4 | 11.3 | 88.07 ms | 11.86 ms | 73.74 ms | 91.47 ms |
+| Fixed 5 × 4 | 19.6 | 50.79 ms | 11.79 ms | 36.71 ms | 52.68 ms |
+| Adaptive from 2 × 4, 16.67 ms target | 30.6 | 32.60 ms | 11.78 ms | 18.55 ms | 33.77 ms |
+
+The adaptive run reached the 8 × 8 limit on this iGPU and missed the target. It scheduled 15,040 sites instead of 119,680 per frame. This comparison measures the effect of lowering ray density at native resolution. It does not establish a Steam Deck frame rate.
+
+Run from `build/`, choosing the appropriate GPU index. For fixed sampling, replace `--budget 16.67` with `--fixed`.
+
+```sh
+./vera-bench --gpu 1 --scene bistro/exterior.vera --width 1280 --height 745 \
+  --temporal 4 --scale 100 --jitter --sparse-rt 2x4 --budget 16.67 \
+  --eye -0.000995 2.001956 5.831474 --target -8.581111 2.698304 0.742593 \
+  --warmup 24 --frames 120 --csv alley.csv
+```

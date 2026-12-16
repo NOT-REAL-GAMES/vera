@@ -47,6 +47,10 @@ With `VERA_SPARSE_RT`, the [sparse shader](../shaders/sparse.slang) shifts one s
 
 The shader traces all four effects at the selected density. It skips sky, traces sun visibility on sun-facing surfaces and traces reflection and diffuse rays. AO uses the diffuse hit distance. Reprojection checks surface compatibility before accumulating indirect light. Shadow visibility stays current. A second dispatch reconstructs lighting at every input pixel using depth and normals, then KRU resolves the output. Thin shadows, foliage and reflections can lose detail.
 
+By default the grid stays fixed. A positive `VeraFrame.budget_ms` enables the [sparse sampling controller](../src/sparse_sampling.hpp). A timestamp between ray tracing and resolve estimates how much time scales with site count. After two high-cost samples, the controller chooses a coarser grid. It ignores stale timings from frames in flight and checks that the next denser grid has headroom for twelve samples before restoring it. The maximum block size is 8 × 8. All effects share the grid, so per-effect limits apply only to the ordinary adaptive RT path.
+
+The two halves of the lighting guide retain their original allocation. Each dispatch uses the current and previous grid extents, strides and offsets to reproject history across density changes. At 5 × 5 and coarser, four previous samples contribute according to normal and depth agreement. A camera cut invalidates history and returns the grid to its selected density.
+
 On the Raphael iGPU, eligible sparse batches upload vertices in first-use order and apply the corresponding index remap. Rasterization and BLAS construction share the reordered buffers. CPU geometry, triangle order and primitive IDs stay unchanged.
 
 ## Nighttime direct lighting

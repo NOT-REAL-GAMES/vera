@@ -68,7 +68,7 @@ struct Options {
         std::optional<bool> denoise;
         bool eyeSet = false, targetSet = false;
         bool scaleSet = false, night = false, widthSet = false, heightSet = false, presetSet = false,
-             pathSet = false, budgetSet = false;
+             pathSet = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             auto value = [&]() {
@@ -92,6 +92,7 @@ struct Options {
                        "--sparse-rt uses all four effects at sparse rates on a resident deferred daylight\n"
                        "scene with compact draws. Defaults to 5x4, 1280x800 and jittered KRU Performance.\n"
                        "Use --sparse-rt 2x4 for one sample site per 8 input pixels instead of 20.\n"
+                       "Add --budget 16.67 to adapt the ray grid for 60 FPS at the selected resolution.\n"
                        "--night loads night.lights beside the scene unless --lights is supplied.\n"
                        "It enables fixed --rt 15, resident deferred rendering, compact draws, ReSTIR DI\n"
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
@@ -178,7 +179,6 @@ struct Options {
                 config.flags |= VERA_ENABLE_RT;
                 frame.effects = (i + 1 < argc && argv[i + 1][0] != '-') ? number<uint32_t>(value()) : 15u;
             } else if (arg == "--budget") {
-                budgetSet = true;
                 frame.budget_ms = number<float>(value());
             } else if (arg == "--scale") {
                 scaleSet = true;
@@ -213,8 +213,8 @@ struct Options {
                 denoise.value_or(false))
                 throw std::invalid_argument(
                     "--sparse-rt cannot combine with night lighting, RT overrides or denoising");
-            if (frame.work == VERA_PATCHES || budgetSet || (presetSet && !config.temporal))
-                throw std::invalid_argument("--sparse-rt needs a world scene and KRU without --budget");
+            if (frame.work == VERA_PATCHES || (presetSet && !config.temporal))
+                throw std::invalid_argument("--sparse-rt needs a world scene and KRU");
             if (!presetSet)
                 config.temporal = 1;
             presetSet = true;
@@ -238,8 +238,10 @@ struct Options {
                 throw std::invalid_argument(mode + " requires deferred rendering");
             if (!(config.flags & VERA_ENABLE_RT))
                 frame.effects = 15;
-            if (frame.effects != 15 || frame.budget_ms != 0)
-                throw std::invalid_argument(mode + " requires all four RT effects at a fixed rate");
+            if (frame.effects != 15)
+                throw std::invalid_argument(mode + " requires all four RT effects");
+            if (night && frame.budget_ms != 0)
+                throw std::invalid_argument("--night requires a fixed ray budget");
             const std::filesystem::path scene(config.scene);
             config.flags &= ~VERA_PREPASS;
             config.flags |= VERA_ENABLE_RT | VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT;

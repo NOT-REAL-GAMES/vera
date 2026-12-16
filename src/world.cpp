@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "sparse_sampling.hpp"
 #include "cull.hpp"
 #include "atlas.hpp"
 #include "rays.hpp"
@@ -113,8 +114,10 @@ struct Uniform {
     vec4 indirect;
     mat4 previousJitteredVP, previousScreenToWorld;
     glm::uvec4 reuse;
+    glm::uvec4 sparseExtents, sparseOffsets;
 };
-static_assert(offsetof(Uniform, previousJitteredVP) == 160 && sizeof(Uniform) == 304);
+static_assert(offsetof(Uniform, previousJitteredVP) == 160 && offsetof(Uniform, sparseExtents) == 304 &&
+              sizeof(Uniform) == 336);
 struct Reservoirs {
     Buffer buffers[2];
     mat4 previousVP{1}, screenToWorld{1};
@@ -432,8 +435,7 @@ struct World::Impl {
     Layout computeLayout, rayLayout;
     SerPipeline raygen;
     Buffer resolvedDI;
-    const VkExtent2D sparseStep;
-    VkExtent2D sparseExtent{};
+    SparseSampling sampling;
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
     Image rayGuide;
     bool guideReady = false;
@@ -518,7 +520,7 @@ struct World::Impl {
     vec4 current{1};
     bool rt, discardPending = false;
     Impl(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
-        : ctx(c), config(cfg), input(in), sparseStep{(cfg.flags & VERA_SPARSE_2X4) ? 2u : 5u, 4u},
+        : ctx(c), config(cfg), input(in), sampling(in, cfg.flags & VERA_SPARSE_2X4),
           rt(cfg.flags & VERA_ENABLE_RT) {
         if (cfg.ram_bytes)
             budget.ram = cfg.ram_bytes;
@@ -542,8 +544,7 @@ struct World::Impl {
             // even when the lighting shader skips writing the guide.
             auto size = (cfg.flags & VERA_DENOISE_RT) ? input : VkExtent2D{1, 1};
             if (cfg.flags & VERA_SPARSE_RT) {
-                sparseExtent = {(input.width + sparseStep.width - 1) / sparseStep.width,
-                                (input.height + sparseStep.height - 1) / sparseStep.height};
+                const auto sparseExtent = sampling.active().extent;
                 // Alternate the two halves of the image so no trace reads its own dispatch.
                 size = {sparseExtent.width, 2 * sparseExtent.height};
             }
@@ -1095,7 +1096,8 @@ struct World::Impl {
             vkCmdDrawIndexed(cmd, uint32_t(active->scene->indices.size()), 1, 0, 0, 0);
         vkCmdEndRendering(cmd);
     }
-    void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color) {
+    void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color,
+                       VkQueryPool traceQueries) {
         if (reservoirs || directHistory || (sparseResolve.h && guideReady)) {
             // Same queue, alternating histories. Order both write→read and read→write
             // across submissions, even after skipped frames or an invalidation.
@@ -1123,8 +1125,12 @@ struct World::Impl {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
                                 nullptr);
         vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
-        auto trace = sparseResolve.h ? sparseExtent : input;
+        auto trace = sparseResolve.h ? sampling.active().extent : input;
         vkCmdDispatch(cmd, (trace.width + 7) / 8, (trace.height + 3) / 4, 1);
+#if !VERA_OPT_TIMESTAMPS
+        if (traceQueries)
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, traceQueries, 8);
+#endif
         if (resolvedDI.size && reuseDirect) {
             // Keep the 8x4 DI filter in compute. Raygen has no workgroup synchronization.
             VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1209,7 +1215,7 @@ struct World::Impl {
     }
     vec4 quality(const VeraFrame &f, double gpu) {
         if (sparseResolve.h)
-            return vec4(float(sparseExtent.width * sparseExtent.height) / float(input.width * input.height));
+            return vec4(float(sampling.active().sites()) / float(input.width * input.height));
         require(std::isfinite(f.budget_ms) && f.budget_ms >= 0, "invalid frame budget");
         const bool adaptive = f.budget_ms > 0;
         for (int i = 0; i < 4; ++i) {
@@ -1266,7 +1272,8 @@ struct World::Impl {
         return current;
     }
     void render(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
-                Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, VkImageView motion) {
+                Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
+                VkImageView motion) {
         auto stamp = [&](uint32_t id) {
 #if VERA_OPT_TIMESTAMPS
             (void)queries;
@@ -1330,6 +1337,9 @@ struct World::Impl {
         projection[1][1] *= -1;
         mat4 vp =
             projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999 ? vec3(0, 0, 1) : vec3(0, 1, 0));
+        const auto priorGrid = sampling.active();
+        if (sparseResolve.h)
+            sampling.update(f.budget_ms, gpu, traceMs, cut || changed);
         Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
                    vec4(pos, f.seconds),
                    {f.effects, frame, input.width, input.height},
@@ -1351,7 +1361,7 @@ struct World::Impl {
         // Full-rate daylight has no probe consumers. Remember invalidations
         // across a switch back to raster or partial rays. Prewarm for adaptive.
         probeDirty |= changed || cut || glm::distance(pos, cube.center) > 10.f;
-        const bool doProbe = probeDirty && (!full || f.budget_ms > 0);
+        const bool doProbe = probeDirty && !sparseResolve.h && (!full || f.budget_ms > 0);
         if (doProbe)
             probeDirty = false;
         bool doShadow = changed || cut || glm::distance(pos, lightCenter) > 15.f;
@@ -1373,9 +1383,16 @@ struct World::Impl {
                        : filter                  ? 1.f
                                                  : 0.f)};
         if (sparseResolve.h) {
-            u.indirect.y = float(sparseStep.width);
-            u.indirect.z = float(sparseStep.height);
-            u.reuse.x = !cut && !changed && !doShadow && !motion;
+            const auto grid = sampling.active();
+            const auto phase = grid.offset(frame);
+            const auto priorPhase = priorGrid.offset(frame - 1);
+            u.indirect.y = float(grid.step.width);
+            u.indirect.z = float(grid.step.height);
+            u.reuse = {uint32_t(!cut && !changed && !doShadow && !motion), rayGuide.extent.height / 2,
+                       priorGrid.step.width, priorGrid.step.height};
+            u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
+                               priorGrid.extent.height};
+            u.sparseOffsets = {phase.x, phase.y, priorPhase.x, priorPhase.y};
             if (u.reuse.x)
                 u.previousJitteredVP =
                     config.jitter ? Reconstruct::jitteredProjection(previous, input, frame - 1) : previous;
@@ -1434,7 +1451,8 @@ struct World::Impl {
             }
             stamp(3);
             if (coherent) {
-                shadeCoherent(cmd, slot, cam, color);
+                shadeCoherent(cmd, slot, cam, color,
+                              sparseResolve.h && f.budget_ms > 0 ? queries : VK_NULL_HANDLE);
             } else {
                 if (gatherNeeded)
                     gather(cmd, slot, cam, depth);
@@ -1528,7 +1546,8 @@ void World::control(bool pause, bool evict) {
     }
 }
 void World::record(VkCommandBuffer cmd, VkQueryPool q, uint32_t slot, Image &color, Image &depth,
-                   Image &output, const VeraFrame &f, VeraMetrics &metrics, double ms, VkImageView motion) {
-    impl->render(cmd, q, slot, color, depth, output, f, metrics, ms, motion);
+                   Image &output, const VeraFrame &f, VeraMetrics &metrics, double ms, double traceMs,
+                   VkImageView motion) {
+    impl->render(cmd, q, slot, color, depth, output, f, metrics, ms, traceMs, motion);
 }
 } // namespace vera
