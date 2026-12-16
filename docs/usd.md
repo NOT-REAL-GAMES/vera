@@ -61,3 +61,14 @@ To use an external importer installation, set `VERA_USD_IMPORTER` to the path of
 - Native instances and point instancers can share prototype geometry. The importer handles nested transforms, inactive and invisible IDs, and face-varying color. Near geometry can use one Catmull-Clark refinement step. Curve geometry uses ribbons.
 - Distant geometry uses baked color. The Ptex helper selects a mip that fits each converted mesh in a 1024² atlas, with up to 8 × 8 interior texels per Ptex face. Adjacent patches of matching subdivision level share edge samples. Non-quads require subdivision for separate corner patches. Missing or unsupported texture pages fall back to surface colors.
 - The island uses separate visible and lighting domes. The distant sun rectangle is approximated as a directional source. Rectangular lights and water use real-time shading. General RenderMan shader networks, displacement, volumetric water, animation and live USD edits are outside this importer.
+
+## Test without the dataset
+
+`ctest -R usd-island` builds a miniature stage with the island's prim layout in a temporary directory and needs only the importer packages. It has payload terrain, two ocean sheets, native palm instances with a nested, masked point instancer and B-spline curves, a rock instancer, the seven camera names, a dome and a distant sun rectangle. The test checks the navigable preview, group accounting and proxy retirement, every camera in raster and ray-traced cuts, a direct cold open, and eviction and reload under a 48 MiB scene RAM budget. Khronos validation is enabled when the layer is installed. The test is skipped without `usd-core`. It runs on software Vulkan such as lavapipe, so it verifies behavior and not performance.
+
+To keep the stage for inspection in the viewer, run the script directly.
+
+```sh
+python3 tests/usd_island.py build/vera-stream build/vera-bench --keep build/toy-island
+build/vera-viewer --scene build/toy-island/cache/island.vera --camera shotCam
+```
