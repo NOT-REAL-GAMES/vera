@@ -121,14 +121,32 @@ float3 world(uint2 pixel,float z){
     float4 pos=mul(f.inverseVP,float4((float2(pixel)+.5)/f.size.xy*2.-1.,z,1));
     return pos.xyz/pos.w;
 }
-float3 environment(float3 dir,bool lighting){
-    if(f.size.z==0)return lerp(float3(.67,.81,1.),float3(.105,.34,.74),saturate(dir.y*1.4));
-    float2 uv=float2(atan2(dir.x,-dir.z)*.159154943+.5,acos(clamp(dir.y,-1.,1.))*.318309886);
-    uint2 p=min(uint2(uv*f.size.zw),f.size.zw-1);
-    uint idx=p.y*f.size.z+p.x;
+float3 skyTexel(int x,int y,bool lighting){
+    // Wrap the seam in azimuth and clamp at the poles.
+    uint idx=uint(clamp(y,0,int(f.size.w)-1))*f.size.z+uint((x+int(f.size.z))%int(f.size.z));
     if(!lighting)return lin(unpack(dome[2+idx]));
     uint a=2+f.size.z*f.size.w+4*idx;
     return min(3.,asfloat(uint3(dome[a],dome[a+1],dome[a+2])));
+}
+float3 environment(float3 dir,bool lighting){
+    if(f.size.z==0)return lerp(float3(.67,.81,1.),float3(.105,.34,.74),saturate(dir.y*1.4));
+    float2 uv=float2(atan2(dir.x,-dir.z)*.159154943+.5,acos(clamp(dir.y,-1.,1.))*.318309886);
+    float2 t=uv*float2(f.size.zw)-.5;
+    int2 p=int2(floor(t));
+    float2 w=t-floor(t);
+    return lerp(lerp(skyTexel(p.x,p.y,lighting),skyTexel(p.x+1,p.y,lighting),w.x),
+                lerp(skyTexel(p.x,p.y+1,lighting),skyTexel(p.x+1,p.y+1,lighting),w.x),w.y);
+}
+// Aerial perspective fades into a blurred horizon colour for this azimuth. The exact
+// sky texel behind a surface would let clouds show through distant mountains.
+static const uint hazeBins=64;
+float3 haze(float3 dir){
+    if(f.size.z==0)return environment(normalize(float3(dir.x,0,dir.z)+float3(0,.08,0)),false);
+    float t=(atan2(dir.x,-dir.z)*.159154943+.5)*hazeBins-.5;
+    int i=int(floor(t));
+    uint base=2+5*f.size.z*f.size.w;
+    uint a=base+4*uint((i+int(hazeBins))%int(hazeBins)),b=base+4*uint((i+1)%int(hazeBins));
+    return lerp(asfloat(uint3(dome[a],dome[a+1],dome[a+2])),asfloat(uint3(dome[b],dome[b+1],dome[b+2])),t-floor(t));
 }
 float3 waves(float3 pos,float3 n){
     float t=f.eye.w;
@@ -271,7 +289,7 @@ float4 stageShade(float4 clip:SV_Position):SV_Target0{
             reactive=.3;
         }else result+=reflection*(.014+.07*grazing)*ao;
         float d=length(f.eye.xyz-p);
-        result=lerp(result,sky,1-exp(-.00056*d));
+        result=lerp(result,haze(-v),1-exp(-.00056*d));
         if(f.eye.y<-.22)result=lerp(result,float3(.012,.18,.22),1-exp(-.17*d));
         if((surf.z&2)!=0)reactive=.95;
     }

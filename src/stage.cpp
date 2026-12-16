@@ -271,8 +271,28 @@ struct Stage::Impl {
             stream.read(reinterpret_cast<char*>(&skyWidth),4).read(reinterpret_cast<char*>(&skyHeight),4);
             auto len=8+20ull*skyWidth*skyHeight;
             require(skyWidth&&skyHeight&&skyWidth<=8192&&skyHeight<=4096&&len<=limit,"invalid sky dimensions");
-            sky.init(ctx,len,storage);
+            constexpr uint32_t hazeBins=64; // matches stage.slang
+            sky.init(ctx,len+hazeBins*16,storage);
             require(bool(stream.seekg(0).read(static_cast<char*>(sky.mapped),len)),"truncated sky");
+            // Blur the visible sky just above the horizon into a ring of haze colours.
+            auto*texels=static_cast<const uint8_t*>(sky.mapped)+8;
+            auto*ring=reinterpret_cast<float*>(static_cast<char*>(sky.mapped)+len);
+            uint32_t top=skyHeight/2-std::min(skyHeight/2,std::max(1u,skyHeight/12)),span=std::max(1u,skyWidth/hazeBins);
+            for(uint32_t b=0;b<hazeBins;b++){
+                glm::dvec3 sum(0);uint64_t n=0;
+                int64_t center=(2ll*b+1)*skyWidth/(2*hazeBins);
+                for(uint32_t y=top;y<std::max(top+1,skyHeight/2);y++)for(int64_t dx=-int64_t(span);dx<=int64_t(span);dx++){
+                    auto x=uint32_t((center+dx+skyWidth)%skyWidth);
+                    auto*t=texels+4ull*(uint64_t(y)*skyWidth+x);
+                    for(int k=0;k<3;k++){
+                        double c=t[k]/255.;
+                        sum[k]+=c<.04045?c/12.92:std::pow((c+.055)/1.055,2.4);
+                    }
+                    n++;
+                }
+                for(int k=0;k<3;k++)ring[4*b+k]=float(sum[k]/double(n));
+                ring[4*b+3]=1;
+            }
         }else sky.init(ctx,8,storage);
         initSets();
         graphics(ctx,visibility,layout,surface.format,{spv::stageVS,"stageVS"},{spv::stageSurface,"stageSurface"});
