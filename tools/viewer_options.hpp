@@ -65,13 +65,13 @@ struct Options {
     uint32_t limit = 0;
     std::string lights;
     const char *sceneCache{}, *camera{};
-    bool initialPose = false, reuseDirect = false;
+    bool initialPose = false, reuseDirect = false, sparseDefault = false;
     Options(int argc, const char *const *argv) {
         config.flags |= VERA_PRESENT;
         std::optional<bool> denoise;
         bool eyeSet = false, targetSet = false;
         bool scaleSet = false, night = false, widthSet = false, heightSet = false, presetSet = false,
-             pathSet = false;
+             pathSet = false, rtSet = false, budgetSet = false, noSparse = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             auto value = [&]() {
@@ -91,12 +91,17 @@ struct Options {
                        "            [--preset performance|balanced|quality|native|off] [--fly]\n"
                        "            [--denoise | --no-denoise]\n"
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
-                       "            [--sparse-rt [5x4|2x4] | --night] [--lights FILE [--restir-di]]\n"
+                       "            [--sparse-rt [2x4|2x2|5x4] | --no-sparse-rt | --night]\n"
+                       "            [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
-                       "--sparse-rt uses all four effects, streaming v3 caches and pinning legacy scenes.\n"
-                       "Defaults to 5x4, 1280x800 and jittered KRU Performance.\n"
-                       "Use --sparse-rt 2x4 for one sample site per 8 input pixels instead of 20.\n"
-                       "Add --budget 16.67 to adapt the ray grid for 60 FPS at the selected resolution.\n"
+                       "Sparse RT is the default pipeline for --scene. It is replaced by --rt, --night,\n"
+                       "--lights, RT overrides, --denoise, --forward, --prepass, --patches, --preset off\n"
+                       "or --no-sparse-rt. It uses all four effects, streaming v3 caches and pinning\n"
+                       "legacy scenes, at 1280x800 with jittered KRU Performance.\n"
+                       "The grid starts at one sample site per 2x4 input pixels. A 16.67 ms (60 FPS)\n"
+                       "budget refines it to 2x2 with headroom and falls back to 5x4 when too slow.\n"
+                       "--sparse-rt 2x2|5x4 picks the starting grid. --budget MS changes the target.\n"
+                       "--budget 0 pins the starting grid.\n"
                        "--night loads night.lights beside the scene unless --lights is supplied.\n"
                        "It enables fixed --rt 15, resident deferred rendering, compact draws, ReSTIR DI\n"
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
@@ -158,6 +163,8 @@ struct Options {
                 config.flags |= VERA_RESTIR_FAST;
             else if (arg == "--sparse-rt")
                 parseSparseRT(config, i, argc, argv);
+            else if (arg == "--no-sparse-rt")
+                noSparse = true;
             else if (arg == "--night")
                 night = true;
             else if (arg == "--lights") {
@@ -189,9 +196,11 @@ struct Options {
             } else if (arg == "--start")
                 frame.seconds = number<float>(value());
             else if (arg == "--rt") {
+                rtSet = true;
                 config.flags |= VERA_ENABLE_RT;
                 frame.effects = (i + 1 < argc && argv[i + 1][0] != '-') ? number<uint32_t>(value()) : 15u;
             } else if (arg == "--budget") {
+                budgetSet = true;
                 frame.budget_ms = number<float>(value());
             } else if (arg == "--scale") {
                 scaleSet = true;
@@ -221,9 +230,22 @@ struct Options {
         if ((camera && !*camera) || (sceneCache && !*sceneCache) ||
             ((camera || sceneCache) && (!config.scene || !*config.scene)))
             throw std::invalid_argument("--camera and --scene-cache need nonempty values and --scene");
-        const bool sparse = config.flags & VERA_SPARSE_RT;
         const auto rtOverride =
             config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
+        if (noSparse && (config.flags & VERA_SPARSE_RT))
+            throw std::invalid_argument("Choose either --sparse-rt or --no-sparse-rt");
+        // Sparse RT is the default for scenes unless another pipeline is requested.
+        sparseDefault = config.scene && *config.scene && !(config.flags & VERA_SPARSE_RT) && !noSparse &&
+                        !night && !rtSet && !rtOverride &&
+                        !(config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI)) && !denoise.value_or(false) &&
+                        frame.work != VERA_PATCHES && !(presetSet && !config.temporal) &&
+                        !(pathSet && !(config.flags & VERA_DEFERRED));
+        if (sparseDefault)
+            config.flags |= VERA_SPARSE_RT;
+        const bool sparse = config.flags & VERA_SPARSE_RT;
+        // Adapt between the 2x2 maximum and the 5x4 fallback for 60 FPS.
+        if (sparse && !budgetSet)
+            frame.budget_ms = 16.67f;
         if (sparse) {
             if (night || rtOverride || (config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI)) ||
                 denoise.value_or(false))

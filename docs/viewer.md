@@ -18,27 +18,29 @@ For [Bistro at night](bistro.md#night-lighting), run `./vera-viewer --scene bist
 
 For manual configuration, use `--lights FILE --resident --deferred --rt 15` and optionally add `--restir-di` or `--restir-fast`. Point lights require the coherent compute path and a fixed full ray budget. **R** and **1–4** remain disabled while point lights are active. See [nighttime captures and timings](../results/night/README.md).
 
-## Sparse RT on integrated graphics
+## Sparse RT
 
-From `build/`, run `./vera-viewer --gpu 1 --scene bistro/exterior.vera --sparse-rt`. Use the index of your rendering GPU. The [Raphael benchmark](../results/amd-bistro/README.md) uses jittered KRU Performance with a 427 × 267 input and a 1280 × 800 output. The viewer allows other dimensions and active KRU presets.
+Sparse RT is the viewer's default pipeline whenever you pass `--scene`. From `build/`, run `./vera-viewer --gpu 1 --scene bistro/exterior.vera`. Use the index of your rendering GPU. The [Raphael benchmark](../results/amd-bistro/README.md) uses jittered KRU Performance with a 427 × 267 input and a 1280 × 800 output. The viewer allows other dimensions and active KRU presets.
 
 On the Steam Deck, try these launch options with `build/` as the working directory.
 
 ```sh
-./vera-viewer --scene bistro/exterior.vera --sparse-rt 2x4
+./vera-viewer --scene bistro/exterior.vera
 ```
 
-The grid specifies how many **input** pixels share one sample site. Bare `--sparse-rt` and `--sparse-rt 5x4` use the original grid. At the default resolution the 2×4 grid schedules 14,338 sites per frame, up from 5,762. KRU and the output resolution stay the same. Check the title for `RT f sparse 2x4`. Press **F6** to print a matching benchmark command line, including the grid and camera pose.
+The grid specifies how many **input** pixels share one sample site. The viewer starts at one site per 2×4 block and gives the GPU 16.67 ms per frame (60 FPS). With headroom it refines to 2×2, the densest grid. When frames get too slow it falls back to 5×4. At the default resolution the 2×2, 2×4 and 5×4 grids schedule 28,676, 14,338 and 5,762 sites per frame. KRU and the output resolution stay the same. The title shows `RT f sparse auto` and the percentage of input pixels scheduled for ray sampling. Press **F6** to print a matching benchmark command line, including the grid and camera pose.
 
-To keep native resolution and aim for 60 FPS through expensive views, give the GPU 16.67 ms per frame.
+`--sparse-rt 2x2` or `--sparse-rt 5x4` picks the starting grid. `--budget MS` changes the frame target, for example to keep native resolution through expensive views.
 
 ```sh
-./vera-viewer --scene bistro/exterior.vera --sparse-rt 2x4 --preset native --budget 16.67
+./vera-viewer --scene bistro/exterior.vera --preset native --budget 16.67
 ```
 
-The title shows `RT f sparse auto` and the percentage of input pixels scheduled for ray sampling. Vera adjusts the ray grid from the selected density down to one site per 8×8 block. All four effects stay on. Reflections and thin shadows can soften. If the GPU is still over budget at the lowest density, frame rate will fall. Omit `--budget` for a fixed grid. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare the two modes.
+`--budget 0` pins the starting grid. The title then shows `RT f sparse 2x4`. All four effects stay on. Reflections and thin shadows can soften on the 5×4 fallback. If the GPU is still over budget there, frame rate will fall. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare fixed and adaptive grids.
 
-Both sparse modes automatically [fill gaps in lighting](rendering-pipeline.md#sparse-daylight-rt) using the visible surface, nearby rays and the daylight shadow map. Leave off `--denoise` with `--sparse-rt`. That switch selects the separate full-rate ray filter.
+`--rt`, `--night`, `--lights`, the RT overrides, `--denoise`, `--forward`, `--prepass`, `--preset off` and `--no-sparse-rt` select another pipeline instead.
+
+Both sparse modes automatically [fill gaps in lighting](rendering-pipeline.md#sparse-daylight-rt) using the visible surface, nearby rays and the daylight shadow map. Leave off `--denoise` with sparse RT. That switch selects the separate full-rate ray filter.
 
 On AMD integrated GPUs the default build automatically combines [alpha tiles and meshlet-ordered ray hits](../results/amd-bistro/README.md#alpha-tiles-and-meshlet-hits) with `--sparse-rt` on compatible scenes. Both fixed and adaptive grids use it. Existing Bistro packs work without conversion. Set `VERA_TRACE_PROFILE=1` before the command to check for `alpha_tiles=1 meshlet_hits=1` at startup. See the [independent switches](experiments.md#sparse-visibility-on-amd-integrated-gpus) for comparisons.
 

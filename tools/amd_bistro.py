@@ -25,7 +25,7 @@ DEADLINE = 1000 / 60
 
 
 def add_sparse_option(parser):
-    parser.add_argument("--sparse-rt", nargs="?", const="5x4", choices=("5x4", "2x4"),
+    parser.add_argument("--sparse-rt", nargs="?", const="5x4", choices=("5x4", "2x4", "2x2"),
                         help="Trace all four effects once per input block (default 5x4)")
 
 

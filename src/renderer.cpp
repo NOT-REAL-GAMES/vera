@@ -91,8 +91,9 @@ struct Vera {
         auto variant =
             cfg.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
         require((variant & (variant - 1u)) == 0, "conflicting ray tracing variants");
-        require(!(cfg.flags & VERA_SPARSE_2X4) || (cfg.flags & VERA_SPARSE_RT),
-                "the 2x4 grid requires sparse RT");
+        const auto sparseGrid = cfg.flags & (VERA_SPARSE_2X2 | VERA_SPARSE_2X4 | VERA_SPARSE_5X4);
+        require(!sparseGrid || (cfg.flags & VERA_SPARSE_RT), "a sparse grid requires sparse RT");
+        require((sparseGrid & (sparseGrid - 1u)) == 0, "sparse RT accepts at most one grid");
         if (cfg.flags & VERA_SPARSE_RT) {
             const auto required = VERA_ENABLE_RT | (streamed?0:VERA_RESIDENT) | VERA_DEFERRED | VERA_DAYLIGHT;
             require(cfg.scene && cfg.temporal && (cfg.flags & required) == required,

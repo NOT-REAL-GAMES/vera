@@ -14,7 +14,7 @@ On Linux RTX 4080 systems, Vera’s full-rate night compute profile uses [meshle
 
 The [RTX 4080 shader execution reordering experiment](results/night/ser/README.md) includes native night captures, paired frame timings and a direct check of how the GPU regrouped invocations. The original compute pipeline remains the default.
 
-For a [daylight Bistro run on the Ryzen 9 7900X iGPU](results/amd-bistro/README.md), use `./vera-viewer --scene bistro/exterior.vera --gpu 1 --sparse-rt` from `build/`. Adjust the adapter index for your system. This mode defaults to 1280 × 800 with KRU Performance. Use [`--sparse-rt 2x4`](docs/viewer.md#sparse-rt-on-integrated-graphics) to sample all four ray effects more densely than the default 5 × 4 grid.
+For a [daylight Bistro run on the Ryzen 9 7900X iGPU](results/amd-bistro/README.md), use `./vera-viewer --scene bistro/exterior.vera --gpu 1` from `build/`. Adjust the adapter index for your system. [Sparse RT](docs/viewer.md#sparse-rt) is the default pipeline for scenes, at 1280 × 800 with KRU Performance. It starts at a 2 × 4 ray grid, refines to 2 × 2 with headroom and falls back to 5 × 4 when frames exceed 16.67 ms.
 
 ## Build on Linux
 

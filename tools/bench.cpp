@@ -75,8 +75,9 @@ void usage() {
       Override --frames for shorter sampling of the same route. Timing excludes capture.
   --wait-import SECONDS   render during conversion, require completion before warmup
   --settle-ms N           allow up to N ms of detail refinement before warmup
-  --sparse-rt [5x4|2x4]   sparse daylight RT, streamed on v3 and resident on legacy packs
-      Traces one site per input block (default 5x4, higher density 2x4).
+  --sparse-rt [2x4|2x2|5x4]   sparse daylight RT, streamed on v3 and resident on legacy packs
+      Traces one site per input block, starting at 2x4 by default. A budget
+      adapts between 2x2 (densest) and 5x4 (fallback).
       Requires --scene, --temporal 1..4 and either --fixed (60 FPS deadline)
       or --budget MS (adaptive grid, e.g. --budget 16.67 for 60 FPS).
   --reference-rt | --independent-ao | --restir-gi | --restir-fast
