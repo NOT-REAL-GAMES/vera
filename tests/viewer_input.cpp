@@ -61,6 +61,20 @@ void testInput() {
     camera.step(frame, .05f, pads.poll(true));
     check(!frame.manual_camera, "stick drift interrupted the route");
     auto pose = vera::assets::route(frame.seconds);
+    {
+        VeraFrame staged{};
+        staged.work = VERA_WORLD;
+        staged.seconds = 49.99f;
+        FlyCamera island;
+        island.authored.emplace();
+        island.authored->eye[0] = 17;
+        island.authored->target[2] = -5;
+        island.step(staged, .05f, {});
+        check(staged.seconds >= 50 && !staged.camera_cut, "USD camera unexpectedly followed the grid route");
+        island.step(staged, .05f, GamepadInput{.look = {.5f, 0}});
+        check(staged.eye[0] == 17 && staged.manual_camera && staged.camera_cut,
+              "lost authored pose at takeover");
+    }
     axis(SDL_GAMEPAD_AXIS_RIGHTX, SDL_JOYSTICK_AXIS_MAX);
     axis(SDL_GAMEPAD_AXIS_RIGHTY, 0);
     pump();

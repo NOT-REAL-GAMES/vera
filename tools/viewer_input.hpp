@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -109,8 +110,12 @@ struct FlyCamera {
     float yaw{}, pitch{};
     bool paused = false;
     bool turned = false;
+    std::optional<VeraCamera> authored;
     void takeControl(VeraFrame &f, bool keepPose = false) {
-        if (!keepPose) {
+        if (!keepPose && authored) {
+            std::copy_n(authored->eye, 3, f.eye);
+            std::copy_n(authored->target, 3, f.target);
+        } else if (!keepPose) {
             auto c = vera::assets::route(f.seconds);
             std::copy_n(c.eye, 3, f.eye);
             std::copy_n(c.target, 3, f.target);
@@ -132,7 +137,7 @@ struct FlyCamera {
             takeControl(f);
         if (!paused) {
             f.seconds += dt;
-            if (f.work == VERA_WORLD && f.seconds >= 50) {
+            if (f.work == VERA_WORLD && !authored && f.seconds >= 50) {
                 f.seconds = std::fmod(f.seconds, 50.0f);
                 if (!f.manual_camera)
                     f.camera_cut = 1;

@@ -13,6 +13,27 @@ class Renderer {
         if (!handle)
             throw std::runtime_error(vera_error());
     }
+    Renderer(const VeraConfig &config, const char *cache, const char *camera)
+        : handle(vera_create_scene(&config, cache, camera), vera_destroy) {
+        if (!handle)
+            throw std::runtime_error(vera_error());
+    }
+    VeraSceneStatus sceneStatus() const {
+        VeraSceneStatus result{};
+        if (!vera_scene_status(get(), &result))
+            throw std::runtime_error(vera_error());
+        return result;
+    }
+    VeraCamera camera(uint32_t index) const {
+        VeraCamera result{};
+        if (!vera_camera(get(), index, &result))
+            throw std::runtime_error(vera_error());
+        return result;
+    }
+    void selectCamera(const char *name) {
+        if (!vera_select_camera(get(), name))
+            throw std::runtime_error(vera_error());
+    }
     Vera *get() const noexcept { return handle.get(); }
     VeraBackend backend() const noexcept { return vera_backend(get()); }
     VeraFullRateGI fullRateGI() const noexcept { return vera_full_rate_gi(get()); }

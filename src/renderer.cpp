@@ -3,6 +3,7 @@
 #include <limits>
 #ifdef VERA_HAS_WORLD
 #include "world.hpp"
+#include "stage.hpp"
 #endif
 using namespace vera;
 namespace {
@@ -66,13 +67,17 @@ struct Vera {
     Calibration calibration;
 #ifdef VERA_HAS_WORLD
     std::unique_ptr<World> world;
+    std::unique_ptr<Stage> stageScene;
     uint64_t releasedThrough{};
 #endif
     Slot slots[VERA_IN_FLIGHT];
     Handle<VkSemaphore, vkDestroySemaphore> timeline;
     uint64_t serial{};
-    void init(const VeraConfig &config) {
+    void init(const VeraConfig &config, const char *cache, const char *camera) {
         cfg = config;
+        bool streamed = cfg.scene && stage::isStage(cfg.scene);
+        require(streamed || ((!camera || !*camera) && (!cache || !*cache)), "camera or scene cache requires USD or VERAAS03");
+        if (streamed) cfg.flags &= ~VERA_RESIDENT;
         require(cfg.width && cfg.height && cfg.width <= 16384 && cfg.height <= 16384, "unsupported extent");
         require(cfg.scale_percent > 0 && cfg.scale_percent <= 100 && cfg.temporal <= 4,
                 "invalid scale or preset");
@@ -89,7 +94,7 @@ struct Vera {
         require(!(cfg.flags & VERA_SPARSE_2X4) || (cfg.flags & VERA_SPARSE_RT),
                 "the 2x4 grid requires sparse RT");
         if (cfg.flags & VERA_SPARSE_RT) {
-            constexpr auto required = VERA_ENABLE_RT | VERA_RESIDENT | VERA_DEFERRED | VERA_DAYLIGHT;
+            const auto required = VERA_ENABLE_RT | (streamed?0:VERA_RESIDENT) | VERA_DEFERRED | VERA_DAYLIGHT;
             require(cfg.scene && cfg.temporal && (cfg.flags & required) == required,
                     "sparse RT needs resident deferred daylight RT and KRU");
             require(!variant && !(cfg.flags & (VERA_DENOISE_RT | VERA_POINT_LIGHTS)),
@@ -135,7 +140,8 @@ struct Vera {
             calibration.init(ctx, cfg);
         } else {
 #ifdef VERA_HAS_WORLD
-            world = std::make_unique<World>(ctx, cfg, input, out);
+            if (streamed) stageScene = std::make_unique<Stage>(ctx,cfg,input,out,cache,camera);
+            else world = std::make_unique<World>(ctx, cfg, input, out);
 #else
             throw std::runtime_error("scene support unavailable");
 #endif
@@ -234,6 +240,9 @@ struct Vera {
             vkCmdEndRendering(c);
         }
 #ifdef VERA_HAS_WORLD
+        else if (stageScene)
+            stageScene->record(c, s.queries, index, s.color, s.depth, s.output, f, s.metrics, lastGpu,
+                          s.sparseTraceMs, motion);
         else
             world->record(c, s.queries, index, s.color, s.depth, s.output, f, s.metrics, lastGpu,
                           s.sparseTraceMs, motion);
@@ -337,17 +346,34 @@ VeraFrame vera_default_frame() {
         error = "unknown renderer exception";                                                                \
         return ret;                                                                                          \
     }
-Vera *vera_create(const VeraConfig *config) try {
+Vera *vera_create(const VeraConfig *config) {return vera_create_scene(config,nullptr,nullptr);}
+Vera *vera_create_scene(const VeraConfig *config,const char*cache,const char*camera) try {
     require(config && config->abi_version == VERA_ABI_VERSION, "invalid Vera ABI");
     auto v = std::make_unique<Vera>();
-    v->init(*config);
+    v->init(*config,cache,camera);
     return v.release();
 }
 CATCH(nullptr)
+int vera_scene_status(Vera *v,VeraSceneStatus *status) try {
+    require(v && v->stageScene && status,"expected a v3 scene and status");
+    *status=v->stageScene->status();
+    return 1;
+} CATCH(0)
+int vera_camera(Vera *v,uint32_t index,VeraCamera *result) try {
+    require(v && v->stageScene && result,"expected a v3 scene and camera");
+    *result=v->stageScene->camera(index);
+    return 1;
+} CATCH(0)
+int vera_select_camera(Vera *v,const char *name) try {
+    require(v && v->stageScene,"expected a v3 scene");
+    v->stageScene->select(name);
+    return 1;
+} CATCH(0)
 const char *vera_error() { return error.c_str(); }
 VeraBackend vera_backend(Vera *v) { return v ? static_cast<VeraBackend &>(v->ctx) : VeraBackend{}; }
 VeraFullRateGI vera_full_rate_gi(Vera *v) {
 #ifdef VERA_HAS_WORLD
+    if (v && v->stageScene && (v->cfg.flags&VERA_ENABLE_RT) && !(v->cfg.flags&VERA_SPARSE_RT))return VERA_GI_SHARED;
     if (v && v->world)
         return v->world->fullRateGI();
 #endif
@@ -415,8 +441,9 @@ int vera_read(Vera *v, uint64_t value, uint32_t *pixels, float *depth, uint64_t 
 CATCH(0)
 int vera_stream_control(Vera *v, uint32_t paused, uint32_t evict) try {
 #ifdef VERA_HAS_WORLD
-    require(v && v->world, "scene required");
-    v->world->control(paused, evict);
+    require(v && (v->world || v->stageScene), "scene required");
+    if(v->stageScene)v->stageScene->control(paused,evict);
+    else v->world->control(paused, evict);
     return 1;
 #else
     (void)v;

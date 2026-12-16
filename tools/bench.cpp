@@ -1,4 +1,5 @@
 #include "point_lights.hpp"
+#include "island_route.hpp"
 #include "sparse_options.hpp"
 #include <vera/vera.hpp>
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -14,7 +16,12 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 using namespace std;
 namespace {
@@ -47,6 +54,10 @@ struct Options {
     double time = 0, step = 0;
     float sparseBudget = 0;
     string csv, image, lights, video;
+    enum class Route { None, Flight, Cuts } route = Route::None;
+    const char *sceneCache{}, *camera{};
+    unsigned importTimeout = 0, settleMs = 0;
+    bool streamed = false;
     unsigned videoStride = 1;
 };
 
@@ -59,7 +70,12 @@ void usage() {
   --verify   check primitive IDs and depth in an untimed grid run
   --validate enable Khronos validation
   --scene FILE --rt MASK --all-effects --fixed --teleport
-  --sparse-rt [5x4|2x4]   sparse daylight RT with --resident --deferred --compact --rt 15
+  --camera NAME [--scene-cache FILE.vera]   open an authored camera on a USD stage or v3 cache
+  --island-route flight|cuts    60 simulated seconds of flight or 7 two-second jumps
+      Override --frames for shorter sampling of the same route. Timing excludes capture.
+  --wait-import SECONDS   render during conversion, require completion before warmup
+  --settle-ms N           allow up to N ms of detail refinement before warmup
+  --sparse-rt [5x4|2x4]   sparse daylight RT, streamed on v3 and resident on legacy packs
       Traces one site per input block (default 5x4, higher density 2x4).
       Requires --scene, --temporal 1..4 and either --fixed (60 FPS deadline)
       or --budget MS (adaptive grid, e.g. --budget 16.67 for 60 FPS).
@@ -77,7 +93,7 @@ void usage() {
   --time SECONDS --step SECONDS --scale PERCENT --temporal 0..4 --jitter
   --denoise | --no-denoise   coherent full-rate RT and --temporal 1..4 (default off)
   --ram-mib N --vram-mib N --csv FILE --image FILE.ppm --cache FILE
-  --video-raw FILE [--video-stride N]  untimed RGBA8 scene frames 0,N,2N,... after warmup
+  --video-raw FILE|- [--video-stride N]  untimed RGBA8 scene frames 0,N,2N,... after warmup
   --gate  require native 3440x1440. Grid tests require at least 1000 frames.
           One world lap uses 12000 raster frames or 6000 adaptive RT frames
           with --rt 15. Each environment and the full lap must meet 99%.
@@ -191,6 +207,24 @@ Options parse(int argc, char **argv) {
             o.warmup = number();
         else if (k == "--scene")
             c.scene = next();
+        else if (k == "--scene-cache")
+            o.sceneCache = next();
+        else if (k == "--camera")
+            o.camera = next();
+        else if (k == "--island-route") {
+            string_view route = next();
+            if (route == "flight")
+                o.route = Options::Route::Flight;
+            else if (route == "cuts")
+                o.route = Options::Route::Cuts;
+            else
+                throw runtime_error("--island-route expects flight or cuts");
+        } else if (k == "--wait-import") {
+            o.importTimeout = number();
+            if (!o.importTimeout)
+                throw runtime_error("--wait-import requires a positive timeout");
+        } else if (k == "--settle-ms")
+            o.settleMs = number();
         else if (k == "--eye") {
             o.eye = {coordinate(), coordinate(), coordinate()};
             eyeSet = true;
@@ -230,11 +264,12 @@ Options parse(int argc, char **argv) {
             o.teleport = true;
         else if (k == "--fixed")
             o.fixed = true;
-        else if (k == "--ram-mib")
-            c.ram_bytes = uint64_t(number()) << 20;
-        else if (k == "--vram-mib")
-            c.vram_bytes = uint64_t(number()) << 20;
-        else if (k == "--csv")
+        else if (k == "--ram-mib" || k == "--vram-mib") {
+            const auto bytes = uint64_t(number()) << 20;
+            if (!bytes)
+                throw runtime_error("scene budgets must be positive");
+            (k == "--ram-mib" ? c.ram_bytes : c.vram_bytes) = bytes;
+        } else if (k == "--csv")
             o.csv = next();
         else if (k == "--image")
             o.image = next();
@@ -292,6 +327,23 @@ Options parse(int argc, char **argv) {
         throw runtime_error(
             "choose at most one of --reference-rt, --independent-ao, --restir-gi and --restir-fast");
     o.manual = eyeSet || targetSet;
+    if ((o.camera && !*o.camera) || (o.sceneCache && !*o.sceneCache) ||
+        ((o.camera || o.sceneCache || o.importTimeout || o.settleMs || o.route != Options::Route::None) &&
+         (!c.scene || !*c.scene || o.teleport || o.gate)))
+        throw runtime_error("USD camera and cache options require a scene without --teleport or --gate");
+    if (o.route != Options::Route::None) {
+        if (o.manual || o.camera || o.time || o.step)
+            throw runtime_error("--island-route defines its own camera and time");
+        const bool flight = o.route == Options::Route::Flight;
+        o.camera = vera::island::names[0];
+        if (!framesSet) {
+            unsigned hz = (c.flags & VERA_SPARSE_RT) ? 60u : targetFPS(VERA_WORLD, o.mask);
+            o.frames = hz * (flight ? vera::island::flightSeconds
+                                    : unsigned(vera::island::cuts.size()) * vera::island::cutSeconds);
+        }
+        if (o.frames < (flight ? 2u : vera::island::cuts.size()))
+            throw runtime_error("too few frames for the requested route");
+    }
     if (o.manual && (!eyeSet || !targetSet || o.eye == o.target || !c.scene))
         throw runtime_error("manual camera requires --scene and distinct --eye X Y Z and --target X Y Z");
     if (o.moving && (!o.manual || o.frames < 2))
@@ -425,7 +477,49 @@ struct Timestamp {
     uint64_t mask;
 };
 
-bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, unsigned run, Timestamp clock) {
+// Startup is a separate phase. Keep rendering while the importer publishes
+// pages so the cold result measures the first *completed* navigable frame.
+void startup(vera::Renderer &v, const Options &o, VeraFrame f, Clock::time_point launch) {
+    auto elapsed = [&] { return chrono::duration<double, milli>(Clock::now() - launch).count(); };
+    const double createMs = elapsed();
+    uint64_t importerPeak = 0;
+    const auto deadline = launch + chrono::seconds(o.importTimeout);
+    VeraSceneStatus status{};
+    f.camera_cut = 1;
+    auto draw = [&]() {
+        auto metrics = v.wait(v.render(f).value);
+        if (metrics.upload_failures)
+            throw runtime_error("page upload failed during startup");
+        f.camera_cut = 0;
+        status = v.sceneStatus();
+        importerPeak = max(importerPeak, status.importer_bytes);
+        return metrics.missing_pages;
+    };
+    auto missing = draw();
+    const double firstMs = elapsed();
+    while (o.importTimeout && !status.complete) {
+        if (Clock::now() >= deadline)
+            throw runtime_error("timed out waiting for the scene cache");
+        this_thread::sleep_for(chrono::milliseconds(16));
+        missing = draw();
+    }
+    const double completeMs = status.complete ? elapsed() : -1;
+    const auto end = Clock::now() + chrono::milliseconds(o.settleMs);
+    // Allow time for asynchronous requests to register before testing quiescence.
+    unsigned stable = 0;
+    while (Clock::now() < end && stable < 8) {
+        auto previous = status.revision;
+        missing = draw();
+        stable = (!missing && previous == status.revision) ? stable + 1 : 0;
+    }
+    cout << "startup create_ms=" << createMs << " first_frame_ms=" << firstMs << " complete_ms=" << completeMs
+         << " ready_ms=" << elapsed() << " importer_peak=" << importerPeak
+         << " groups=" << status.completed_groups << '/' << status.total_groups << " missing=" << missing
+         << endl;
+}
+
+bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, unsigned run, Timestamp clock,
+             Clock::time_point launch) {
     if (o.verify) {
         verify(v, o.config, f);
         return true;
@@ -444,7 +538,27 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
     }
     if (world && !o.fixed)
         f.budget_ms = float(budget);
+    const bool flight = o.route == Options::Route::Flight, cuts = o.route == Options::Route::Cuts;
+    vera::island::Cameras poses{};
+    if (flight || cuts) {
+        v.selectCamera(o.camera);
+        const auto count = v.sceneStatus().camera_count;
+        for (unsigned i = 0; i < count; ++i) {
+            auto camera = v.camera(i);
+            for (size_t j = 0; j < poses.size(); ++j)
+                if (string_view(camera.name) == vera::island::names[j])
+                    poses[j] = camera;
+        }
+        for (size_t j = 0; j < poses.size(); ++j)
+            if (!poses[j].name[0])
+                throw runtime_error(string("missing camera ") + vera::island::names[j]);
+        if (flight)
+            vera::island::fly(poses, f, 0, o.frames);
+    }
+    if (o.streamed && run == 1 && (!o.allEffects || !f.effects))
+        startup(v, o, f, launch);
     vector<VeraMetrics> samples(o.video.empty() ? o.frames : 0);
+    vector<VeraSceneStatus> status(o.streamed && csv.is_open() ? o.frames : 0);
     if (o.teleport && !vera_stream_control(v.get(), true, true))
         throw runtime_error(vera_error());
     f.allow_calibration = o.calibrate;
@@ -474,10 +588,24 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
             }
         }
         f.camera_cut = (i == 0 && (o.teleport || !last));
+        if (flight) {
+            f.seconds = float(i) * vera::island::flightSeconds / float(o.frames - 1);
+            vera::island::fly(poses, f, i, o.frames);
+        } else if (cuts) {
+            const auto index = vera::island::cutIndex(i, o.frames);
+            f.seconds =
+                float(i) * float(vera::island::cuts.size() * vera::island::cutSeconds) / float(o.frames);
+            f.camera_cut = !i || index != vera::island::cutIndex(i - 1, o.frames);
+            if (f.camera_cut)
+                v.selectCamera(poses[index].name);
+        }
     };
     if (!o.video.empty()) {
-        ofstream out(o.video, ios::binary);
-        out.exceptions(ios::failbit | ios::badbit);
+        ofstream out;
+        if (o.video != "-") {
+            out.exceptions(ios::failbit | ios::badbit);
+            out.open(o.video, ios::binary);
+        }
         vector<uint32_t> pixels(size_t(o.config.width) * o.config.height);
         for (unsigned i = 0; i < o.frames; ++i) {
             advance(i);
@@ -487,7 +615,7 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
             if (!f.capture)
                 continue;
             auto m = v.wait(ticket);
-            if (m.upload_failures || ((o.config.flags & VERA_RESIDENT) && m.missing_pages))
+            if (m.upload_failures || (!o.streamed && (o.config.flags & VERA_RESIDENT) && m.missing_pages))
                 throw runtime_error("incomplete scene during video capture");
             if (o.fixed)
                 for (unsigned effect = 0; effect < 4; ++effect) {
@@ -498,9 +626,15 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
                 }
             if (!vera_read(v.get(), ticket, pixels.data(), nullptr, pixels.size()))
                 throw runtime_error(vera_error());
-            out.write(reinterpret_cast<const char *>(pixels.data()), streamsize(pixels.size() * 4));
+            if (out.is_open())
+                out.write(reinterpret_cast<const char *>(pixels.data()), streamsize(pixels.size() * 4));
+            else if (fwrite(pixels.data(), sizeof(uint32_t), pixels.size(), stdout) != pixels.size())
+                throw runtime_error("video pipe write failed");
         }
-        out.close();
+        if (out.is_open())
+            out.close();
+        else if (fflush(stdout))
+            throw runtime_error("video pipe flush failed");
         cout << "untimed RGBA8 frames=" << 1 + (o.frames - 1) / o.videoStride << '\n';
         return true;
     }
@@ -514,6 +648,8 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
             throw runtime_error(vera_error());
         advance(i);
         ticket = v.render(f).value;
+        if (!status.empty())
+            status[i] = v.sceneStatus();
     }
     for (unsigned i = o.frames > VERA_IN_FLIGHT ? o.frames - VERA_IN_FLIGHT : 0; i < o.frames; i++)
         samples[i] = v.wait(tickets[i % VERA_IN_FLIGHT]);
@@ -526,7 +662,7 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
         double interval = (last || i) ? ((m.gpu_end_ticks - prev) & clock.mask) * clock.ms : m.gpu_ms;
         prev = m.gpu_end_ticks;
         full.add(m, interval, budget);
-        if (world) {
+        if (world && !o.streamed) {
             if (m.environment >= environments)
                 throw runtime_error("invalid environment index");
             segments[m.environment].add(m, interval, budget);
@@ -535,7 +671,7 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
                     if (!(m.rates[effect] >= f.minimum[effect] && m.rates[effect] <= f.maximum[effect]))
                         throw runtime_error("RT effect missing or outside its configured limits");
         }
-        if (csv.is_open())
+        if (csv.is_open()) {
             csv << works[f.work] << ',' << paths[f.path] << ',' << f.effects << ',' << run << ',' << i << ','
                 << interval << ',' << m.gpu_ms << ',' << m.cpu_ms << ',' << m.reconstruction_ms << ','
                 << m.environment << ',' << m.revision << ',' << m.bytes_read << ',' << m.ram_bytes << ','
@@ -543,7 +679,18 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
                 << m.rates[1] << ',' << m.rates[2] << ',' << m.rates[3] << ',' << budget << ','
                 << (interval > budget) << ',' << m.selected_path << ',' << m.calibration_samples << ','
                 << m.upload_failures << ',' << m.setup_ms << ',' << m.ray_build_ms << ',' << m.visibility_ms
-                << ',' << m.lighting_ms << ',' << m.glass_ms << ',' << m.delivery_ms << '\n';
+                << ',' << m.lighting_ms << ',' << m.glass_ms << ',' << m.delivery_ms;
+            if (!status.empty()) {
+                const auto &s = status[i];
+                const bool cut = cuts && (!i || vera::island::cutIndex(i, o.frames) !=
+                                                    vera::island::cutIndex(i - 1, o.frames));
+                csv << ',' << s.complete << ',' << s.completed_groups << ',' << s.total_groups << ','
+                    << s.active_instances << ',' << s.visible_meshlets << ',' << s.resident_pages << ','
+                    << s.total_pages << ',' << s.evictions << ',' << s.reloads << ',' << s.physical_bytes_read
+                    << ',' << s.importer_bytes << ',' << cut;
+            }
+            csv << '\n';
+        }
     }
     if (csv.is_open() && !csv.flush())
         throw runtime_error("CSV write failed");
@@ -551,7 +698,7 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
     auto prefix = [&]() {
         cout << works[f.work] << ' ' << paths[f.path] << " mask=" << f.effects << " run=" << run;
     };
-    if (world && !o.manual) {
+    if (world && !o.manual && !o.streamed) {
         for (unsigned i = 0; i < environments; i++) {
             auto &segment = segments[i];
             if (o.gate && segment.intervals.size() != segmentSeconds * hz)
@@ -587,7 +734,23 @@ bool measure(vera::Renderer &v, const Options &o, VeraFrame f, ofstream &csv, un
 } // namespace
 int main(int argc, char **argv) try {
     auto o = parse(argc, argv);
-    vera::Renderer v(o.config);
+    if (o.video == "-") {
+#ifdef _WIN32
+        if (_setmode(_fileno(stdout), _O_BINARY) == -1)
+            throw runtime_error("cannot write binary video to stdout");
+#endif
+        cout.rdbuf(cerr.rdbuf());
+    }
+    const auto launch = Clock::now();
+    vera::Renderer v(o.config, o.sceneCache, o.camera);
+    VeraSceneStatus state{};
+    o.streamed = o.config.scene && vera_scene_status(v.get(), &state);
+    if (!o.streamed &&
+        (o.route != Options::Route::None || o.camera || o.sceneCache || o.importTimeout || o.settleMs))
+        throw runtime_error("camera and cache options require a USD stage or v3 scene");
+    if (o.streamed && (o.gate || o.teleport))
+        throw runtime_error(
+            "use --island-route for v3 scenes instead of the five-environment gate or teleport");
     auto lights = o.lights.empty() ? vector<VeraPointLight>{} : readPointLights(o.lights.c_str());
     if (!lights.empty())
         v.setPointLights(lights);
@@ -608,9 +771,10 @@ int main(int argc, char **argv) try {
         cout << " yaw_degrees=" << o.yawDegrees << " yaw_period=" << o.yawPeriod;
     if (o.config.scene)
         cout << " pipeline="
-             << ((o.config.flags & VERA_DEFERRED)  ? "deferred"
-                 : (o.config.flags & VERA_PREPASS) ? "prepass"
-                                                   : "forward")
+             << (o.streamed                         ? "streamed"
+                 : (o.config.flags & VERA_DEFERRED) ? "deferred"
+                 : (o.config.flags & VERA_PREPASS)  ? "prepass"
+                                                    : "forward")
              << " scale=" << o.config.scale_percent << " temporal=" << o.config.temporal
              << " jitter=" << o.config.jitter << " denoise=" << bool(o.config.flags & VERA_DENOISE_RT);
     if (o.config.flags & VERA_ENABLE_RT)
@@ -641,8 +805,11 @@ int main(int argc, char **argv) try {
         csv << "work,path,mask,run,frame,interval_ms,gpu_ms,cpu_ms,reconstruction_ms,environment,revision,"
                "bytes_read,ram,vram,as_bytes,missing,shadow,reflection,ao,gi,budget_ms,miss,"
                "selected_path,calibration_samples,upload_failures,setup_ms,ray_build_ms,visibility_ms,"
-               "lighting_ms,glass_ms,delivery_ms\n"
-            << setprecision(12);
+               "lighting_ms,glass_ms,delivery_ms";
+        if (o.streamed)
+            csv << ",complete,completed_groups,total_groups,active_instances,visible_meshlets,resident_pages,"
+                   "total_pages,evictions,reloads,physical_bytes_read,importer_bytes,camera_cut";
+        csv << '\n' << setprecision(12);
     }
     bool good = true;
     for (unsigned run = 1; run <= o.repeats; run++)
@@ -659,9 +826,9 @@ int main(int argc, char **argv) try {
                         if (o.allEffects || m == o.mask) {
                             auto f = vera_default_frame();
                             f.work = w;
-                            f.path = p;
+                            f.path = o.streamed ? unsigned(VERA_INDIRECT) : unsigned(p);
                             f.effects = m;
-                            good &= measure(v, o, f, csv, run, clock);
+                            good &= measure(v, o, f, csv, run, clock, launch);
                         }
                 }
     if (vera_validation_errors(v.get()))

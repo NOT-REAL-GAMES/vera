@@ -90,3 +90,36 @@ The foliage script compares the close-up against a street control with `--eye 0 
 The world CSV field `as_bytes` (`VeraMetrics.ray_bytes`) counts the ray builder’s live Vulkan buffer allocations when Vera records that frame. It includes host-visible uploads and device-local buffers. Use the first frame of a zero-warmup run to measure initial allocations. Use a later frame after the build ticket has been collected for steady-state comparison. A compacted replacement can temporarily overlap its source. The separate `vram` column covers scene resources. Neither counter measures total GPU memory use.
 
 The world CSV separates GPU time for acceleration structures, setup including shadows and probes, visibility or depth prepass, opaque lighting, glass, reconstruction and final delivery. `gpu_ms` spans the complete recorded work. Stage medians can come from different frames. Use `interval_ms` and its p99 for pacing, and compare GPU stages on matched frames to locate bottlenecks.
+
+## Moana Island Scene
+
+Use an unpacked, local copy of the [Moana Island Scene](https://www.disneyanimation.com/resources/moana-island-scene/). The reporting tool uses Python and Pillow. Direct USD opening also requires the importer. Point `--scene-cache` at a new file to measure conversion from an empty scene cache. This leaves the operating system's file cache untouched.
+
+```sh
+python3 tools/island_bench.py --scene /path/to/island/usd/island.usda \
+    --scene-cache build/island/scene.vera --out build/island/desktop --gpu 0
+
+python3 tools/island_bench.py --scene build/island/scene.vera \
+    --modes sparse --gpu 1 --out build/island/integrated
+```
+
+The first command records startup while rendering, waits for all groups, then reopens the cache for each measurement. The second uses the portable cache and its sibling shards on the selected adapter. With a prebuilt cache add `--references /path/to/island/ref/prmanRenders` for the reference gallery. The stage command finds the sibling references automatically. Use `--quick` for short functional checks. Add `--video` to replay the routes through FFmpeg in separate untimed passes. Short videos from `--quick` use accelerated playback.
+
+| Mode | Output | Settings | Deadline |
+| --- | --- | --- | ---: |
+| raster | 3440 × 1440 | Native, no ray effects | 240 FPS |
+| rt | 3440 × 1440 | Native, fixed full-rate mask 15 | 120 FPS |
+| sparse | 1280 × 800 | KRU Performance, adaptive 2×4 ray grid | 60 FPS |
+
+Each profile runs the seven authored cameras with their own lenses. `--island-route flight` moves through their positions in 60 simulated seconds with the shotCam lens. `--island-route cuts` jumps between seven poses every two seconds. Both use frame indices to reproduce the path independently of rendering speed. Run a single camera or a cut sequence with the following commands.
+
+```sh
+build/vera-bench --scene build/island/scene.vera --camera shotCam --width 3440 --height 1440 \
+    --rt 15 --fixed --settle-ms 2000 --warmup 120 --frames 300 --image build/shot.ppm
+build/vera-bench --scene build/island/scene.vera --island-route cuts --width 3440 --height 1440 \
+    --ram-mib 2048 --vram-mib 1024 --rt 15 --fixed --csv build/cuts.csv
+```
+
+Normal and constrained scene budgets are respectively 8/4 GiB and 2/1 GiB of RAM/VRAM. Inspect `report.json` and the CSV traces for deadline compliance, GPU timings, fallbacks, eviction, reload, active instances and meshlet counts. `bytes_read` tracks logical page traffic. On Linux, `physical_bytes_read` comes from process I/O and can remain zero with a warm filesystem cache. Check for both evictions and reloads before inferring streaming pressure. The separate synthetic sweep remains useful for larger-than-RAM datasets.
+
+The gallery includes 1:1 center crops. RGB error maps and aggregate errors compare display-space results to the supplied PRMan renders and include differences in lighting, water, shading and tone mapping. Keep these local alongside the benchmark cache. Each camera's optional still is captured after its timed frames.

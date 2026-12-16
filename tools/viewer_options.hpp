@@ -55,7 +55,7 @@ inline constexpr const char *controls =
     "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
     "Sparse RT and night lighting keep all four effects enabled.\n"
     "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate.\n"
-    "F1-F5 jump to route segments. P pauses streaming. X evicts detail.\n"
+    "F1-F5 jump to route segments. [ and ] cycle authored cameras. P pauses streaming. X evicts detail.\n"
     "Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.\n";
 
 struct Options {
@@ -64,6 +64,7 @@ struct Options {
     VkPresentModeKHR preferredMode = VK_PRESENT_MODE_MAILBOX_KHR;
     uint32_t limit = 0;
     std::string lights;
+    const char *sceneCache{}, *camera{};
     bool initialPose = false, reuseDirect = false;
     Options(int argc, const char *const *argv) {
         config.flags |= VERA_PRESENT;
@@ -80,7 +81,8 @@ struct Options {
             };
             if (arg == "--help" || arg == "-h") {
                 std::cout
-                    << "vera-viewer [--scene path.vera] [--frames N] [--validate] [--gpu N]\n"
+                    << "vera-viewer [--scene FILE.vera|FILE.usd[a|c]] [--frames N] [--validate] [--gpu N]\n"
+                       "            [--camera NAME] [--scene-cache FILE.vera] [--ram-mib N] [--vram-mib N]\n"
                        "            [--width N] [--height N] [--patches] [--start seconds]\n"
                        "            [--vsync | --no-vsync | --present auto|mailbox|immediate|fifo] "
                        "[--cpu-present]\n"
@@ -91,8 +93,8 @@ struct Options {
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
                        "            [--sparse-rt [5x4|2x4] | --night] [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
-                       "--sparse-rt uses all four effects at sparse rates on a resident deferred daylight\n"
-                       "scene with compact draws. Defaults to 5x4, 1280x800 and jittered KRU Performance.\n"
+                       "--sparse-rt uses all four effects, streaming v3 caches and pinning legacy scenes.\n"
+                       "Defaults to 5x4, 1280x800 and jittered KRU Performance.\n"
                        "Use --sparse-rt 2x4 for one sample site per 8 input pixels instead of 20.\n"
                        "Add --budget 16.67 to adapt the ray grid for 60 FPS at the selected resolution.\n"
                        "--night loads night.lights beside the scene unless --lights is supplied.\n"
@@ -107,7 +109,16 @@ struct Options {
                 std::exit(0);
             } else if (arg == "--scene")
                 config.scene = value();
-            else if (arg == "--frames")
+            else if (arg == "--scene-cache")
+                sceneCache = value();
+            else if (arg == "--camera")
+                camera = value();
+            else if (arg == "--ram-mib" || arg == "--vram-mib") {
+                const auto bytes = uint64_t(number<uint32_t>(value())) << 20;
+                if (!bytes)
+                    throw std::invalid_argument("Scene budgets must be positive");
+                (arg == "--ram-mib" ? config.ram_bytes : config.vram_bytes) = bytes;
+            } else if (arg == "--frames")
                 limit = number<uint32_t>(value());
             else if (arg == "--gpu")
                 config.gpu = number<uint32_t>(value());
@@ -207,6 +218,9 @@ struct Options {
             } else
                 throw std::invalid_argument("Unknown option " + std::string(arg));
         }
+        if ((camera && !*camera) || (sceneCache && !*sceneCache) ||
+            ((camera || sceneCache) && (!config.scene || !*config.scene)))
+            throw std::invalid_argument("--camera and --scene-cache need nonempty values and --scene");
         const bool sparse = config.flags & VERA_SPARSE_RT;
         const auto rtOverride =
             config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
@@ -257,7 +271,8 @@ struct Options {
             if (!presetSet || config.temporal)
                 config.jitter = 1;
             // Only the Bistro exterior has a known café pose. Other packs keep their route.
-            if (!eyeSet && !targetSet && !frame.manual_camera && scene.filename() == "exterior.vera" &&
+            if (!camera && !eyeSet && !targetSet && !frame.manual_camera &&
+                scene.filename() == "exterior.vera" &&
                 std::filesystem::absolute(scene).lexically_normal().parent_path().filename() == "bistro") {
                 constexpr float eye[] = {-12.f, 3.7f, 5.f}, target[] = {-2.2f, 3.5f, -1.3f};
                 std::copy_n(eye, 3, frame.eye);

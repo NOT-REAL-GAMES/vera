@@ -7,7 +7,7 @@ if(VERA_MESHOPT_SOURCE)
     add_subdirectory("${VERA_MESHOPT_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/meshoptimizer" EXCLUDE_FROM_ALL)
   endif()
   set(vera_meshopt_target meshoptimizer)
-elseif(VERA_OPT_CLAS OR VERA_OPT_HITORDER)
+else()
   set(vera_meshopt_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshoptimizer")
   add_library(vera_meshopt STATIC
     "${vera_meshopt_dir}/src/clusterizer.cpp"

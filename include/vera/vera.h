@@ -141,6 +141,21 @@ typedef struct VeraMetrics {
 VERA_API VeraConfig vera_default_config(void);
 VERA_API VeraFrame vera_default_frame(void);
 VERA_API Vera *vera_create(const VeraConfig *);
+// Optional scene controls. A null cache derives a private cache path from the stage.
+// Completed VERAAS03 caches have no importer dependency.
+typedef struct VeraCamera {
+    char name[128];
+    float eye[3], target[3], up[3], vertical_fov, near_plane, far_plane;
+} VeraCamera;
+typedef struct VeraSceneStatus {
+    uint32_t camera_count, complete, revision, active_instances, visible_meshlets;
+    uint32_t completed_groups, total_groups, resident_pages, total_pages;
+    uint64_t reloads, importer_bytes, evictions, physical_bytes_read;
+} VeraSceneStatus;
+VERA_API Vera *vera_create_scene(const VeraConfig *, const char *scene_cache, const char *camera);
+VERA_API int vera_scene_status(Vera *, VeraSceneStatus *);
+VERA_API int vera_camera(Vera *, uint32_t index, VeraCamera *);
+VERA_API int vera_select_camera(Vera *, const char *name);
 VERA_API void vera_destroy(Vera *);
 VERA_API const char *vera_error(void); // thread local
 VERA_API VeraBackend vera_backend(Vera *);

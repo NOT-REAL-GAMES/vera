@@ -79,7 +79,12 @@ struct Display {
     std::array<uint64_t, VERA_IN_FLIGHT> pending{};
     uint32_t slot{};
     VeraMetrics stats{};
-    explicit Display(const VeraConfig &config) : renderer(config), gpu(renderer.backend()) {}
+    bool streamed{};
+    explicit Display(const Options &opts)
+        : renderer(opts.config, opts.sceneCache, opts.camera), gpu(renderer.backend()) {
+        VeraSceneStatus status{};
+        streamed = opts.config.scene && vera_scene_status(renderer.get(), &status);
+    }
     ~Display() {
         vkDeviceWaitIdle(gpu.device);
         for (auto sem : rendered)
@@ -248,7 +253,30 @@ struct Navigation {
     vera::viewer::FlyCamera camera;
     vera::viewer::CursorLock cursor;
     bool frozen = false;
+    bool initialized = false;
+    uint32_t index = 0, count = 0;
     uint32_t savedEffects = 15;
+    void initialize(Options &o, Display &display) {
+        if (display.streamed) {
+            count = display.renderer.sceneStatus().camera_count;
+            if (count) {
+                if (!initialized) {
+                    const std::string_view name = o.camera ? o.camera : "shotCam";
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (display.renderer.camera(i).name == name) {
+                            index = i;
+                            break;
+                        }
+                }
+                index = std::min(index, count - 1);
+                camera.authored = display.renderer.camera(index);
+                display.renderer.selectCamera(camera.authored->name);
+            }
+        }
+        if (!initialized && o.frame.manual_camera)
+            camera.takeControl(o.frame, o.initialPose);
+        initialized = true;
+    }
     void releaseCursor(SDL_Window *window) {
         cursor = {};
         SDL_SetWindowRelativeMouseMode(window, false);
@@ -280,8 +308,12 @@ struct Navigation {
         }
         if (key == SDL_SCANCODE_F6 && f.work == VERA_WORLD) {
             auto route = vera::assets::route(f.seconds);
-            auto eye = f.manual_camera ? f.eye : route.eye;
-            auto target = f.manual_camera ? f.target : route.target;
+            if (camera.authored)
+                std::printf("--camera \"%s\" ", camera.authored->name);
+            auto eye = f.manual_camera ? f.eye : camera.authored ? camera.authored->eye : route.eye;
+            auto target = f.manual_camera   ? f.target
+                          : camera.authored ? camera.authored->target
+                                            : route.target;
             std::printf("--width %u --height %u --time %.9g --rt %u --eye %.9g %.9g %.9g --target %.9g %.9g "
                         "%.9g%s%s%s%s%s%s%s%s --scale %u --temporal %u%s%s --gpu %u",
                         o.config.width, o.config.height, f.seconds, f.effects, eye[0], eye[1], eye[2],
@@ -338,13 +370,27 @@ struct Navigation {
                 f.camera_cut = 1;
             }
         }
-        if (f.work == VERA_WORLD && key >= SDL_SCANCODE_F1 && key <= SDL_SCANCODE_F5) {
+        const bool jump = key >= SDL_SCANCODE_F1 && key <= SDL_SCANCODE_F5;
+        if (display && count &&
+            (key == SDL_SCANCODE_LEFTBRACKET || key == SDL_SCANCODE_RIGHTBRACKET || jump)) {
+            if (jump) {
+                if (uint32_t(key - SDL_SCANCODE_F1) >= count)
+                    return;
+                index = uint32_t(key - SDL_SCANCODE_F1);
+            } else
+                index = (index + (key == SDL_SCANCODE_LEFTBRACKET ? count - 1 : 1)) % count;
+            camera.authored = display->renderer.camera(index);
+            display->renderer.selectCamera(camera.authored->name);
+            f.camera_cut = 1;
+            f.manual_camera = 0;
+            releaseCursor(window);
+        } else if (f.work == VERA_WORLD && jump) {
             f.seconds = 10.f * float(key - SDL_SCANCODE_F1);
             f.camera_cut = 1;
             f.manual_camera = 0;
             releaseCursor(window);
         }
-        if (display && f.work == VERA_WORLD && !(o.config.flags & VERA_RESIDENT) &&
+        if (display && f.work == VERA_WORLD && (display->streamed || !(o.config.flags & VERA_RESIDENT)) &&
             (key == SDL_SCANCODE_P || key == SDL_SCANCODE_X)) {
             if (key == SDL_SCANCODE_P)
                 frozen = !frozen;
@@ -378,8 +424,6 @@ int main(int argc, char **argv) try {
     std::cout << controls;
     std::unique_ptr<Display> display;
     Navigation nav;
-    if (frame.manual_camera)
-        nav.camera.takeControl(frame, opts.initialPose);
     auto last = Clock::now(), lastTitle = last, lastSubmit = last;
     double activeSeconds = 0;
     unsigned shown = 0, sinceTitle = 0, errors = 0;
@@ -415,7 +459,8 @@ int main(int argc, char **argv) try {
             release();
             cfg.width = uint32_t(width);
             cfg.height = uint32_t(height);
-            display = std::make_unique<Display>(cfg);
+            display = std::make_unique<Display>(opts);
+            nav.initialize(opts, *display);
             if (!lights.empty())
                 display->renderer.setPointLights(lights);
             if (cfg.flags & VERA_RESTIR_DI)
@@ -450,12 +495,15 @@ int main(int argc, char **argv) try {
         lastSubmit = submitted;
         double elapsed = std::chrono::duration<double>(submitted - lastTitle).count();
         if (elapsed > .4) {
-            char title[256];
+            char title[512];
             const auto &m = display->stats;
-            const char *mode = cfg.scene ? (frame.manual_camera ? "Fly" : "Route")
+            const char *mode = cfg.scene ? (frame.manual_camera   ? "Fly"
+                                            : nav.camera.authored ? nav.camera.authored->name
+                                                                  : "Route")
                                          : (frame.work == VERA_SINGLE ? "Single mesh" : "Patches");
             if (cfg.scene) {
-                const char *technique = opts.reuseDirect                  ? "Night ReSTIR DI"
+                const char *technique = display->streamed                 ? "v3 stream"
+                                        : opts.reuseDirect                ? "Night ReSTIR DI"
                                         : (cfg.flags & VERA_POINT_LIGHTS) ? "Night RIS"
                                         : (cfg.flags & VERA_DEFERRED)     ? "deferred"
                                         : (cfg.flags & VERA_PREPASS)      ? "prepass"
@@ -479,6 +527,13 @@ int main(int argc, char **argv) try {
                     sparse ? (density[0] ? density : vera::sparseGrid(cfg)) : "",
                     gi > VERA_GI_FRAGMENT && (cfg.flags & VERA_DENOISE_RT) ? " denoised" : "",
                     m.missing_pages, nav.frozen ? " | streaming paused" : "");
+                if (display->streamed) {
+                    auto state = display->renderer.sceneStatus();
+                    const auto offset = std::char_traits<char>::length(title);
+                    std::snprintf(title + offset, sizeof(title) - offset, " | %s %u/%u | pages %u/%u",
+                                  state.complete ? "groups" : "importing", state.completed_groups,
+                                  state.total_groups, state.resident_pages, state.total_pages);
+                }
             } else
                 std::snprintf(title, sizeof(title),
                               "Vera | %s | %ux%u | %.1f FPS | %s | GPU %.2f ms | path %u", mode, cfg.width,

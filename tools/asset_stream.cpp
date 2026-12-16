@@ -1,3 +1,4 @@
+#include "stage_cache.hpp"
 #include <vera/assets.hpp>
 
 #include <chrono>
@@ -27,6 +28,7 @@ static std::uint64_t reads() {
 }
 
 int main(int argc, char **argv) try {
+    if(argc>1 && (std::string(argv[1])=="prepare"||std::string(argv[1])=="inspect"||std::string(argv[1])=="export")) return vera::stage::streamTool(argc,argv);
     static constexpr const char *help =
         "usage: vera-stream pack.vera [max_districts] [--sequential] [--cold-file] [--prove-gib N]";
     if (argc < 2)

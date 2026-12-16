@@ -1,4 +1,5 @@
 #include "viewer_options.hpp"
+#include "island_route.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <initializer_list>
@@ -24,6 +25,37 @@ void reject(Args args) {
 } // namespace
 
 int main() {
+    const auto stage =
+        parse({"viewer", "--camera", "rootsCam", "--scene-cache", "local cache.vera", "--ram-mib", "2048",
+               "--vram-mib", "1024", "--scene", "island.usda", "--sparse-rt", "2x4"});
+    check(std::string_view(stage.camera) == "rootsCam" &&
+              std::string_view(stage.sceneCache) == "local cache.vera" &&
+              stage.config.ram_bytes == (2ull << 30) && stage.config.vram_bytes == (1ull << 30) &&
+              !stage.initialPose && stage.frame.work == VERA_WORLD && stage.frame.effects == 15,
+          "authored scene and sparse options");
+    reject({"viewer", "--camera", "shotCam"});
+    reject({"viewer", "--scene-cache", "cache.vera"});
+    reject({"viewer", "--scene", "island.usd", "--camera", ""});
+    reject({"viewer", "--scene", "island.usdc", "--ram-mib", "0"});
+    reject({"viewer", "--scene", "island.usda", "--vram-mib", "-1"});
+
+    vera::island::Cameras poses{};
+    for (size_t i = 0; i < poses.size(); ++i) {
+        poses[i].eye[1] = poses[i].target[1] = float(i % 2);
+        poses[i].target[2] = -float(i + 1);
+    }
+    VeraFrame sample{};
+    for (unsigned i = 0; i < 601; ++i) {
+        vera::island::fly(poses, sample, i, 601);
+        check(sample.manual_camera && sample.eye[1] >= 0 && sample.eye[1] <= 1 && sample.target[2] == -1,
+              "flight overshot or lost direction");
+        if (i % 100 == 0)
+            check(sample.eye[1] == poses[i / 100].eye[1], "flight missed an authored eye");
+    }
+    std::array<unsigned, 7> visits{};
+    for (unsigned i = 0; i < 840; ++i)
+        ++visits.at(vera::island::cutIndex(i, 840));
+    check(std::ranges::all_of(visits, [](unsigned n) { return n == 120; }), "uneven camera cuts");
     constexpr auto scene = "bistro/exterior.vera";
     using vera::viewer::selectPresentMode;
     using vera::viewer::swapchainImageCount;

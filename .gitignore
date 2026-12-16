@@ -27,3 +27,4 @@ __pycache__/
 !/results/night/kru-rays/noise.png
 *.csv
 *.log
+*.vera.*
