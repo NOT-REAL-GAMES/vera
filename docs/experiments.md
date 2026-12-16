@@ -8,7 +8,11 @@ Vera selects five optimizations for renderer-owned Linux devices reporting NVIDI
 - **Meshlet hits** group deterministic cutouts into meshlets of up to 64 triangles. The KHR BLAS reads reordered indices for that range only. Compact hit records and opacity references follow the same permutation. After confirming a fully opaque prefix and a cutout suffix, the shuffle kernel can address candidates using the instance’s custom index plus the local primitive index. If the layout or optional allocation fails, Vera retains ordinary addressing. The original raster order and full-precision positions are unchanged. See [the current measurements](../results/night/meshlet/README.md). Set `VERA_TRACE_PROFILE=1` to log the selected optimization during startup.
 - **BLAS compaction** replaces the initial structure with a smaller representation after the first build completes. Only the eligible meshlet path selects it automatically. Set `VERA_COMPACT_NIGHT_BLAS=0` to opt out.
 
-The host Vulkan device contract and public ABI are unchanged. Host-provided devices, SER, other GPUs and other workloads keep the control path by default. Set `-DVERA_AUTO_4080=OFF` to disable automatic selection. The profile adds time and temporary memory during initial cooking. Once the frame timeline covers a build, Vera releases scratch, instance uploads, reordered indices, micromap inputs and temporary cluster buffers. No additional GPU wait is needed. The build and resident memory measurements appear separately in the [report](../results/night/meshlet/README.md).
+The host Vulkan device contract and public ABI are unchanged. Host-provided devices, SER, other GPUs and other workloads skip this night profile. Set `-DVERA_AUTO_4080=OFF` to disable automatic selection of the RTX 4080 profile. The profile adds time and temporary memory during initial cooking. Once the frame timeline covers a build, Vera releases scratch, instance uploads, reordered indices, micromap inputs and temporary cluster buffers. No additional GPU wait is needed. The build and resident memory measurements appear separately in the [report](../results/night/meshlet/README.md).
+
+## Sparse visibility on AMD integrated GPUs
+
+Default builds use [alpha gathers and near-first draw ordering](rendering-pipeline.md) for eligible sparse RT scenes on AMD integrated GPUs. The [Bistro comparison](../results/amd-bistro/README.md#close-cypress-at-the-arched-doorway) uses a Ryzen 9 7900X iGPU. Explicit experiment lists and `-DVERA_EXPERIMENTS=control` disable both changes.
 
 ## Isolate a change
 

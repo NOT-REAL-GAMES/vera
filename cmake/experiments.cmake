@@ -1,5 +1,8 @@
 # See docs/experiments.md. Explicit trials always bypass automatic selection.
 set(VERA_EXPERIMENTS "" CACHE STRING "Comma-separated renderer experiments, or control")
+if(VERA_EXPERIMENTS STREQUAL "")
+  list(APPEND vera_experiment_defs VERA_AUTO_AMD_VISIBILITY=1)
+endif()
 option(VERA_AUTO_4080 "Select the measured full-rate night profile on Linux RTX 4080" ON)
 set(vera_options alias blocked lean shuffle early zero materials metadata omm alpha prefix dict
                  remap vertex hiz barriers rough bounce moon counters timestamps clas claslocal clasmix clasfast hitsplit hitcompact hitorder hitbase hitlayout)

@@ -1,5 +1,6 @@
 #include "cull.hpp"
 #include "core.hpp"
+#include "cullOrdered.hpp"
 #if VERA_OPT_HIZ
 #include "cullHiZ.hpp"
 #include "reduceHiZ.hpp"
@@ -16,9 +17,14 @@ constexpr uint32_t groupSize = 64;
 constexpr uint32_t commandSize = sizeof(VkDrawIndexedIndirectCommand);
 static_assert(commandSize == 20);
 constexpr VkDeviceSize countSize = sizeof(uint32_t);
+constexpr uint32_t depthBins = 16; // VERA_DEPTH_BINS in cullOrdered
+constexpr VkDeviceSize histogramBytes = depthBins * countSize;
 
 struct Bounds {
-    glm::vec4 low, high;
+    glm::vec3 low;
+    uint32_t first;
+    glm::vec3 high;
+    uint32_t count;
 };
 
 struct Frustum {
@@ -26,18 +32,30 @@ struct Frustum {
     uint32_t clusters, indexCount, groupsX, compact, clusterStride, primitiveStride;
     uint32_t reserved[2];
 };
-static_assert(sizeof(Bounds) == 32 && sizeof(Frustum) == 128 && offsetof(Frustum, clusters) == 96);
+static_assert(sizeof(Bounds) == 32 && offsetof(Bounds, first) == 12 && offsetof(Bounds, count) == 28);
+static_assert(sizeof(Frustum) == 128 && offsetof(Frustum, clusters) == 96);
 
-std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices,
-                                  std::span<const uint32_t> indices) {
+std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices, std::span<const uint32_t> indices,
+                                  std::span<const assets::Material> materials) {
     require(!indices.empty() && indices.size() % 3 == 0 && indices.size() <= UINT32_MAX,
             "Culling requires a nonempty uint32 triangle list");
     std::vector<Bounds> result;
     result.reserve(1 + (indices.size() - 1) / stride);
-    for (size_t first = 0; first < indices.size(); first += stride) {
+    for (size_t first = 0; first < indices.size();) {
+        // The RT partition groups cutouts together. A mixed cluster at a
+        // boundary only affects ordering granularity, never coverage.
+        uint32_t step = stride;
+        if (!materials.empty()) {
+            require(indices[first] < vertices.size(), "Cluster references a missing vertex");
+            const auto material = vertices[indices[first]].material;
+            require(material < materials.size(), "Cluster references a missing material");
+            if (materials[material].values[assets::Material::alpha_cutoff] != 0)
+                step = 32 * 3;
+        }
+        const auto count = std::min(step, uint32_t(indices.size() - first));
         constexpr float maxCoord = std::numeric_limits<float>::max();
         glm::vec3 low(maxCoord), high(-maxCoord);
-        for (auto i : indices.subspan(first, std::min<size_t>(stride, indices.size() - first))) {
+        for (auto i : indices.subspan(first, count)) {
             require(i < vertices.size(), "Cluster references a missing vertex");
             const auto *v = vertices[i].position;
             const glm::vec3 point(v[0], v[1], v[2]);
@@ -46,7 +64,8 @@ std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices,
             low = glm::min(low, point);
             high = glm::max(high, point);
         }
-        result.push_back({{low, 0}, {high, 0}});
+        result.push_back({low, uint32_t(first), high, count});
+        first += count;
     }
     return result;
 }
@@ -117,7 +136,7 @@ void barrier(VkCommandBuffer cmd, VkBuffer buffer, VkPipelineStageFlags2 srcStag
 
 struct Culler::Impl {
     uint32_t count{}, indexCount{}, maxDraws{}, groupsX{}, groupsY{}, primitiveStride{};
-    bool compact = false;
+    bool compact = false, ordered = false;
     Storage bounds, commands[slots];
     VkDeviceSize commandBytes{}, total{};
     SetLayout setLayout;
@@ -136,38 +155,55 @@ struct Culler::Impl {
 
 Culler::Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint32_t> spirv,
                std::span<const assets::Vertex> vertices, std::span<const uint32_t> indices,
-               bool useIndirectCount, bool primitiveBase, [[maybe_unused]] VkExtent2D depthExtent)
+               bool useIndirectCount, bool primitiveBase, [[maybe_unused]] VkExtent2D depthExtent,
+               std::span<const assets::Material> materials)
     : impl_(std::make_unique<Impl>()) {
     require(physical && device && !spirv.empty(), "Invalid culling configuration");
     auto &p = *impl_;
-    const auto boxes = clusterBounds(vertices, indices);
-    p.count = static_cast<uint32_t>(boxes.size());
-    p.indexCount = static_cast<uint32_t>(indices.size());
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     const auto &limits = props.limits;
     p.maxDraws = limits.maxDrawIndirectCount;
+    p.ordered = useIndirectCount && primitiveBase && !materials.empty();
+    auto boxes =
+        clusterBounds(vertices, indices, p.ordered ? materials : std::span<const assets::Material>{});
+    if (p.ordered &&
+        (boxes.size() > p.maxDraws || boxes.size() * sizeof(Bounds) > limits.maxStorageBufferRange ||
+         countSize + boxes.size() * (commandSize + countSize) + histogramBytes >
+             limits.maxStorageBufferRange)) {
+        p.ordered = false;
+        boxes = clusterBounds(vertices, indices, {});
+    }
+    p.count = static_cast<uint32_t>(boxes.size());
+    p.indexCount = static_cast<uint32_t>(indices.size());
     p.compact = useIndirectCount && p.count <= p.maxDraws;
     p.primitiveStride = primitiveBase ? trianglesPerCluster : 0u;
     const uint32_t groups = (p.count + groupSize - 1) / groupSize;
     p.groupsX = std::min(groups, limits.maxComputeWorkGroupCount[0]);
     p.groupsY = 1 + (groups - 1) / p.groupsX;
     p.commandBytes = countSize + VkDeviceSize(p.count) * commandSize;
+    // Keep the public readback layout. The histogram and one bin/rank word
+    // per cluster live after the commands and are private to this frame slot.
+    auto bufferBytes = p.commandBytes;
+    if (p.ordered) {
+        bufferBytes += histogramBytes + countSize * p.count;
+        spirv = spv::cullOrdered;
+    }
     const VkDeviceSize boundsBytes = boxes.size() * sizeof(Bounds);
     require(p.groupsY <= limits.maxComputeWorkGroupCount[1] &&
-                std::max(boundsBytes, p.commandBytes) <= limits.maxStorageBufferRange,
+                std::max(boundsBytes, bufferBytes) <= limits.maxStorageBufferRange,
             "Culling buffers exceed device limits");
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(physical, &mem);
     p.bounds.make(device, mem, boundsBytes, boxes.data());
     p.total = p.bounds.bytes;
     for (auto &slot : p.commands) {
-        slot.make(device, mem, p.commandBytes);
+        slot.make(device, mem, bufferBytes);
         p.total += slot.bytes;
     }
 
 #if VERA_OPT_HIZ
-    if (p.compact && primitiveBase && depthExtent.width && depthExtent.height) {
+    if (!p.ordered && p.compact && primitiveBase && depthExtent.width && depthExtent.height) {
         const auto tiles = [&](uint32_t side) {
             return VkDeviceSize((depthExtent.width + side - 1) / side) *
                    ((depthExtent.height + side - 1) / side);
@@ -211,7 +247,7 @@ Culler::Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint3
     VK(vkAllocateDescriptorSets(device, &setInfo, p.sets));
     for (uint32_t slot = 0; slot < slots; ++slot) {
         VkDescriptorBufferInfo buffers[3] = {{p.bounds.buffer, 0, boundsBytes},
-                                             {p.commands[slot].buffer, 0, p.commandBytes}};
+                                             {p.commands[slot].buffer, 0, bufferBytes}};
         if (p.pyramid)
             buffers[2] = {p.pyramid->levels[slot].buffer, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet writes[3]{};
@@ -298,7 +334,10 @@ void Culler::dispatch(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, b
     const auto &p = *impl_;
     const VkBuffer out = p.commands[slot].buffer;
     if (p.compact) {
-        vkCmdFillBuffer(cmd, out, 0, countSize, 0);
+        if (p.ordered)
+            vkCmdFillBuffer(cmd, out, p.commandBytes, histogramBytes, 0);
+        else
+            vkCmdFillBuffer(cmd, out, 0, countSize, 0);
         barrier(cmd, out, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -320,6 +359,13 @@ void Culler::dispatch(VkCommandBuffer cmd, const glm::mat4 &vp, uint32_t slot, b
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.sets[slot], 0, nullptr);
     vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
     vkCmdDispatch(cmd, p.groupsX, p.groupsY, 1);
+    if (p.ordered) {
+        barrier(cmd, out, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        constants.compact = 2; // scatter the ranked clusters into the original command layout
+        vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+        vkCmdDispatch(cmd, p.groupsX, p.groupsY, 1);
+    }
     // A completely culled frame can leave the compact count at the fill value.
     barrier(cmd, out, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,

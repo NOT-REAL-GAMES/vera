@@ -2,7 +2,7 @@
 
 The test machine reported AMD Ryzen 9 7900X, RADV RAPHAEL_MENDOCINO, driver 109051907. These measurements cover that iGPU only. The 7900X3D and Steam Deck remain untested with this build.
 
-All runs used resident deferred daylight, compact draws, all four ray effects and jittered KRU Performance at 427 × 267 → 1280 × 800. FPS measures offscreen wall throughput. P99 uses completion intervals after warmup. The deadline is 16.67 ms.
+Unless otherwise specified, runs used resident deferred daylight, compact draws, all four ray effects and jittered KRU Performance at 427 × 267 → 1280 × 800. FPS measures offscreen wall throughput. P99 uses completion intervals after warmup. The deadline is 16.67 ms.
 
 | View | Ray sampling | Warmup | Timed frames | FPS | P99 (ms) | Within budget |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -73,4 +73,28 @@ Run from `build/`, choosing the appropriate GPU index. For fixed sampling, repla
   --temporal 4 --scale 100 --jitter --sparse-rt 2x4 --budget 16.67 \
   --eye -0.000995 2.001956 5.831474 --target -8.581111 2.698304 0.742593 \
   --warmup 24 --frames 120 --csv alley.csv
+```
+
+## Close cypress at the arched doorway
+
+The close-up approximates the Steam Deck photo. Measurements below are from the Ryzen 9 7900X iGPU with RADV. Each row compares `e1b5ece` against the default build with alpha gathers and near-first draw ordering. Each run used 24 warmup frames and 120 measured frames. Visibility is the median GPU time for the primary visibility pass. FPS and P99 cover the entire offscreen frame.
+
+| View and output | Visibility before → after | FPS before → after | P99 before → after |
+| --- | ---: | ---: | ---: |
+| Cypress, 960 × 600 Native AA | 180.83 → 26.23 ms | 5.0 → 19.3 | 224.48 → 57.20 ms |
+| Café, 960 × 600 Native AA | 5.12 → 3.88 ms | 46.4 → 49.4 | 23.60 → 20.60 ms |
+| Alley, 960 × 600 Native AA | 8.68 → 5.07 ms | 45.2 → 54.7 | 25.57 → 18.72 ms |
+| Cypress, 1280 × 800 Performance | 36.88 → 8.40 ms | 21.7 → 56.6 | 52.33 → 19.18 ms |
+
+The adaptive controller reached the 8 × 8 sampling floor in both builds for every timed frame. All four ray effects stayed enabled. No pages were missing and no uploads failed. All four views still missed the 16.67 ms deadline on this iGPU. Ordering added 0.92 MiB to reported scene residency. At 960 × 600, a 1718 MiB scene cap retained the alpha gather with ordinary culling, while 1719 MiB allowed ordering.
+
+Separate Native AA captures moved the cypress and alley cameras 0.35 m along +Z over 32 frames after 12 warmup frames. An instrumented benchmark copied D32 depth alongside RGBA8 output. Depth matched bit for bit across 36,864,000 pixel samples. Mean absolute RGB differences on the 0–255 scale were 0.000049 for the cypress and 0.001175 for the alley. Respectively 18 and 464 pixel samples differed by more than eight levels in any channel.
+
+Run from `build/` with the appropriate GPU index. For KRU Performance use `--width 1280 --height 800 --temporal 1 --scale 33`. For the café substitute `--eye -12 3.7 5 --target -2.2 3.5 -1.3`. The alley uses the camera in the previous section.
+
+```sh
+./vera-bench --gpu 1 --scene bistro/exterior.vera --width 960 --height 600 \
+  --temporal 4 --scale 100 --jitter --sparse-rt 2x4 --budget 16.67 \
+  --eye -15.78757 3.74745 -10.92935 --target -24.9039 4.27057 -15.00597 \
+  --warmup 24 --frames 120 --csv cypress.csv
 ```

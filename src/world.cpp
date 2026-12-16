@@ -34,6 +34,8 @@
 #include "vsFull.hpp"
 #include "vsVisibility.hpp"
 #include "fsVisibility.hpp"
+#include "vsCutoutVisibility.hpp"
+#include "fsCutoutVisibility.hpp"
 #if VERA_OPT_ALPHA
 #include "fsFilteredVisibility.hpp"
 #endif
@@ -97,6 +99,14 @@ using glm::vec4;
 constexpr VkImageLayout sample = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 constexpr VkImageLayout colorAttachment = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout depthAttachment = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+bool useSparseVisibility([[maybe_unused]] const Context &ctx, [[maybe_unused]] bool sparseRT) {
+#if VERA_AUTO_AMD_VISIBILITY
+    return sparseRT && ctx.props.vendorID == 0x1002 &&
+           ctx.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+#else
+    return false;
+#endif
+}
 constexpr auto stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 constexpr VkExtent2D probeSize{128, 128};
 constexpr VkExtent2D shadowSize{2048, 2048};
@@ -237,12 +247,30 @@ struct Batch {
                                           ib.buffer, uint32_t(indices.size()), &s, indices,
                                           c.opacityMicromap && cache && simple && coherent,
                                           c.nightProfile && cache && simple && coherent);
-        if (!skipCulling && (c.enabled & VERA_CAP_MULTIDRAW))
-            cull = std::make_unique<Culler>(c.physical, c.device, spv::cullCS, s.vertices, indices,
-                                            compact && (c.enabled & VERA_CAP_INDIRECT_COUNT), primitiveBase,
-                                            cache && coherent && simple ? depthExtent : VkExtent2D{});
+        const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW);
+        const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
+        const bool orderCutouts = culling && indirectCount && useSparseVisibility(c, sparseRT) &&
+                                  std::ranges::any_of(s.materials, [](const auto &mat) {
+                                      return mat.values[assets::Material::alpha_cutoff] != 0;
+                                  });
+        auto makeCuller = [&](std::span<const assets::Material> materials) {
+            return std::make_unique<Culler>(
+                c.physical, c.device, spv::cullCS, s.vertices, indices, indirectCount, primitiveBase,
+                cache && coherent && simple ? depthExtent : VkExtent2D{}, materials);
+        };
+        if (culling && !orderCutouts)
+            cull = makeCuller({});
         if (cache && simple)
             createCache(c, indices, *cache, cacheBudget, coherent, geometricNormals);
+        if (orderCutouts && compactHits) {
+            // Sparse RT requires the hit cache and ray guide. Keep those if
+            // the extra per-cluster scratch would exceed the residency cap.
+            cull = makeCuller(s.materials);
+            if (bytes() + hitRecords->size + (*cache)->bytes > cacheBudget) {
+                cull.reset();
+                cull = makeCuller({});
+            }
+        }
 #if VERA_OPT_VERTEX
         if (compactHits) {
             VkFormatProperties props{};
@@ -528,6 +556,16 @@ struct World::Impl {
             budget.vram = cfg.vram_bytes;
         budget.max_buffer_bytes = c.props.limits.maxStorageBufferRange;
         budget.resident = cfg.flags & VERA_RESIDENT;
+        // Reserve the guide before choosing how much scratch to spend on visibility.
+        // All HDR variants need a valid descriptor, even when the shader skips writes.
+        auto guideExtent = (cfg.flags & VERA_DENOISE_RT) ? input : VkExtent2D{1, 1};
+        if (cfg.flags & VERA_SPARSE_RT) {
+            const auto sparseExtent = sampling.active().extent;
+            // Alternate image halves so no trace reads its own dispatch.
+            guideExtent = {sparseExtent.width, 2 * sparseExtent.height};
+        }
+        if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT))
+            guideBytes = uint64_t(guideExtent.width) * guideExtent.height * 16;
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
         coarse = active =
             batch(stream->coarse(), {}, std::max<uint64_t>(4, stream->coarse()->texels.size() * 4));
@@ -540,19 +578,9 @@ struct World::Impl {
         if (cfg.flags & VERA_DENOISE_RT)
             require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
         if (coarse->compactHits && cfg.temporal) {
-            // HDR variants share a layout. Keep a valid one-texel descriptor
-            // even when the lighting shader skips writing the guide.
-            auto size = (cfg.flags & VERA_DENOISE_RT) ? input : VkExtent2D{1, 1};
-            if (cfg.flags & VERA_SPARSE_RT) {
-                const auto sparseExtent = sampling.active().extent;
-                // Alternate the two halves of the image so no trace reads its own dispatch.
-                size = {sparseExtent.width, 2 * sparseExtent.height};
-            }
-            if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT)) {
-                guideBytes = uint64_t(size.width) * size.height * 16;
+            if (guideBytes)
                 require(sceneBytes() <= budget.vram, "ray guide exceeds the scene budget");
-            }
-            rayGuide.init(c, size, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+            rayGuide.init(c, guideExtent, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
         }
         if (coarse->compactHits && (cfg.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST)))
             setupReservoirs();
@@ -648,15 +676,16 @@ struct World::Impl {
             loading.wait();
     }
     Ptr batch(std::shared_ptr<const assets::Scene> s, std::unique_ptr<Buffer> storage, uint64_t limit) {
+        const bool sparseRT = config.flags & VERA_SPARSE_RT;
+        const auto reserved = useSparseVisibility(ctx, sparseRT) ? std::min(budget.vram, guideBytes) : 0;
         return std::make_shared<Batch>(
             ctx, std::move(s), rt, config.flags & VERA_NO_CULL, config.flags & VERA_COMPACT,
             config.flags & VERA_DEFERRED, std::move(storage), limit,
             rt && budget.resident && (config.flags & VERA_DAYLIGHT) && (config.flags & VERA_DEFERRED)
                 ? &texArray
                 : nullptr,
-            budget.vram, wantsCoherentRT(ctx, config),
-            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input,
-            config.flags & VERA_SPARSE_RT);
+            budget.vram - reserved, wantsCoherentRT(ctx, config),
+            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input, sparseRT);
     }
     void setupReservoirs() {
         // One 32-byte PackedGI record per pixel or 2x2 quad in each of two histories.
@@ -899,12 +928,16 @@ struct World::Impl {
                 vis.pVertexAttributeDescriptions = packedAttrs;
             }
 #endif
-            std::span<const uint32_t> coverage = spv::fsVisibility;
+            std::span<const uint32_t> vertex = spv::vsVisibility, coverage = spv::fsVisibility;
 #if VERA_OPT_ALPHA
             if (ctx.nightProfile && coarse->compactHits && ctx.props.limits.subTexelPrecisionBits >= 8)
                 coverage = spv::fsFilteredVisibility;
 #endif
-            graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {spv::vsVisibility, "vsVisibility"},
+            if (useSparseVisibility(ctx, config.flags & VERA_SPARSE_RT) && coarse->compactHits) {
+                vertex = spv::vsCutoutVisibility;
+                coverage = spv::fsCutoutVisibility;
+            }
+            graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {vertex, "vsVisibility"},
                      {coverage, "fsVisibility"}, false, &vis);
         } else
             graphics(ctx, opaque, layout, targetFormat, {spv::vsMain, "vsMain"},

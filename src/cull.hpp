@@ -17,9 +17,12 @@ class Culler {
     static constexpr uint32_t slots = 3;
     // With primitiveBase, firstInstance encodes firstIndex / 3 so fragments
     // can recover a scene-global triangle ID. Requires drawIndirectFirstInstance.
+    // Passing materials requests smaller cutout groups and near-first ordering
+    // for compact visibility draws. Source triangle indices stay unchanged.
     Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint32_t> spirv,
            std::span<const assets::Vertex> vertices, std::span<const uint32_t> indices,
-           bool useIndirectCount = false, bool primitiveBase = false, VkExtent2D depthExtent = {});
+           bool useIndirectCount = false, bool primitiveBase = false, VkExtent2D depthExtent = {},
+           std::span<const assets::Material> materials = {});
     ~Culler();
     Culler(const Culler &) = delete;
     Culler &operator=(const Culler &) = delete;

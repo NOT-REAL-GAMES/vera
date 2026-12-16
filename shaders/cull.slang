@@ -1,6 +1,6 @@
 // Test the most positive corner against each inward-facing frustum plane.
 // Keep clusters that straddle any edge, including Vulkan's z = 0 near plane.
-struct Bounds { float4 low; float4 high; };
+struct Bounds { float3 low; uint first; float3 high; uint count; };
 struct Frustum {
     float4 planes[6];
     uint clusterCount;
@@ -75,12 +75,41 @@ bool drawBin(Bounds box) {
 }
 #endif
 
+#ifdef VERA_DEPTH_BINS
+// A histogram and one packed rank per cluster follow the maximum command range.
+uint histogramStart() { return 1 + 5 * pc.clusterCount; }
+uint rankWord(uint cluster) { return histogramStart() + VERA_DEPTH_BINS + cluster; }
+
+void scatter(uint cluster) {
+    uint key = indirect[rankWord(cluster)];
+    uint bin = key >> 28, index = key & 0x0fffffffu;
+    uint total = 0;
+    [unroll] for (uint i = 0; i < VERA_DEPTH_BINS; ++i) {
+        uint size = indirect[histogramStart()+i];
+        if (i < bin) index += size;
+        total += size;
+    }
+    if (cluster == 0) indirect[0] = total;
+    if (key == 0xffffffffu) return;
+    Bounds box = bounds[cluster];
+    uint offset = 1 + 5 * index;
+    indirect[offset + 0] = box.count;
+    indirect[offset + 1] = 1;
+    indirect[offset + 2] = box.first;
+    indirect[offset + 3] = 0;
+    indirect[offset + 4] = box.first / 3u;
+}
+#endif
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint cluster = (group.y * pc.groupsX + group.x) * 64u + lane;
     if (cluster >= pc.clusterCount) return;
+#ifdef VERA_DEPTH_BINS
+    if (pc.compact == 2) { scatter(cluster); return; }
+#endif
 
     Bounds box = bounds[cluster];
     bool visible = true;
@@ -96,6 +125,19 @@ void cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #ifdef VERA_HIZ_LAYOUT
     if (visible) visible = drawBin(box);
 #endif
+#ifdef VERA_DEPTH_BINS
+    uint key = 0xffffffffu;
+    if (visible) {
+        // View depth of the AABB center. Resolve the first 1.5 m in eighths
+        // of a metre, then reserve wider bins for the rest of the scene.
+        float w = dot(pc.planes[4]+pc.planes[5],float4((box.low+box.high)*.5,1));
+        uint bin = uint(clamp(w*8,0.,12.)) + uint(w>=2) + uint(w>=4) + uint(w>=8);
+        uint rank;
+        InterlockedAdd(indirect[histogramStart()+bin], 1, rank);
+        key = (bin << 28) | rank;
+    }
+    indirect[rankWord(cluster)] = key;
+#else
     uint index = cluster;
     if (pc.compact != 0)
     {
@@ -113,4 +155,5 @@ void cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     indirect[offset + 3] = 0;
     // Use the source cluster, since the compact append order is arbitrary.
     indirect[offset + 4] = cluster * pc.primitiveStride;
+#endif
 }

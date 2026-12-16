@@ -38,6 +38,8 @@ To keep native resolution and aim for 60 FPS through expensive views, give the G
 
 The title shows `RT f sparse auto` and the percentage of input pixels scheduled for ray sampling. Vera adjusts the ray grid from the selected density down to one site per 8×8 block. All four effects stay on. Reflections and thin shadows can soften. If the GPU is still over budget at the lowest density, frame rate will fall. Omit `--budget` for a fixed grid. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare the two modes.
 
+On AMD integrated GPUs the default build automatically uses [faster foliage visibility](../results/amd-bistro/README.md#close-cypress-at-the-arched-doorway) with `--sparse-rt`. Both fixed and adaptive grids use it. Existing Bistro packs work without conversion.
+
 Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It cannot be combined with night lighting, point lights, RT overrides or the separate ray denoiser.
 
 ## Presentation and V-Sync
