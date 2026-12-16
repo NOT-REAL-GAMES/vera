@@ -4,10 +4,13 @@ struct Bounds { float3 low; uint first; float3 high; uint count; };
 struct Frustum {
     float4 planes[6];
     uint clusterCount;
-    uint indexCount;
+    // Clusters below this index hold only solid triangles. They append to
+    // the front of the command range and the others start at this slot, so
+    // each class can be drawn with its own pipeline.
+    uint solidCount;
     uint groupsX;
     uint compact;
-    uint clusterStride;
+    uint reserved;
     uint primitiveStride;
 #ifdef VERA_HIZ_LAYOUT
     uint2 pixels; // high bit of X is the second phase
@@ -15,9 +18,11 @@ struct Frustum {
 };
 [[vk::push_constant]] ConstantBuffer<Frustum> pc;
 [[vk::binding(0, 0)]] StructuredBuffer<Bounds> bounds;
-// Word zero is the compact count. Subsequent words are tightly packed
-// VkDrawIndexedIndirectCommand records (20 bytes, no vec4 tail padding).
+// Word zero is the compact count of the solid class. Subsequent words are
+// tightly packed VkDrawIndexedIndirectCommand records (20 bytes, no vec4 tail
+// padding). The compact count of the remaining class follows the last record.
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> indirect;
+uint maskedCountWord() { return 1 + 5 * pc.clusterCount; }
 
 #ifdef VERA_HIZ_LAYOUT
 [[vk::binding(2, 0)]] StructuredBuffer<float> pyramid;
@@ -76,21 +81,28 @@ bool drawBin(Bounds box) {
 #endif
 
 #ifdef VERA_DEPTH_BINS
-// A histogram and one packed rank per cluster follow the maximum command range.
-uint histogramStart() { return 1 + 5 * pc.clusterCount; }
-uint rankWord(uint cluster) { return histogramStart() + VERA_DEPTH_BINS + cluster; }
+// Two histograms and one packed rank per cluster follow the second count.
+// The solid class uses the first VERA_DEPTH_BINS bins.
+uint histogramStart() { return maskedCountWord() + 1; }
+uint rankWord(uint cluster) { return histogramStart() + 2 * VERA_DEPTH_BINS + cluster; }
 
 void scatter(uint cluster) {
     uint key = indirect[rankWord(cluster)];
-    uint bin = key >> 28, index = key & 0x0fffffffu;
-    uint total = 0;
-    [unroll] for (uint i = 0; i < VERA_DEPTH_BINS; ++i) {
+    uint bin = key >> 27, index = key & 0x07ffffffu;
+    bool masked = bin >= VERA_DEPTH_BINS;
+    uint2 total = 0;
+    [unroll] for (uint i = 0; i < 2 * VERA_DEPTH_BINS; ++i) {
         uint size = indirect[histogramStart()+i];
-        if (i < bin) index += size;
-        total += size;
+        bool other = i >= VERA_DEPTH_BINS;
+        if (i < bin && other == masked) index += size;
+        total[uint(other)] += size;
     }
-    if (cluster == 0) indirect[0] = total;
+    if (cluster == 0) {
+        indirect[0] = total.x;
+        indirect[maskedCountWord()] = total.y;
+    }
     if (key == 0xffffffffu) return;
+    if (masked) index += pc.solidCount;
     Bounds box = bounds[cluster];
     uint offset = 1 + 5 * index;
     indirect[offset + 0] = box.count;
@@ -132,9 +144,10 @@ void cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         // of a metre, then reserve wider bins for the rest of the scene.
         float w = dot(pc.planes[4]+pc.planes[5],float4((box.low+box.high)*.5,1));
         uint bin = uint(clamp(w*8,0.,12.)) + uint(w>=2) + uint(w>=4) + uint(w>=8);
+        if (cluster >= pc.solidCount) bin += VERA_DEPTH_BINS;
         uint rank;
         InterlockedAdd(indirect[histogramStart()+bin], 1, rank);
-        key = (bin << 28) | rank;
+        key = (bin << 27) | rank;
     }
     indirect[rankWord(cluster)] = key;
 #else
@@ -142,18 +155,22 @@ void cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (pc.compact != 0)
     {
         if (!visible) return;
-        InterlockedAdd(indirect[0], 1, index);
+        if (cluster >= pc.solidCount) {
+            InterlockedAdd(indirect[maskedCountWord()], 1, index);
+            index += pc.solidCount;
+        } else
+            InterlockedAdd(indirect[0], 1, index);
     }
     else if (cluster == 0)
         indirect[0] = 0;
 
     uint offset = 1 + 5 * index;
-    uint first = cluster * pc.clusterStride;
-    indirect[offset + 0] = min(pc.clusterStride, pc.indexCount - first);
+    indirect[offset + 0] = box.count;
     indirect[offset + 1] = uint(visible);
-    indirect[offset + 2] = first;
+    indirect[offset + 2] = box.first;
     indirect[offset + 3] = 0;
-    // Use the source cluster, since the compact append order is arbitrary.
-    indirect[offset + 4] = cluster * pc.primitiveStride;
+    // Use the source triangle, since clusters are grouped by class and the
+    // compact append order is arbitrary.
+    indirect[offset + 4] = pc.primitiveStride != 0 ? box.first / 3u : 0u;
 #endif
 }

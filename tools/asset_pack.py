@@ -41,6 +41,12 @@ def normal(a, b, c):
     return tuple(v / (math.hypot(*n) or 1) for v in n)
 
 
+def _all_opaque(pixels):
+    """True when every RGBA8 texel has an alpha of 255."""
+    alpha = bytes(memoryview(pixels).cast('B')[3::4])
+    return alpha.count(255) == len(alpha)
+
+
 class Mesh:
     def __init__(self):
         self.origin = 0
@@ -55,6 +61,15 @@ class Mesh:
             w,h,pixels = image
             if len(pixels) != 4*w*h:
                 raise ValueError('Invalid texture')
+        # Cutoff 0 tells the renderer that no sample can be rejected. Settle
+        # that here, where every texel is at hand. At load time the renderer
+        # inspects only a bounded number of texels, and a material it cannot
+        # prove solid pays for an alpha test on every fragment and ray hit.
+        cutoff, opacity = values[67], values[53]
+        if cutoff != 0 and opacity >= (cutoff if cutoff >= 0 else 1) and \
+                (not image or _all_opaque(pixels)):
+            values[67] = 0.0
+        if image:
             values[68:71] = len(self.texels)//4,w,h
             self.texels += pixels
             # Aligned atlas offsets remain exactly representable as float32.

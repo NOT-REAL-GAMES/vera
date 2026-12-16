@@ -12,7 +12,7 @@ constexpr auto stride = vera::Culler::trianglesPerCluster * 3u;
 
 struct Box {
     glm::vec3 low, high;
-    uint32_t first, count;
+    uint32_t first, count, material = 0;
     // The shader uses the support corner of each plane. Independently test
     // all eight corners in Vulkan clip coordinates, including z in [0,w].
     bool visible(const glm::mat4 &vp) const {
@@ -36,10 +36,11 @@ struct Batch {
     std::vector<vera::assets::Vertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<vera::assets::Material> materials;
-    explicit Batch(bool ordered = false) {
+    // 'mixed' alternates two materials between full-size clusters.
+    explicit Batch(bool ordered = false, bool mixed = false) {
         const glm::vec3 half(.1f);
         auto box = [&](glm::vec3 center, uint32_t count = stride, uint32_t material = 0) {
-            const Box b{center - half, center + half, uint32_t(indices.size()), count};
+            const Box b{center - half, center + half, uint32_t(indices.size()), count, material};
             boxes.push_back(b);
             auto first = static_cast<uint32_t>(vertices.size());
             vertices.push_back({{b.low.x, b.low.y, b.low.z}, {}, {}, material});
@@ -66,23 +67,29 @@ struct Batch {
         // Cross a dispatch boundary and exercise all planes under translation.
         for (int x = -4; x <= 4; ++x)
             for (int y = -4; y <= 4; ++y)
-                box({.4f * x, .4f * y, .5f});
+                box({.4f * x, .4f * y, .5f}, stride, mixed && ((x + 2 * y) % 3 == 0));
         box({0, 0, -.2f});
         box({0, 0, 0});
         box({0, 0, 1});
-        box({0, 0, 1.5f});
+        box({0, 0, 1.5f}, stride, mixed);
         box({1, 0, .5f});
         box({0, 0, .5f}, 3); // partial last cluster
     }
 };
 
+// With solid flags, material zero forms the solid part and the commands of
+// every other cluster must land in the masked part.
 void run(TestContext &ctx, const std::vector<uint32_t> &code, const Batch &batch, bool compact,
-         bool primitiveBase) {
+         bool primitiveBase, std::vector<uint8_t> solid = {}) {
     vera::Culler pass(ctx.gpu, *ctx.device, code, batch.vertices, batch.indices, compact, primitiveBase, {},
-                      batch.materials);
+                      batch.materials, solid);
     const auto clusters = pass.clusters();
     expect(clusters == batch.boxes.size() && pass.compact() == compact, "bad cluster configuration");
-    auto bytes = sizeof(uint32_t) + clusters * sizeof(VkDrawIndexedIndirectCommand);
+    const bool split = !solid.empty();
+    const auto isSolid = [&](const Box &b) { return b.material < solid.size() && solid[b.material]; };
+    const auto solidClusters = uint32_t(std::ranges::count_if(batch.boxes, isSolid));
+    expect(pass.split() == split && pass.solidClusters() == solidClusters, "bad solid cluster count");
+    auto bytes = (split ? 2 : 1) * sizeof(uint32_t) + clusters * sizeof(VkDrawIndexedIndirectCommand);
     vk::UniqueDeviceMemory memory;
     auto results = ctx.device->createBufferUnique({{}, bytes, vk::BufferUsageFlagBits::eTransferDst});
     memory =
@@ -115,30 +122,42 @@ void run(TestContext &ctx, const std::vector<uint32_t> &code, const Batch &batch
         submit.setCommandBuffers(cmd);
         ctx.queue.submit(submit);
         ctx.queue.waitIdle();
-        const uint32_t n = compact ? data[0] : clusters;
-        expect(n <= clusters, "append overflow");
         if (!compact)
             expect(data[0] == 0, "unexpected count");
         std::vector<bool> actual(clusters);
-        float lastDepth = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            VkDrawIndexedIndirectCommand draw;
-            std::memcpy(&draw, data + 1 + 5 * i, sizeof(draw));
-            auto box = std::ranges::lower_bound(batch.boxes, draw.firstIndex, {}, &Box::first);
-            expect(box != batch.boxes.end() && box->first == draw.firstIndex, "bad cluster offset");
-            const auto key = size_t(box - batch.boxes.begin());
-            expect(!actual[key] && (compact || key == i), "duplicate or reordered command");
-            expect(draw.instanceCount <= 1 && (!compact || draw.instanceCount == 1),
-                   "incorrect instance count");
-            expect(draw.vertexOffset == 0, "bad vertex offset");
-            expect(draw.firstInstance == (primitiveBase ? draw.firstIndex / 3u : 0u), "bad primitive base");
-            expect(draw.indexCount == box->count, "bad index count");
-            if (!batch.materials.empty()) {
-                const float depth = -box->high.z;
-                expect(depth >= lastDepth, "clusters not in front-to-back order");
-                lastDepth = depth;
+        // The first part holds every cluster unless the pass separates classes.
+        const uint32_t front = split ? solidClusters : clusters;
+        for (const bool masked : {false, true}) {
+            if (masked && !split)
+                break;
+            const uint32_t start = masked ? front : 0, capacity = masked ? clusters - front : front;
+            const uint32_t n = !compact ? capacity : masked ? data[1 + 5 * clusters] : data[0];
+            expect(n <= capacity, "append overflow");
+            float lastDepth = 0;
+            size_t lastKey = 0;
+            for (uint32_t i = start; i < start + n; ++i) {
+                VkDrawIndexedIndirectCommand draw;
+                std::memcpy(&draw, data + 1 + 5 * i, sizeof(draw));
+                auto box = std::ranges::lower_bound(batch.boxes, draw.firstIndex, {}, &Box::first);
+                expect(box != batch.boxes.end() && box->first == draw.firstIndex, "bad cluster offset");
+                const auto key = size_t(box - batch.boxes.begin());
+                expect(!split || isSolid(*box) != masked, "command in the wrong part");
+                expect(!actual[key] && (compact || split || key == i), "duplicate or reordered command");
+                expect(compact || i == start || key > lastKey, "fixed commands left their source order");
+                lastKey = key;
+                expect(draw.instanceCount <= 1 && (!compact || draw.instanceCount == 1),
+                       "incorrect instance count");
+                expect(draw.vertexOffset == 0, "bad vertex offset");
+                expect(draw.firstInstance == (primitiveBase ? draw.firstIndex / 3u : 0u),
+                       "bad primitive base");
+                expect(draw.indexCount == box->count, "bad index count");
+                if (!batch.materials.empty()) {
+                    const float depth = -box->high.z;
+                    expect(depth >= lastDepth, "clusters not in front-to-back order");
+                    lastDepth = depth;
+                }
+                actual[key] = draw.instanceCount != 0;
             }
-            actual[key] = draw.instanceCount != 0;
         }
         for (uint32_t i = 0; i < clusters; ++i)
             expect(actual[i] == batch.boxes[i].visible(vp), "GPU visibility differs from CPU box test");
@@ -156,6 +175,17 @@ int main(int argc, char **argv) try {
         for (bool compact : {false, true})
             run(ctx, code, batch, compact, primitiveBase);
     run(ctx, code, Batch(true), true, true);
+    // Separate solid and masked parts, ordered and unordered, including the
+    // cases where one part is empty.
+    run(ctx, code, Batch(true), true, true, {1, 0});
+    run(ctx, code, Batch(true), true, true, {0, 1});
+    const Batch mixed(false, true);
+    for (bool primitiveBase : {false, true})
+        for (bool compact : {false, true}) {
+            run(ctx, code, mixed, compact, primitiveBase, {1, 0});
+            run(ctx, code, mixed, compact, primitiveBase, {1, 1});
+            run(ctx, code, mixed, compact, primitiveBase, {0, 0, 1});
+        }
     bool caught = false;
     try {
         batch.indices[0] = UINT32_MAX;

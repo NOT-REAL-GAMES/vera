@@ -95,7 +95,9 @@ AtlasClusters::AtlasClusters(const assets::Scene &scene, std::span<const std::ui
     build(build, 0, leaves, span);
 }
 
-template <class Classify> void AtlasClusters::traverse(VkCommandBuffer cmd, const Classify &classify) const {
+template <class Classify>
+void AtlasClusters::traverse(VkCommandBuffer cmd, const Classify &classify, std::uint32_t begin,
+                             std::uint32_t end) const {
     std::uint32_t start = 0, total = 0;
     for (std::size_t i = 0; i < nodes_.size();) {
         const auto &node = nodes_[i++];
@@ -105,14 +107,19 @@ template <class Classify> void AtlasClusters::traverse(VkCommandBuffer cmd, cons
         i = node.next;
         if (action == Action::Skip)
             continue;
+        // Both limits are multiples of three, so a clipped node keeps whole triangles.
+        const auto first = std::max(node.first, begin);
+        const auto last = std::min(node.first + node.count, end);
+        if (first >= last)
+            continue;
         // Merge adjacent ranges even across visible group boundaries.
-        if (total && start + total != node.first) {
+        if (total && start + total != first) {
             vkCmdDrawIndexed(cmd, total, 1, start, 0, 0);
             total = 0;
         }
         if (!total)
-            start = node.first;
-        total += node.count;
+            start = first;
+        total += last - first;
     }
     if (total)
         vkCmdDrawIndexed(cmd, total, 1, start, 0, 0);
@@ -126,7 +133,8 @@ void AtlasClusters::draw(VkCommandBuffer cmd, glm::vec3 origin, unsigned face) c
     });
 }
 
-void AtlasClusters::drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp) const {
+void AtlasClusters::drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp, std::uint32_t begin,
+                                std::uint32_t end) const {
     // Clip inequalities in Vulkan are -w <= x,y <= w and 0 <= z <= w.
     // Derive rounding tolerance before subtracting rows. In particular, the
     // far plane w-z can be tiny compared with its two input coordinates.
@@ -140,7 +148,7 @@ void AtlasClusters::drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp) const 
     const auto r = glm::transpose(vp);
     const Plane planes[] = {plane(r[3], r[0]),  plane(r[3], -r[0]),        plane(r[3], r[1]),
                             plane(r[3], -r[1]), plane(r[2], glm::vec4(0)), plane(r[3], -r[2])};
-    traverse(cmd, [&](const Node &node) {
+    const auto classify = [&](const Node &node) {
         // Work at double the center and half-extent to avoid scaling per box.
         const glm::vec4 center(node.lo + node.hi, 2.f);
         const glm::vec3 extent = node.hi - node.lo;
@@ -157,7 +165,8 @@ void AtlasClusters::drawFrustum(VkCommandBuffer cmd, const glm::mat4 &vp) const 
         // Submit fully enclosed groups in one range. Stop at 512 triangles
         // for boundary groups and let raster clipping handle the remainder.
         return inside || node.count <= indicesPerLeaf * fanout ? Action::Draw : Action::Descend;
-    });
+    };
+    traverse(cmd, classify, begin, end);
 }
 
 struct Atlas::Impl {
