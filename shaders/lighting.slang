@@ -241,6 +241,53 @@ float2 recordUV(HitRecord rec,float2 bary) {
 }
 #endif
 #endif
+#if VERA_ACTORS
+bool actorCandidateCoverage(uint prim, float2 bary, uint seed) {
+    uint3 tri = triangleOffsets(prim);
+    uint id = hitMaterialFor(prim, tri);
+    float cutoff = parameter(id,67);
+    float alpha = parameter(id,53);
+    if (cutoff == 0 && alpha >= 0 && parameter(id,13) == 0) return true;
+    uint3 region = actorTextureRegion(id);
+    if (all(region.yz > 0))
+        alpha *= textureAlpha(region,hitUVFor(prim,tri,bary),true);
+    if (cutoff >= 0) {
+        if (alpha < cutoff) return false;
+    } else if (alpha < 1 && alpha <= random(seed ^ prim)) return false;
+    float transmission = parameter(id,13);
+    if (transmission > 0 && transmission*(1.0-parameter(id,5)) > random(seed+prim+13u)) return false;
+    return true;
+}
+#if VERA_COMPACT_HITS
+uint encodeNormalOct(float3 n) {
+    float2 xy = n.xy / max(dot(abs(n),float3(1)),1e-12);
+    if (n.z < 0)
+        xy = float2((1.0-abs(xy.y))*(xy.x<0 ? -1.0 : 1.0),
+                    (1.0-abs(xy.x))*(xy.y<0 ? -1.0 : 1.0));
+    return spirv_asm { result:$$uint = OpExtInst glsl450 57 $xy };
+}
+uint actorGeometricNormalWord(uint prim) {
+    uint3 tri = triangleOffsets(prim);
+    float3 p0 = asfloat(actorVertices.Load3(tri.x));
+    float3 p1 = asfloat(actorVertices.Load3(tri.y));
+    float3 p2 = asfloat(actorVertices.Load3(tri.z));
+    float3 e = cross(p1-p0,p2-p0);
+    return dot(e,e) > 0 ? encodeNormalOct(e) : 0u;
+}
+uint hitGeometricNormalWordFor(uint prim) {
+    return actorPrimitive(prim) ? actorGeometricNormalWord(prim) : attributes[prim].normals.w;
+}
+float3 hitGeometricNormalFor(uint prim) { return unpackOct(hitGeometricNormalWordFor(prim)); }
+uint hitMaterialTagFor(uint prim) {
+    if (actorPrimitive(prim))
+        return hitMaterialFor(prim,triangleOffsets(prim));
+    return attributes[prim].prefix.w & materialMask;
+}
+bool hitPlainBaseFor(uint prim) {
+    return !actorPrimitive(prim) && (attributes[prim].prefix.w & plainBaseBit) != 0;
+}
+#endif
+#endif
 struct Hit { float distance; uint primitive; float2 bary; };
 Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uint seed) {
     RayDesc ray;
@@ -257,6 +304,13 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint prim = candidateSource(q);
 #if VERA_COMPACT_HITS
+#if VERA_ACTORS
+        if (actorPrimitive(prim)) {
+            if (!actorCandidateCoverage(prim,q.CandidateTriangleBarycentrics(),seed)) continue;
+            q.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+#endif
         if (!compactCoverage(prim,q.CandidateTriangleBarycentrics())) continue;
 #else
 #if VERA_TEXTURE_ARRAY
@@ -315,6 +369,56 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
 struct SecondaryMaterial { float4 base; float4 emission; };
 [[vk::binding(24,0)]] StructuredBuffer<SecondaryMaterial> secondaryMaterials;
 #endif
+#if VERA_ACTORS && VERA_COMPACT_HITS
+float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
+    normal = diffuse = 0;
+    if (hit.distance < 0) return sky(direction);
+    uint id;
+    float2 uv;
+    float3 n;
+    bool packedBase = false;
+    if (actorPrimitive(hit.primitive)) {
+        uint3 tri = triangleOffsets(hit.primitive);
+        uv = hitUVFor(hit.primitive,tri,hit.bary);
+        id = hitMaterialFor(hit.primitive,tri);
+        n = hitNormalFor(hit.primitive,tri,hit.bary);
+    } else {
+        HitRecord rec = attributes[hit.primitive];
+        id = rec.prefix.w & materialMask;
+        uv = recordUV(rec.prefix,hit.bary);
+        n = unpackOct(rec.normals.x)*(1-hit.bary.x-hit.bary.y) +
+            unpackOct(rec.normals.y)*hit.bary.x + unpackOct(rec.normals.z)*hit.bary.y;
+        packedBase = (rec.prefix.w & plainBaseBit) != 0;
+    }
+    n = safeNormal(n,-direction);
+    if (dot(n,direction)>0) n = -n;
+    float3 c, emission;
+#if VERA_OPT_MATERIALS && VERA_POINT_LIGHTS
+    if (!actorMaterial(id)) {
+        SecondaryMaterial m = secondaryMaterials[id];
+        float3 tex;
+        [branch] if (packedBase)
+            tex = sampleBaseArray(id,uv).rgb;
+        else
+            tex = baseTexture(id,uv).rgb;
+        c = m.base.xyz * tex;
+        emission = m.emission.xyz;
+        diffuse = c * (1-saturate(m.base.w));
+    } else
+#endif
+    {
+        c = triple(id,1)*parameter(id,0)*baseTexture(id,uv).rgb;
+        emission = triple(id,50) * parameter(id,49);
+        diffuse = c * (1-saturate(parameter(id,5)));
+    }
+    normal = n;
+#if VERA_OPT_ZERO && VERA_POINT_LIGHTS
+    if (dot(n,sunDirection()) <= 0) return emission + c*sky(n);
+#endif
+    float vis = sunVisibility(origin + direction * hit.distance);
+    return emission + c*(sky(n) + invPi*sunlight()*saturate(dot(n,sunDirection()))*vis);
+}
+#else
 float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
     normal = diffuse = 0;
     if (hit.distance < 0) return sky(direction);
@@ -377,6 +481,7 @@ float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out
     float vis = sunVisibility(origin + direction * hit.distance);
     return emission + c*(sky(n) + invPi*sunlight()*saturate(dot(n,sunDirection()))*vis);
 }
+#endif
 
 float3 shadeRay(float3 origin, float3 direction, Hit hit) {
     float3 n, diffuse;

@@ -5,26 +5,45 @@ static const uint shareRough = 1u, shareMoon = 2u;
 groupshared float4 surfaceTile[32];
 groupshared uint surfaceFlags[32];
 
-bool previousSurface(float3 p,float3 n,uint material) {
+bool previousSurface(uint2 pixel,float3 p,float3 n,uint material) {
     if (scene.reuse.x == 0) return false;
+    float3 previous;
+    float expectedDepth;
+    bool moving = false;
+#if VERA_ACTORS
+    ReceiverReprojection rr = reprojectReceiver(pixel,p);
+    if (!rr.valid || any(rr.uv<0) || any(rr.uv>=1)) return false;
+    uint2 q = uint2(rr.uv*float2(camera.controls.zw));
+    expectedDepth = rr.depth;
+    moving = rr.moving;
+#else
     float4 clip = mul(scene.previousJitteredVP,float4(p,1));
     if (clip.w<=0 || any(abs(clip.xy)>=clip.w)) return false;
     uint2 q = uint2((clip.xy/clip.w*.5+.5)*float2(camera.controls.zw));
+    expectedDepth = clip.w;
+#endif
     if (any(q>=camera.controls.zw)) return false;
     uint4 h = previousDI[q.y*camera.controls.z+q.x];
-    if (((h.z>>16)&255u)==0 || (h.y>>16)!=material || dot(normalDI(h.y),n)<.98) return false;
+    if (((h.z>>16)&255u)==0 || (h.y>>16)!=diMaterialKey(material) ||
+        dot(normalDI(h.y),n)<.98) return false;
     float depth = asfloat(h.x);
-    if (abs(depth-clip.w)>.01*clip.w) return false;
+    if (abs(depth-expectedDepth)>.01*expectedDepth) return false;
     float2 ndc = (float2(q)+.5)*(2.0/float2(camera.controls.zw))-1;
-    float3 previous = mul(scene.previousScreenToWorld,float4(ndc*depth,depth,1)).xyz;
-    return abs(dot(n,previous-p)) <= .002 + clip.w/float(camera.controls.w);
+    previous = mul(scene.previousScreenToWorld,float4(ndc*depth,depth,1)).xyz;
+    return moving || abs(dot(n,previous-p)) <= .002 + expectedDepth/float(camera.controls.w);
 }
 
 uint shareMask(uint tid,uint2 pixel,uint primitive,float3 p,float3 n,Surface s,float3 f) {
     float depth = mul(camera.viewProjection,float4(p,1)).w;
     uint flags = 0;
     if (primitive!=0xffffffffu && scene.reuse.x!=0) {
-        if ((attributes[primitive].prefix.w & cutoutBit)==0) {
+#if VERA_ACTORS
+        bool solid = actorPrimitive(primitive) ? parameter(s.materialId,67)==0
+                                               : (attributes[primitive].prefix.w & cutoutBit)==0;
+#else
+        bool solid = (attributes[primitive].prefix.w & cutoutBit)==0;
+#endif
+        if (solid) {
 #if VERA_OPT_ROUGH
             if (s.specular_roughness>=.7 && s.base_metalness==0 && all(f<=.08) && any(f>0))
                 flags |= shareRough;
@@ -47,7 +66,7 @@ uint shareMask(uint tid,uint2 pixel,uint primitive,float3 p,float3 n,Surface s,f
             abs(depth-neighbor.w)>.01*depth) return 0;
         flags &= peer;
     }
-    if (flags!=0 && !previousSurface(p,n,s.materialId)) return 0;
+    if (flags!=0 && !previousSurface(pixel,p,n,s.materialId)) return 0;
     return flags;
 }
 

@@ -44,15 +44,47 @@ struct SceneUniforms {
     column_major float4x4 previousJitteredVP;
     column_major float4x4 previousScreenToWorld;
     uint4 reuse; // x is zero on a history reset
-#if defined(VERA_TRACE_FIELD)
     // XY is this frame, ZW the preceding frame. The physical guide stride
     // (reuse.y) stays fixed even when the active ray grid changes.
     uint4 sparseExtents;
     uint4 sparseOffsets;
-#endif
+    uint4 motion; // x enables internal actor motion, yz hold projection depth coefficients
+    float4 motionJitter; // xy current jitter UV offset, zw previous frame offset
 #endif
 };
 [[vk::binding(6,0)]] ConstantBuffer<SceneUniforms> scene;
+#endif
+#if VERA_ACTORS && (VERA_RESTIR_GI || VERA_DI_MODE == 1 || defined(VERA_TRACE_FIELD))
+[[vk::binding(38,0)]] Texture2D<float4> actorMotionTexture;
+struct ReceiverReprojection {
+    float2 uv;
+    float depth;
+    bool moving;
+    bool valid;
+};
+// Previously projected location and linear clip W for a receiver at pixel.
+// Static surfaces use camera reprojection; internal actor motion overrides it.
+ReceiverReprojection reprojectReceiver(uint2 pixel, float3 world) {
+    ReceiverReprojection r;
+    float4 clip = mul(scene.previousJitteredVP,float4(world,1));
+    r.uv = clip.xy/max(clip.w,1e-8)*.5+.5;
+    r.depth = clip.w;
+    r.moving = false;
+    r.valid = clip.w > 0;
+    if (scene.motion.x != 0) {
+        float4 m = actorMotionTexture.Load(int3(pixel,0));
+        if (m.w > 0) {
+            float2 cur = (float2(pixel)+.5)/float2(camera.controls.zw);
+            r.uv = cur-scene.motionJitter.xy+m.xy+scene.motionJitter.zw;
+            r.depth = asfloat(scene.motion.z)/(m.z+asfloat(scene.motion.y));
+            r.moving = true;
+            r.valid = true;
+        } else if (m.w < 0) {
+            r.valid = false;
+        }
+    }
+    return r;
+}
 #endif
 #if VERA_SHADOW_MAP
 [[vk::binding(5,0)]] Sampler2D<float> shadowDepth;

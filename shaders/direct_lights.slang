@@ -66,6 +66,13 @@ struct LocalReservoir {
     uint count;
     uint age;
 };
+uint diMaterialKey(uint material) {
+#if VERA_ACTORS
+    return actorMaterial(material) ? (0x8000u | (material & 0x7fffu)) : material;
+#else
+    return material;
+#endif
+}
 
 void addLamp(inout LocalReservoir r, Candidate lamp, float target, float scale, uint count, uint age, uint seed) {
     r.count += count;
@@ -171,6 +178,7 @@ float3 bounceLighting(float3 p,float3 n,float3 geometric,uint seed) {
 float3 localLighting(uint2 pixel,float3 p,float3 origin,Surface s,float3 v,uint material,uint seed,
                      out bool filterLight, out float noise) {
     noise = 0;
+    uint materialKey = diMaterialKey(material);
     float3 n = s.geometry_normal;
     uint2 cell = lightCell(p);
     filterLight = cell.y > 1;
@@ -213,15 +221,23 @@ float3 localLighting(uint2 pixel,float3 p,float3 origin,Surface s,float3 v,uint 
     }
 #if VERA_DI_MODE == 1
     if (scene.reuse.x != 0 && cell.y>1) {
+#if VERA_ACTORS
+        ReceiverReprojection rr = reprojectReceiver(pixel,p);
+        if (rr.valid && all(rr.uv>=0) && all(rr.uv<1)) {
+            int2 q = int2(rr.uv*float2(camera.controls.zw));
+            float depth = rr.depth;
+#else
         float4 clip = mul(scene.previousJitteredVP,float4(p,1));
         if (clip.w > 0 && all(abs(clip.xy)<clip.w)) {
             int2 q = int2((clip.xy/clip.w*.5+.5)*float2(camera.controls.zw));
-            reuseLamp(r,q,clip.w,p,n,material,6,rng+33);
+            float depth = clip.w;
+#endif
+            reuseLamp(r,q,depth,p,n,materialKey,6,rng+33);
             // Read two orthogonal offsets from the immutable previous buffer.
             int2 d = int2(rng&7u,(rng>>3)&7u)-4;
             d += int2(d.x>=0?1:0,d.y>=0?1:0);
-            reuseLamp(r,q+d,clip.w,p,n,material,4,rng+34);
-            reuseLamp(r,q+int2(-d.y,d.x),clip.w,p,n,material,4,rng+35);
+            reuseLamp(r,q+d,depth,p,n,materialKey,4,rng+34);
+            reuseLamp(r,q+int2(-d.y,d.x),depth,p,n,materialKey,4,rng+35);
         }
     }
 #endif
@@ -242,7 +258,7 @@ float3 localLighting(uint2 pixel,float3 p,float3 origin,Surface s,float3 v,uint 
     // A blocked winner carries zero weight but retains the proposal count.
     // Every selected light is tested again at its current receiver.
     float depth = mul(camera.viewProjection,float4(p,1)).w;
-    nextDI[index] = uint4(asuint(depth),packDI(n,material),r.lamp.slot|(r.count<<16)|(r.age<<24),
+    nextDI[index] = uint4(asuint(depth),packDI(n,materialKey),r.lamp.slot|(r.count<<16)|(r.age<<24),
                           asuint(visible ? W : 0.0));
 #endif
     if (!visible) return 0;

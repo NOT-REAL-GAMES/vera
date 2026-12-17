@@ -10,6 +10,13 @@ struct PackedGI {
 };
 [[vk::binding(18,0)]] StructuredBuffer<PackedGI> previousGI;
 [[vk::binding(19,0)]] RWStructuredBuffer<PackedGI> nextGI;
+uint giMaterialKey(uint material) {
+#if VERA_ACTORS
+    return actorMaterial(material) ? (0x800u | (material & 0x7ffu)) : (material & 0xfffu);
+#else
+    return material;
+#endif
+}
 
 #if VERA_RESTIR_FAST
 uint giIndex(uint2 pixel) {
@@ -120,7 +127,7 @@ void reuseGI(inout GIProposal proposal, int2 source, float expectedDepth, float3
 #else
 void reuseGI(inout GIReservoir r, int2 source, float expectedDepth, float3 world,
 #endif
-             float3 normal, uint seed, Receiver receiver) {
+             float3 normal, uint seed, Receiver receiver, bool moving) {
     if (any(source < 0) || any(uint2(source) >= camera.controls.zw)) return;
     PackedGI h = previousGI[giIndex(uint2(source))];
     float depth = asfloat(h.surface.x);
@@ -134,7 +141,7 @@ void reuseGI(inout GIReservoir r, int2 source, float expectedDepth, float3 world
     float3 oldWorld = mul(scene.previousScreenToWorld,float4(ndc*depth,depth,1)).xyz;
     float3 delta = oldWorld-world;
     float footprint = expectedDepth/float(camera.controls.w);
-    if (abs(dot(normal,delta)) > 0.002+footprint || dot(delta,delta)>sq(8*footprint)) return;
+    if (!moving && (abs(dot(normal,delta)) > 0.002+footprint || dot(delta,delta)>sq(8*footprint))) return;
 
     GIPath path;
     path.age = age+1;
@@ -195,12 +202,17 @@ GIOutcome resolveGI(GIReservoir r, float3 baseColor, float3 baseline, bool write
 void storeGI(uint2 pixel, float3 world, float3 normal, uint material, Hit hit,
              GIPath path, float scale, uint count) {
 #if VERA_NIGHT_COMPUTE && VERA_OPT_METADATA
+#if VERA_ACTORS
+    if (path.age==0 && hit.distance>=0)
+        path.hitNormal = hitGeometricNormalWordFor(hit.primitive);
+#else
     if (path.age==0 && hit.distance>=0) path.hitNormal = attributes[hit.primitive].normals.w;
+#endif
 #endif
     float depth = mul(camera.viewProjection,float4(world,1)).w;
     PackedGI record;
     record.surface = uint4(asuint(depth),packDirection(normal),packDirection(path.dir),asuint(path.distance));
-    uint metadata = (count<<16u) | (path.age<<18u) | (material<<20u);
+    uint metadata = (count<<16u) | (path.age<<18u) | (giMaterialKey(material)<<20u);
     record.sampleData = uint4(path.hitNormal,packRadiance(path.incoming.rg),
                               packRadiance(float2(path.incoming.b,0)) | metadata,asuint(scale));
     nextGI[giIndex(pixel)] = record;
@@ -228,23 +240,43 @@ float3 resampleGI(uint2 pixel, float3 world, float3 origin, float3 normal,
     noise = 0;
 #if VERA_NIGHT_COMPUTE && VERA_OPT_METADATA
     uint geometric = 0;
+#elif VERA_ACTORS
+    uint geometric = hit.distance < 0 ? 0u : hitGeometricNormalWordFor(hit.primitive);
 #else
     uint geometric = hit.distance < 0 ? 0u : attributes[hit.primitive].normals.w;
 #endif
     GIPath fresh = {direction,hit.distance,geometric,incoming,0};
 #if VERA_PRECHECK_GI
-    Receiver receiver = {base,float3(0),diffuse,material};
+    Receiver receiver = {base,float3(0),diffuse,giMaterialKey(material)};
     GIProposal proposal = (GIProposal)0;
 #else
-    Receiver receiver = {base,giColor(base),diffuse,material};
+    Receiver receiver = {base,giColor(base),diffuse,giMaterialKey(material)};
     float3 baseline = contribution(fresh,receiver);
     GIReservoir r = {baseline,fresh,importance(baseline),1};
 #endif
     uint rng = hash32(seed ^ (camera.controls.y*0x9e3779b9u));
     if (scene.reuse.x != 0) {
+        bool reprojected;
+        int2 p = int2(0);
+        float expectedDepth = 0;
+        bool moving = false;
+#if VERA_ACTORS
+        ReceiverReprojection rr = reprojectReceiver(pixel,world);
+        reprojected = rr.valid && all(rr.uv>=0) && all(rr.uv<1);
+        if (reprojected) {
+            p = int2(rr.uv*float2(camera.controls.zw));
+            expectedDepth = rr.depth;
+            moving = rr.moving;
+        }
+#else
         float4 clip = mul(scene.previousJitteredVP,float4(world,1));
-        if (clip.w > 0 && all(abs(clip.xy) < clip.w)) {
-            int2 p = int2((clip.xy/clip.w*0.5+0.5)*float2(camera.controls.zw));
+        reprojected = clip.w > 0 && all(abs(clip.xy) < clip.w);
+        if (reprojected) {
+            p = int2((clip.xy/clip.w*0.5+0.5)*float2(camera.controls.zw));
+            expectedDepth = clip.w;
+        }
+#endif
+        if (reprojected) {
 #if VERA_RESTIR_FAST
             // Dither the previous quad lookup by at most one pixel per axis
             // to avoid reusing the same path across a fixed block of four.
@@ -252,17 +284,17 @@ float3 resampleGI(uint2 pixel, float3 world, float3 origin, float3 normal,
             int2 tap = clamp(p+offset,int2(0),int2(camera.controls.zw)-1);
             int2 source = int2(giOwner(uint2(tap),camera.controls.y-1u));
 #if VERA_PRECHECK_GI
-            reuseGI(proposal,source,clip.w,world,normal,rng+1,receiver);
+            reuseGI(proposal,source,expectedDepth,world,normal,rng+1,receiver,moving);
 #else
-            reuseGI(r,source,clip.w,world,normal,rng+1,receiver);
+            reuseGI(r,source,expectedDepth,world,normal,rng+1,receiver,moving);
 #endif
 #else
-            reuseGI(r,p,clip.w,world,normal,rng+1,receiver);
+            reuseGI(r,p,expectedDepth,world,normal,rng+1,receiver,moving);
             // One stochastic neighbor in the previous frame, excluding the
             // reprojected pixel. Limit its influence to slow sample collapse.
             int2 offset = int2(int(rng&3u)-2,int((rng>>2u)&3u)-2);
             offset += int2(offset.x>=0 ? 1:0,offset.y>=0 ? 1:0);
-            reuseGI(r,p+offset,clip.w,world,normal,rng+2,receiver);
+            reuseGI(r,p+offset,expectedDepth,world,normal,rng+2,receiver,moving);
 #endif
         }
     }

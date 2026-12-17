@@ -159,7 +159,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     // Optionally test the connection at every Nth hit. The history clamp then loses some light.
     const uint every = VERA_NIGHT_BOUNCE_EVERY;
     if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
+#if VERA_ACTORS
+        float3 geometric = hitGeometricNormalFor(gi.primitive);
+#else
         float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
+#endif
         if (dot(geometric,giDir)>0) geometric = -geometric;
         irradiance += float(every)*hitDiffuse*
                       bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
@@ -186,11 +190,20 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     // Reproject the fresh ray origin into the preceding sparse lattice.
     // Keep the shadow test current. Limit history for view-dependent lobes.
     if (scene.reuse.x!=0) {
+#if VERA_ACTORS
+        ReceiverReprojection rr = reprojectReceiver(pixel,a.world);
+        float2 uv = rr.uv;
+        float prevW = rr.depth;
+        bool reprojected = rr.valid;
+#else
         float4 prev = mul(scene.previousJitteredVP,float4(a.world,1));
         float2 uv = prev.xy/max(prev.w,1e-6)*.5+.5;
+        float prevW = prev.w;
+        bool reprojected = prev.w>0;
+#endif
         float2 raster = uv*camera.controls.zw-.5;
         float2 q = (raster-float2(scene.sparseOffsets.zw))/float2(scene.reuse.zw);
-        if (prev.w>0 && all(uv>=0) && all(uv<1)) {
+        if (reprojected && all(uv>=0) && all(uv<1)) {
             int2 baseCell = int2(floor(q));
             float2 f = frac(q);
             float total = 0;
@@ -201,7 +214,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                 prior.y += scene.reuse.y-start.y;
                 uint4 data = field[prior];
                 float oldZ = abs(unpackPair(data.w&65535u).x);
-                float relative = abs(oldZ-prev.w)/prev.w;
+                float relative = abs(oldZ-prevW)/prevW;
                 float2 xy = lerp(1-f,f,float2(delta));
                 float weight = xy.x*xy.y*saturate(1-18*relative)*saturate(5*dot(n,normalDI(data.w>>16))-4);
                 float2 pair = unpackPair(data.y);
@@ -226,7 +239,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                 prior.y += scene.reuse.y-start.y;
                 uint4 surface = field[prior];
                 float oldZ = abs(unpackPair(surface.w&65535u).x);
-                reuseLamps = abs(oldZ-prev.w)<.03*prev.w && dot(normalDI(surface.w>>16),n)>.92;
+                reuseLamps = abs(oldZ-prevW)<.03*prevW && dot(normalDI(surface.w>>16),n)>.92;
                 priorLamps = field[lampRecord(prior)];
             }
 #endif

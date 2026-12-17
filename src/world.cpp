@@ -55,6 +55,24 @@
 #include "fsCompactAdaptive.hpp"
 #include "csFull.hpp"
 #include "csFullHDR.hpp"
+#include "csFullActors.hpp"
+#include "csFullActorsHDR.hpp"
+#include "csNight0Actors.hpp"
+#include "csNight0ActorsHDR.hpp"
+#include "csNight1Actors.hpp"
+#include "csNight1ActorsHDR.hpp"
+#include "csNight2Actors.hpp"
+#include "csNight2ActorsHDR.hpp"
+#include "csNightFast0Actors.hpp"
+#include "csNightFast0ActorsHDR.hpp"
+#include "csNightFast1Actors.hpp"
+#include "csNightFast1ActorsHDR.hpp"
+#include "csIndependentActors.hpp"
+#include "csIndependentActorsHDR.hpp"
+#include "csRestirActors.hpp"
+#include "csRestirActorsHDR.hpp"
+#include "csRestirFastActors.hpp"
+#include "csRestirFastActorsHDR.hpp"
 #include "light_grid.hpp"
 #include "csNight0.hpp"
 #include "csNight0HDR.hpp"
@@ -101,15 +119,19 @@
 #include "deformCS.hpp"
 #include "motion.hpp"
 #include "csSparseTrace.hpp"
+#include "csSparseTraceActors.hpp"
 #if VERA_AUTO_MESHLETS
 #include "csSparseMeshletTrace.hpp"
 #endif
 #include "csSparseResolve.hpp"
+#include "csSparseResolveActors.hpp"
 #include "csSparseNightTrace.hpp"
+#include "csSparseNightTraceActors.hpp"
 #if VERA_AUTO_MESHLETS
 #include "csSparseNightMeshletTrace.hpp"
 #endif
 #include "csSparseNightResolve.hpp"
+#include "csSparseNightResolveActors.hpp"
 #include "cullCS.hpp"
 #include <vera/assets.hpp>
 #include <glm/glm.hpp>
@@ -173,9 +195,11 @@ struct Uniform {
     mat4 previousJitteredVP, previousScreenToWorld;
     glm::uvec4 reuse;
     glm::uvec4 sparseExtents, sparseOffsets;
+    glm::uvec4 motion; // x enables internal actor motion, yz hold projection depth coefficients
+    vec4 motionJitter; // xy current jitter UV offset, zw previous frame offset
 };
 static_assert(offsetof(Uniform, previousJitteredVP) == 160 && offsetof(Uniform, sparseExtents) == 304 &&
-              sizeof(Uniform) == 336);
+              offsetof(Uniform, motion) == 336 && sizeof(Uniform) == 368);
 struct Reservoirs {
     Buffer buffers[2];
     mat4 previousVP{1}, screenToWorld{1};
@@ -250,7 +274,7 @@ struct Batch {
     Batch(Context &c, std::shared_ptr<const assets::Scene> src, bool rt, bool skipCulling, bool compact,
           bool primitiveBase, std::unique_ptr<Buffer> reuse, uint64_t maxTexture,
           std::unique_ptr<TextureArray> *cache, uint64_t cacheBudget, bool coherent, bool geometricNormals,
-          VkExtent2D depthExtent, bool sparseRT)
+          VkExtent2D depthExtent, bool sparseRT, bool actors = false)
         : scene(std::move(src)), texture(std::move(reuse)) {
         auto &s = *scene;
         const bool empty = s.vertices.empty() && s.indices.empty() && s.materials.empty();
@@ -404,7 +428,7 @@ struct Batch {
         if (culling && !orderCutouts)
             cull = makeCuller({});
         if (cache && simple)
-            createCache(c, indices, *cache, cacheBudget, coherent, geometricNormals);
+            createCache(c, indices, *cache, cacheBudget, coherent, geometricNormals, actors);
         if (orderCutouts && compactHits) {
             // Sparse RT requires the hit cache and ray guide. Keep those if
             // the extra per-cluster scratch would exceed the residency cap.
@@ -451,30 +475,39 @@ struct Batch {
 #endif
     }
     void createCache(Context &c, std::span<const uint32_t> indices, std::unique_ptr<TextureArray> &cache,
-                     uint64_t budget, bool coherent, bool geometricNormals) {
+                     uint64_t budget, bool coherent, bool geometricNormals, bool actors) {
         struct Record {
             float uv[3][2], normal[3][3];
             uint32_t material;
         };
         static_assert(sizeof(Record) == 64);
         const auto tags = coherent ? CompactHit::tags(*scene) : std::vector<uint32_t>{};
-        const uint64_t size = indices.size() / 3 * (tags.empty() ? sizeof(Record) : sizeof(CompactHit));
+        const bool staticEmpty = scene->vertices.empty() && scene->indices.empty() && scene->materials.empty();
+        const bool actorCompact = actors && coherent && tags.empty() && staticEmpty;
+        const uint64_t size =
+            actorCompact ? 16 : indices.size() / 3 * (tags.empty() ? sizeof(Record) : sizeof(CompactHit));
         if (c.props.limits.maxPerStageDescriptorStorageBuffers < 5 + coverageBuffers ||
             c.props.limits.maxDescriptorSetStorageBuffers < 5 + coverageBuffers ||
             bytes() + size + 16 * coverageBuffers >= budget || size > c.props.limits.maxStorageBufferRange)
             return;
-        cache = TextureArray::create(c, *scene, budget - bytes() - size - 16 * coverageBuffers);
+        cache = actorCompact ? TextureArray::dummy(c)
+                             : TextureArray::create(c, *scene, budget - bytes() - size - 16 * coverageBuffers);
         if (!cache)
             return;
         // Each secondary hit can fetch one contiguous record instead of the
         // index triplet and three scattered vertices. Preserve full float UVs.
         try {
             hitRecords = std::make_unique<Buffer>();
-            hitRecords->init(c, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            hitRecords->init(c, std::max<uint64_t>(size, 16), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         } catch (const std::runtime_error &) {
             // The packed mesh and texture buffers are always sufficient.
             hitRecords.reset();
             cache.reset();
+            return;
+        }
+        if (actorCompact) {
+            compactHits = true;
+            std::memset(hitRecords->mapped, 0, 16);
             return;
         }
         if (!tags.empty()) {
@@ -767,10 +800,8 @@ struct World::Impl {
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
         actorSet = stream->actors();
         if (hasActors()) {
-            require(!(cfg.flags & VERA_SPARSE_RT), "skinned actors do not support sparse RT yet");
-            require(!(cfg.flags & VERA_POINT_LIGHTS), "skinned actors do not support point lights yet");
-            require(!(cfg.flags & (VERA_DENOISE_RT | VERA_RESTIR_GI | VERA_RESTIR_FAST)),
-                    "skinned actors do not support coherent or denoised RT paths yet");
+            require(!(cfg.flags & VERA_DENOISE_RT), "skinned actors do not support ray denoising yet");
+            require(!(cfg.flags & VERA_RAYGEN), "skinned actors do not support ray generation modes yet");
             setupActors();
         }
         coarse = active =
@@ -891,6 +922,10 @@ struct World::Impl {
                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
                 motionVectors = std::make_unique<MotionVectors>(c, in, spv::motionCS);
             }
+        } else if (hasActors()) {
+            // Keep the actor motion binding valid when temporal reconstruction is off.
+            motionImage.init(c, {1, 1}, VK_FORMAT_R32G32B32A32_SFLOAT,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         }
     }
     ~Impl() {
@@ -907,12 +942,13 @@ struct World::Impl {
         return std::make_shared<Batch>(
             ctx, std::move(s), rt, config.flags & VERA_NO_CULL, config.flags & VERA_COMPACT,
             config.flags & VERA_DEFERRED, std::move(storage), limit,
-            !hasActors() && rt && budget.resident && (config.flags & VERA_DAYLIGHT) &&
-                    (config.flags & VERA_DEFERRED)
+            rt && budget.resident && (config.flags & VERA_DEFERRED) &&
+                    ((config.flags & VERA_DAYLIGHT) || hasActors())
                 ? &texArray
                 : nullptr,
             budget.vram - reserved, wantsCoherentRT(ctx, config),
-            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input, sparseRT);
+            config.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST | VERA_POINT_LIGHTS), input, sparseRT,
+            hasActors());
     }
     void setupReservoirs() {
         // One 32-byte PackedGI record per pixel or 2x2 quad in each of two histories.
@@ -1000,6 +1036,8 @@ struct World::Impl {
             for (uint32_t i = 31; i <= 37; ++i)
                 bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                                     VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT});
+            bindings.push_back(
+                {38, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
             const auto &limits = ctx.props.limits;
             uint32_t perStage[3]{}, total = 0;
             for (const auto &binding : bindings) {
@@ -1041,7 +1079,7 @@ struct World::Impl {
                  VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (coarse->cutouts ? 7u : 6u) * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 9},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (hasActors() ? 4u : 3u) * VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 3},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VERA_IN_FLIGHT * (rayGuide.view.h ? 2u : 1u)}};
         VkDescriptorPoolCreateInfo pi{
@@ -1057,6 +1095,13 @@ struct World::Impl {
         if (config.flags & VERA_SPARSE_RT) {
             const bool night = bool(lightGrid);
             using Blob = std::span<const uint32_t>;
+            if (hasActors()) {
+                Blob trace = night ? Blob(spv::csSparseNightTraceActors) : Blob(spv::csSparseTraceActors);
+                createCompute(coherentPass, trace);
+                createCompute(sparseResolve,
+                              night ? Blob(spv::csSparseNightResolveActors) : Blob(spv::csSparseResolveActors));
+                return;
+            }
             Blob trace = night ? Blob(spv::csSparseNightTrace) : Blob(spv::csSparseTrace);
 #if VERA_AUTO_MESHLETS
             if (coarse->meshletHits)
@@ -1076,6 +1121,8 @@ struct World::Impl {
             return config.temporal ? hdr : unfiltered;
         };
 #ifdef VERA_BUILD_SER
+        if (resolvedDI.size && hasActors())
+            require(false, "skinned actors do not support replay-guidance RT yet");
         if (resolvedDI.size) {
             createCompute(freshPass, target(spv::csNightFast0, spv::csNightFast0HDR));
             createCompute(coherentPass, spv::csSerDI);
@@ -1094,6 +1141,30 @@ struct World::Impl {
             return;
         }
 #endif
+        if (hasActors()) {
+            std::span<const uint32_t> blob = target(spv::csFullActors, spv::csFullActorsHDR);
+            if (reservoirs && (config.flags & VERA_RESTIR_FAST))
+                blob = target(spv::csRestirFastActors, spv::csRestirFastActorsHDR);
+            else if (reservoirs)
+                blob = target(spv::csRestirActors, spv::csRestirActorsHDR);
+            else if (config.flags & VERA_INDEPENDENT_AO)
+                blob = target(spv::csIndependentActors, spv::csIndependentActorsHDR);
+            if (lightGrid) {
+                if (config.flags & VERA_DI_REFERENCE)
+                    blob = target(spv::csNight2Actors, spv::csNight2ActorsHDR);
+                else {
+                    blob = reservoirs ? target(spv::csNightFast0Actors, spv::csNightFast0ActorsHDR)
+                                      : target(spv::csNight0Actors, spv::csNight0ActorsHDR);
+                    if (directHistory) {
+                        createCompute(freshPass, blob);
+                        blob = reservoirs ? target(spv::csNightFast1Actors, spv::csNightFast1ActorsHDR)
+                                          : target(spv::csNight1Actors, spv::csNight1ActorsHDR);
+                    }
+                }
+            }
+            createCompute(coherentPass, blob);
+            return;
+        }
         std::span<const uint32_t> blob = target(spv::csFull, spv::csFullHDR);
         if (reservoirs && (config.flags & VERA_RESTIR_FAST))
             blob = target(spv::csRestirFast, spv::csRestirFastHDR);
@@ -1509,9 +1580,9 @@ struct World::Impl {
         }
     }
     void updateSet(uint32_t slot, const Image &depth, const Image &color) {
-        VkWriteDescriptorSet w[40]{};
-        VkDescriptorImageInfo images[31]{};
-        VkDescriptorBufferInfo buffers[40]{};
+        VkWriteDescriptorSet w[64]{};
+        VkDescriptorImageInfo images[64]{};
+        VkDescriptorBufferInfo buffers[64]{};
         unsigned n = 0;
         auto add = [&](uint32_t i, VkDescriptorType type) -> VkWriteDescriptorSet & {
             auto &a = w[n++];
@@ -1592,6 +1663,10 @@ struct World::Impl {
         if (visibilityPipe.h) {
             images[12] = {VK_NULL_HANDLE, visibility.view, sample};
             add(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &images[12];
+        }
+        if (motionImage.view.h) {
+            images[38] = {VK_NULL_HANDLE, motionImage.view, sample};
+            add(38, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &images[38];
         }
         images[13] = {VK_NULL_HANDLE, depth.view, sample};
         images[14] = {VK_NULL_HANDLE, incident.view, sample};
@@ -1921,6 +1996,16 @@ struct World::Impl {
         }
         return current;
     }
+    void recordActorMotion(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, const mat4 &vp) {
+        motionImage.barrier(cmd, motionReady ? sample : VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_GENERAL);
+        const uint32_t previousSlot = (slot + VERA_IN_FLIGHT - 1) % VERA_IN_FLIGHT;
+        motionVectors->record(cmd, slot, visibility.view, motionImage.view, actorOutput[slot].buffer,
+                              actorOutput[previousSlot].buffer, actorIndices.buffer, cam.vp, vp,
+                              previous, frame > 0);
+        motionImage.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
+        motionReady = true;
+    }
     void render(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
                 Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
                 VkImageView motion) {
@@ -2014,6 +2099,15 @@ struct World::Impl {
         else if (!lamps)
             cam.extras = vec4(1.8f, -1.f, 1.65f, 1.f);
         std::memcpy(metrics.rates, &cam.rates, 16);
+        const bool actorReset = actorMotionReset && hasActors() && config.temporal;
+        const bool internalMotionActive = filter && motionVectors && !motion && !actorReset;
+        const bool reuseOk = hasActors() ? internalMotionActive : (!sparseResolve.h || !motion);
+        VkImageView internalMotion = VK_NULL_HANDLE;
+        bool motionComputed = false;
+        if (hasActors() && !internalMotionActive && !motionReady) {
+            motionImage.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            motionReady = true;
+        }
         // The sparse resolve supplies all four terms without the probe/gather passes.
         const bool allRays = f.effects == 15 && cam.rates == vec4(1);
         const bool coherent = coherentPass.h && (allRays || sparseResolve.h);
@@ -2045,13 +2139,21 @@ struct World::Impl {
                        coherent && denoisePass.h ? 2.f
                        : filter                  ? 1.f
                                                  : 0.f)};
+        u.motion = {uint32_t(internalMotionActive), std::bit_cast<uint32_t>(projection[2][2]),
+                    std::bit_cast<uint32_t>(projection[3][2]), 0u};
+        const bool jittered = filter && config.jitter;
+        const glm::vec2 jitterSize{float(input.width), float(input.height)};
+        const glm::vec2 curJitter = jittered ? Reconstruct::jitter(frame) / jitterSize : glm::vec2(0);
+        const glm::vec2 prevJitter =
+            jittered && frame ? Reconstruct::jitter(frame - 1) / jitterSize : glm::vec2(0);
+        u.motionJitter = {curJitter.x, curJitter.y, prevJitter.x, prevJitter.y};
         if (sparseResolve.h) {
             const auto grid = sampling.active();
             const auto phase = grid.offset(frame);
             const auto priorPhase = priorGrid.offset(frame - 1);
             u.indirect.y = float(grid.step.width);
             u.indirect.z = float(grid.step.height);
-            u.reuse = {uint32_t(!cut && !changed && !doShadow && !motion),
+            u.reuse = {uint32_t(!cut && !changed && !doShadow && reuseOk),
                        rayGuide.extent.height / (lightGrid ? 6 : 2),
                        priorGrid.step.width, priorGrid.step.height};
             u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
@@ -2064,7 +2166,8 @@ struct World::Impl {
         if (auto *history = directHistory ? directHistory.get() : reservoirs.get()) {
             u.previousJitteredVP = history->previousVP;
             u.previousScreenToWorld = history->screenToWorld;
-            u.reuse.x = coherent && history->valid && !cut && !changed && !doShadow && lastMask == f.effects;
+            u.reuse.x = coherent && history->valid && !cut && !changed && !doShadow &&
+                        lastMask == f.effects && reuseOk;
             history->valid = coherent;
             history->previousVP = cam.vp;
             // Reconstruct from linear clip W to avoid subtracting two nearly
@@ -2123,6 +2226,11 @@ struct World::Impl {
                 draw(cmd, slot, pre, input, cam, true);
             }
             stamp(3);
+            if (coherent && internalMotionActive) {
+                recordActorMotion(cmd, slot, cam, vp);
+                motionComputed = true;
+                internalMotion = motionImage.view;
+            }
             if (coherent) {
                 shadeCoherent(cmd, slot, cam, color,
                               sparseResolve.h && f.budget_ms > 0 ? queries : VK_NULL_HANDLE);
@@ -2169,9 +2277,7 @@ struct World::Impl {
             draw(cmd, slot, glass, input, cam, true);
         }
         stamp(5);
-        VkImageView internalMotion = VK_NULL_HANDLE;
-        const bool actorReset = actorMotionReset && hasActors() && config.temporal;
-        if (filter && motionVectors && !motion && !actorReset) {
+        if (internalMotionActive && !motionComputed) {
             if (!visibilityPipe.h) {
                 visibility.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
                 VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2200,14 +2306,8 @@ struct World::Impl {
                 vkCmdEndRendering(cmd);
                 visibility.barrier(cmd, colorAttachment, sample);
             }
-            motionImage.barrier(cmd, motionReady ? sample : VK_IMAGE_LAYOUT_UNDEFINED,
-                                VK_IMAGE_LAYOUT_GENERAL);
-            const uint32_t previousSlot = (slot + VERA_IN_FLIGHT - 1) % VERA_IN_FLIGHT;
-            motionVectors->record(cmd, slot, visibility.view, motionImage.view, actorOutput[slot].buffer,
-                                  actorOutput[previousSlot].buffer, actorIndices.buffer, cam.vp, vp,
-                                  previous, frame > 0);
-            motionImage.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
-            motionReady = true;
+            recordActorMotion(cmd, slot, cam, vp);
+            motionComputed = true;
             internalMotion = motionImage.view;
         }
         if (filter) {

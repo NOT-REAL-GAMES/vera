@@ -17,6 +17,11 @@ struct TextureArray {
 
     // available excludes the existing scene buffers. The packed source stays
     // live for detail maps, exact alpha tests and all other texture sizes.
+    // Placeholder layer for actor-only packs. Actor materials never sample it.
+    static std::unique_ptr<TextureArray> dummy(Context &ctx) {
+        return allocate(ctx, VK_FORMAT_R8G8B8A8_SRGB, 1, {}, VkDeviceSize(1) << 30);
+    }
+
     static std::unique_ptr<TextureArray> create(Context &ctx, const assets::Scene &scene,
                                                 VkDeviceSize available) {
         auto count = scene.materials.size();

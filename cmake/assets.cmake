@@ -48,4 +48,7 @@ if(BUILD_TESTING)
     add_test(NAME actor-motion COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/actor_motion.py"
              "$<TARGET_FILE:vera-bench>")
     set_tests_properties(actor-motion PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME actor-sparse COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/actor_sparse.py"
+             "$<TARGET_FILE:vera-bench>")
+    set_tests_properties(actor-sparse PROPERTIES SKIP_RETURN_CODE 77)
 endif()

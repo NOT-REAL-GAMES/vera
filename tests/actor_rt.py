@@ -107,11 +107,20 @@ def main():
         for policy in ('refit', 'periodic'):
             compare(tmp / f'move_{policy}.ppm', tmp / 'move_rebuild.ppm', f'{policy} vs rebuild')
 
-        rejected = run(['--scene', str(live), '--rt', '15', '--daylight', '--deferred',
-                        '--restir-gi', '--fixed', '--frames', '1', '--warmup', '1',
-                        '--width', '64', '--height', '64'])
-        if rejected.returncode == 0 or 'coherent or denoised RT paths' not in rejected.stderr + rejected.stdout:
-            raise AssertionError('Unsupported actor coherent RT path did not fail clearly')
+        # Coherent full-rate actor paths now run with actor BLASes and compact
+        # hit caches. Check the principal variants complete and vary the frame.
+        for label, extra in (('gi', ['--restir-gi']), ('fast', ['--restir-fast']),
+                             ('ao', ['--independent-ao'])):
+            result = run(['--scene', str(live), '--rt', '15', '--daylight', '--deferred',
+                          '--temporal', '2', '--fixed', '--frames', '2', '--warmup', '1',
+                          '--eye', '2.5', '2.5', '9', '--target', '0.8', '0', '0',
+                          '--width', '160', '--height', '90', '--time', '0.5', *extra,
+                          '--image', str(tmp / f'coherent_{label}.ppm')])
+            if result.returncode != 0:
+                raise AssertionError(f'actor coherent {label} failed: {result.stdout}{result.stderr}')
+            pixels = np.asarray(Image.open(tmp / f'coherent_{label}.ppm'))
+            if pixels.std() < 1.0:
+                raise AssertionError(f'actor coherent {label} produced an empty image')
     print('actor full-rate daylight RT matches baked poses')
 
 

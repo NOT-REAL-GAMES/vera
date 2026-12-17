@@ -347,7 +347,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Hit giHit = traceScene(origin,giDir,250,false,seed);
 #endif
 #if VERA_SER_MODE == 2
+#if VERA_ACTORS
+    uint matKey = giHit.distance<0 ? 0 : 1u+(hitMaterialTagFor(giHit.primitive) & 15u);
+#else
     uint matKey = giHit.distance<0 ? 0 : 1u+(attributes[giHit.primitive].prefix.w & 15u);
+#endif
     ReorderThread(matKey,5u);
 #elif VERA_SER_MODE == 5
     ReorderThread(uint(reflHit.distance>=0) | (uint(giHit.distance>=0)<<1),2u);
@@ -370,7 +374,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_SER_MODE == 7
     // Finish reflection first. Only the combined base crosses the GI reorder.
     float3 primary = reflection*f+lit;
+#if VERA_ACTORS
+    uint giClass = giHit.distance<0 ? 0u : 1u+uint(hitPlainBaseFor(giHit.primitive));
+#else
     uint giClass = giHit.distance<0 ? 0u : 1u+uint((attributes[giHit.primitive].prefix.w & plainBaseBit)!=0);
+#endif
     ReorderThread(giClass,2u);
 #endif
     float3 hitNormal, hitDiffuse;
@@ -382,7 +390,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     DeferredShadow shadow = (DeferredShadow)0;
 #endif
     if (giHit.distance>=0 && any(diffuse*hitDiffuse>0)) {
+#if VERA_ACTORS
+        float3 geometric = hitGeometricNormalFor(giHit.primitive);
+#else
         float3 geometric = unpackOct(attributes[giHit.primitive].normals.w);
+#endif
         if (dot(geometric,giDir)>0) geometric = -geometric;
 #if VERA_NIGHT_COMPUTE && VERA_OPT_BOUNCE
         bounced = hitDiffuse * bounceLighting(origin+giDir*giHit.distance,hitNormal,geometric,seed,shadow);
