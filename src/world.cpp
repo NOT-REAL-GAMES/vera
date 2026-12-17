@@ -745,6 +745,15 @@ struct World::Impl {
     std::shared_ptr<const assets::Actors> actorSet;
     std::unique_ptr<ActorRays> actorRays;
     std::vector<ActorRange> actorRanges;
+    struct ActorHostPose {
+        int clip = -1;
+        float start = 0;
+        uint32_t loop = 0;
+        bool hostJoints = false, hostWeights = false;
+        std::vector<assets::Mat4> joints;
+        std::vector<float> weights;
+    };
+    std::vector<ActorHostPose> actorHost;
     Buffer actorInput, actorMorph, actorIndices, actorMaterials, actorTexels, actorGlassIB;
     Buffer actorPose[VERA_IN_FLIGHT], actorOutput[VERA_IN_FLIGHT];
     Pipeline deformPass;
@@ -1493,6 +1502,9 @@ struct World::Impl {
                         actorMaterials.size + actorTexels.size + actorGlassIB.size +
                         VERA_IN_FLIGHT * (poseBytes + outputBytes);
         require(actorGpuBytes <= budget.vram, "actors exceed the scene budget");
+        actorHost.assign(list.size(), ActorHostPose{});
+        for (size_t i = 0; i < list.size(); ++i)
+            actorHost[i].clip = list[i].clips.empty() ? -1 : 0;
     }
     void updateActorPose(uint32_t slot, float seconds) {
         if (!hasActors())
@@ -1502,15 +1514,39 @@ struct World::Impl {
         for (size_t i = 0; i < actorSet->list.size(); ++i) {
             const auto &actor = actorSet->list[i];
             const auto &range = actorRanges[i];
-            const auto pose = assets::evaluate(actor, actor.clips.empty() ? -1 : 0, seconds);
-            require(pose.joints.size() == actor.joint_nodes.size() &&
-                        pose.weights.size() == actor.targets.size(),
+            const auto &host = actorHost[i];
+            std::vector<assets::Mat4> joints;
+            std::vector<float> weights;
+            if (host.hostJoints)
+                joints = host.joints;
+            if (host.hostWeights)
+                weights = host.weights;
+            if (!host.hostJoints || (!host.hostWeights && !actor.targets.empty())) {
+                double when = double(seconds) + double(host.start);
+                if (host.loop && host.clip >= 0) {
+                    const auto &clip = actor.clips[host.clip];
+                    double duration = 0;
+                    for (const auto &sampler : clip.samplers)
+                        if (!sampler.times.empty())
+                            duration = std::max(duration, double(sampler.times.back()));
+                    if (duration > 0) {
+                        when = std::fmod(when, duration);
+                        if (when < 0)
+                            when += duration;
+                    }
+                }
+                auto pose = assets::evaluate(actor, host.clip, float(when));
+                if (!host.hostJoints)
+                    joints = std::move(pose.joints);
+                if (!host.hostWeights)
+                    weights = std::move(pose.weights);
+            }
+            require(joints.size() == actor.joint_nodes.size() && weights.size() == actor.targets.size(),
                     "invalid actor pose size");
-            for (size_t j = 0; j < pose.joints.size(); ++j)
-                std::memcpy(base + (size_t(range.jointBase) + j) * 64, pose.joints[j].data(), 64);
-            if (!pose.weights.empty())
-                std::memcpy(weightsBase + size_t(range.targetBase) * 4, pose.weights.data(),
-                            pose.weights.size() * 4);
+            for (size_t j = 0; j < joints.size(); ++j)
+                std::memcpy(base + (size_t(range.jointBase) + j) * 64, joints[j].data(), 64);
+            if (!weights.empty())
+                std::memcpy(weightsBase + size_t(range.targetBase) * 4, weights.data(), weights.size() * 4);
         }
     }
     void createDeform() {
@@ -2356,6 +2392,58 @@ void World::setRestirDI(bool enabled) {
     }
 }
 void World::setPointLights(std::span<const VeraPointLight> lights) { impl->setLights(lights); }
+uint32_t World::actorCount() const noexcept { return impl->hasActors() ? uint32_t(impl->actorSet->list.size()) : 0; }
+VeraActorInfo World::actorInfo(uint32_t actor) const {
+    require(actor < actorCount(), "Invalid actor index");
+    const auto &a = impl->actorSet->list[actor];
+    VeraActorInfo info{};
+    const size_t n = std::min(a.name.size(), sizeof(info.name) - 1);
+    std::memcpy(info.name, a.name.data(), n);
+    info.name[n] = 0;
+    info.joint_count = uint32_t(a.joint_nodes.size());
+    info.target_count = uint32_t(a.targets.size());
+    info.clip_count = uint32_t(a.clips.size());
+    return info;
+}
+void World::playActor(uint32_t actor, uint32_t clip, float startSeconds, uint32_t loop) {
+    require(actor < actorCount(), "Invalid actor index");
+    const auto &a = impl->actorSet->list[actor];
+    require(clip < a.clips.size(), "Invalid actor clip");
+    require(std::isfinite(startSeconds), "Invalid actor start time");
+    require(loop <= 1, "Invalid actor loop flag");
+    auto &host = impl->actorHost[actor];
+    host.clip = int(clip);
+    host.start = startSeconds;
+    host.loop = loop;
+    host.hostJoints = host.hostWeights = false;
+    host.joints.clear();
+    host.weights.clear();
+}
+void World::setActorJoints(uint32_t actor, const float *matrices4x4, uint32_t count) {
+    require(actor < actorCount(), "Invalid actor index");
+    const auto &a = impl->actorSet->list[actor];
+    require(count == a.joint_nodes.size() && count == a.inverse_bind.size(), "Joint count mismatch");
+    require(!count || matrices4x4, "Missing actor joint matrices");
+    for (size_t i = 0; i < size_t(count) * 16; ++i)
+        require(std::isfinite(matrices4x4[i]), "Non-finite actor joint matrix");
+    auto pose = assets::skinFromGlobals(a, matrices4x4, count);
+    auto &host = impl->actorHost[actor];
+    host.joints = std::move(pose.joints);
+    host.hostJoints = true;
+}
+void World::setActorWeights(uint32_t actor, const float *weights, uint32_t count) {
+    require(actor < actorCount(), "Invalid actor index");
+    const auto &a = impl->actorSet->list[actor];
+    require(count == a.targets.size(), "Morph weight count mismatch");
+    require(!count || weights, "Missing actor morph weights");
+    for (size_t i = 0; i < count; ++i)
+        require(std::isfinite(weights[i]), "Non-finite actor morph weight");
+    auto &host = impl->actorHost[actor];
+    host.weights.clear();
+    if (count)
+        host.weights.assign(weights, weights + count);
+    host.hostWeights = true;
+}
 void World::control(bool pause, bool evict) {
     impl->stream->pause(pause);
     if (evict) {

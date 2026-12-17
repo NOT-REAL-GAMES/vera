@@ -34,6 +34,27 @@ class Renderer {
         if (!vera_select_camera(get(), name))
             throw std::runtime_error(vera_error());
     }
+    uint32_t actorCount() const noexcept { return vera_actor_count(get()); }
+    VeraActorInfo actorInfo(uint32_t actor) const {
+        VeraActorInfo result{};
+        if (!vera_actor_info(get(), actor, &result))
+            throw std::runtime_error(vera_error());
+        return result;
+    }
+    void playActor(uint32_t actor, uint32_t clip, float startSeconds = 0.f, bool loop = false) {
+        if (!vera_actor_play(get(), actor, clip, startSeconds, loop ? 1u : 0u))
+            throw std::runtime_error(vera_error());
+    }
+    void setActorJoints(uint32_t actor, std::span<const float> matrices4x4) {
+        if (matrices4x4.size() % 16)
+            throw std::invalid_argument("Joint matrices must be 4x4");
+        if (!vera_actor_set_joints(get(), actor, matrices4x4.data(), uint32_t(matrices4x4.size() / 16)))
+            throw std::runtime_error(vera_error());
+    }
+    void setActorWeights(uint32_t actor, std::span<const float> weights) {
+        if (!vera_actor_set_weights(get(), actor, weights.data(), uint32_t(weights.size())))
+            throw std::runtime_error(vera_error());
+    }
     Vera *get() const noexcept { return handle.get(); }
     VeraBackend backend() const noexcept { return vera_backend(get()); }
     VeraFullRateGI fullRateGI() const noexcept { return vera_full_rate_gi(get()); }

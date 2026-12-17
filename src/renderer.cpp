@@ -414,6 +414,54 @@ int vera_set_restir_di(Vera *v, uint32_t enabled) try {
 #endif
 }
 CATCH(0)
+uint32_t vera_actor_count(Vera *v) {
+#ifdef VERA_HAS_WORLD
+    return v && v->world ? v->world->actorCount() : 0;
+#else
+    (void)v;
+    return 0;
+#endif
+}
+int vera_actor_info(Vera *v, uint32_t actor, VeraActorInfo *info) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world && info, "expected an actor scene and info output");
+    *info = v->world->actorInfo(actor);
+    return 1;
+#else
+    (void)v; (void)actor; (void)info;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
+int vera_actor_play(Vera *v, uint32_t actor, uint32_t clip, float start_seconds, uint32_t loop) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->playActor(actor, clip, start_seconds, loop);
+    return 1;
+#else
+    (void)v; (void)actor; (void)clip; (void)start_seconds; (void)loop;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
+int vera_actor_set_joints(Vera *v, uint32_t actor, const float *matrices4x4, uint32_t count) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->setActorJoints(actor, matrices4x4, count);
+    return 1;
+#else
+    (void)v; (void)actor; (void)matrices4x4; (void)count;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
+int vera_actor_set_weights(Vera *v, uint32_t actor, const float *weights, uint32_t count) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->setActorWeights(actor, weights, count);
+    return 1;
+#else
+    (void)v; (void)actor; (void)weights; (void)count;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
 void vera_destroy(Vera *v) { delete v; }
 int vera_render(Vera *v, const VeraFrame *f, VeraTicket *t) try {
     require(v && f && t, "null argument");

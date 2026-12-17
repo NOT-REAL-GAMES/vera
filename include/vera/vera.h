@@ -156,10 +156,29 @@ typedef struct VeraSceneStatus {
     uint32_t completed_groups, total_groups, resident_pages, total_pages;
     uint64_t reloads, importer_bytes, evictions, physical_bytes_read;
 } VeraSceneStatus;
+typedef struct VeraActorInfo {
+    char name[128];
+    uint32_t joint_count, target_count, clip_count;
+} VeraActorInfo;
 VERA_API Vera *vera_create_scene(const VeraConfig *, const char *scene_cache, const char *camera);
 VERA_API int vera_scene_status(Vera *, VeraSceneStatus *);
 VERA_API int vera_camera(Vera *, uint32_t index, VeraCamera *);
 VERA_API int vera_select_camera(Vera *, const char *name);
+// Actor controls for packs containing skinned or morphing nodes. Permanent
+// functions return 0 and set vera_error() on invalid indices or arguments.
+VERA_API uint32_t vera_actor_count(Vera *);
+VERA_API int vera_actor_info(Vera *, uint32_t actor, VeraActorInfo *);
+// Select built-in clip playback at frame.seconds + start_seconds. loop=0 clamps
+// at the last key; loop=1 wraps within the clip span. Clears manual joint and
+// weight overrides for this actor.
+VERA_API int vera_actor_play(Vera *, uint32_t actor, uint32_t clip, float start_seconds, uint32_t loop);
+// Global joint transforms in world space, row-major, ordered like the skin's
+// joint list. Vera multiplies each by its inverse bind matrix. Overrides the
+// built-in joint pose until changed or cleared by vera_actor_play.
+VERA_API int vera_actor_set_joints(Vera *, uint32_t actor, const float *matrices4x4, uint32_t count);
+// Morph target weights in target order. Overrides built-in weights until
+// changed or cleared by vera_actor_play.
+VERA_API int vera_actor_set_weights(Vera *, uint32_t actor, const float *weights, uint32_t count);
 VERA_API void vera_destroy(Vera *);
 VERA_API const char *vera_error(void); // thread local
 VERA_API VeraBackend vera_backend(Vera *);

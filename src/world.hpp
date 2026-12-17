@@ -12,6 +12,11 @@ class World {
     VeraFullRateGI fullRateGI() const;
     void setRestirDI(bool enabled);
     void setPointLights(std::span<const VeraPointLight> lights);
+    uint32_t actorCount() const noexcept;
+    VeraActorInfo actorInfo(uint32_t actor) const;
+    void playActor(uint32_t actor, uint32_t clip, float startSeconds, uint32_t loop);
+    void setActorJoints(uint32_t actor, const float *matrices4x4, uint32_t count);
+    void setActorWeights(uint32_t actor, const float *weights, uint32_t count);
     void record(VkCommandBuffer, VkQueryPool, uint32_t, Image &, Image &, Image &, const VeraFrame &,
                 VeraMetrics &, double, double traceMs, VkImageView motion);
     void control(bool pause, bool evict);
