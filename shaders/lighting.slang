@@ -92,7 +92,18 @@ float sunVisibility(float3 p) {
 [[vk::binding(1,0)]] ByteAddressBuffer vertices;
 [[vk::binding(2,0)]] StructuredBuffer<uint> indices;
 
+#if VERA_ACTORS
+[[vk::binding(34,0)]] ByteAddressBuffer actorVertices;
+[[vk::binding(35,0)]] StructuredBuffer<uint> actorIndices;
+bool actorPrimitive(uint primitive) { return (primitive & 0x80000000u) != 0; }
+#endif
 uint3 triangleOffsets(uint primitive) {
+#if VERA_ACTORS
+    if (actorPrimitive(primitive)) {
+        uint i = 3u * (primitive & 0x7fffffffu);
+        return uint3(actorIndices[i],actorIndices[i+1],actorIndices[i+2]) * 36u;
+    }
+#endif
     uint i = 3 * primitive;
     return uint3(indices[i],indices[i+1],indices[i+2]) * 36;
 }
@@ -128,6 +139,11 @@ uint3 triangleOffsets(uint primitive) {
 [[vk::binding(27,0)]] StructuredBuffer<uint> clusterSources;
 #endif
 uint candidateSource<let flags:uint>(inout RayQuery<flags> q) {
+#if VERA_ACTORS
+    uint instance = q.CandidateInstanceID();
+    if (instance & 0x80000000u)
+        return 0x80000000u | ((instance & 0x7fffffffu) + q.CandidatePrimitiveIndex());
+#endif
 #if VERA_OPT_HITORDER
     // The first geometry is opaque. Only the meshlet-ordered cutout suffix
     // can generate candidates, with the first hit record in the custom index.
@@ -146,6 +162,11 @@ uint candidateSource<let flags:uint>(inout RayQuery<flags> q) {
 #endif
 }
 uint committedSource<let flags:uint>(inout RayQuery<flags> q) {
+#if VERA_ACTORS
+    uint instance = q.CommittedInstanceID();
+    if (instance & 0x80000000u)
+        return 0x80000000u | ((instance & 0x7fffffffu) + q.CommittedPrimitiveIndex());
+#endif
 #if VERA_OPT_HITSPLIT
     // Each instance has one geometry and carries its first compact hit index.
     return q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
@@ -172,6 +193,28 @@ float2 hitUV(uint3 tri, float2 bary) {
     return asfloat(vertices.Load2(tri.x+24)) * (1.0-bary.x-bary.y)
          + asfloat(vertices.Load2(tri.y+24)) * bary.x + asfloat(vertices.Load2(tri.z+24)) * bary.y;
 }
+#if VERA_ACTORS
+float2 hitUVFor(uint primitive, uint3 tri, float2 bary) {
+    if (actorPrimitive(primitive)) {
+        return asfloat(actorVertices.Load2(tri.x+24)) * (1.0-bary.x-bary.y)
+             + asfloat(actorVertices.Load2(tri.y+24)) * bary.x
+             + asfloat(actorVertices.Load2(tri.z+24)) * bary.y;
+    }
+    return hitUV(tri, bary);
+}
+uint hitMaterialFor(uint primitive, uint3 tri) {
+    return actorPrimitive(primitive) ? actorVertices.Load(tri.x+32) : vertices.Load(tri.x+32);
+}
+float3 hitNormalFor(uint primitive, uint3 tri, float2 bary) {
+    if (actorPrimitive(primitive)) {
+        return asfloat(actorVertices.Load3(tri.x+12)) * (1.0-bary.x-bary.y)
+             + asfloat(actorVertices.Load3(tri.y+12)) * bary.x
+             + asfloat(actorVertices.Load3(tri.z+12)) * bary.y;
+    }
+    return asfloat(vertices.Load3(tri.x+12)) * (1.0-bary.x-bary.y)
+         + asfloat(vertices.Load3(tri.y+12)) * bary.x + asfloat(vertices.Load3(tri.z+12)) * bary.y;
+}
+#endif
 
 #if VERA_TEXTURE_ARRAY
 #if VERA_COMPACT_HITS
@@ -221,7 +264,11 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
         uint id = asuint(rec.d.w);
 #else
         uint3 tri = triangleOffsets(prim);
+#if VERA_ACTORS
+        uint id = hitMaterialFor(prim, tri);
+#else
         uint id = vertices.Load(tri.x+32);
+#endif
 #endif
         float cutoff = parameter(id,67);
         float alpha = parameter(id,53);
@@ -229,12 +276,21 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
             q.CommitNonOpaqueTriangleHit();
             continue;
         }
+#if VERA_ACTORS
+        uint3 textureRegion = actorMaterial(id) ? actorTextureRegion(id) : uint3(triple(id,68));
+#else
         uint3 textureRegion = uint3(triple(id,68));
+#endif
         if (all(textureRegion.yz > 0))
 #if VERA_TEXTURE_ARRAY
             alpha *= textureAlpha(textureRegion,recordUV(rec,q.CandidateTriangleBarycentrics()));
 #else
+#if VERA_ACTORS
+            alpha *= textureAlpha(textureRegion,hitUVFor(prim,tri,q.CandidateTriangleBarycentrics()),
+                                  actorMaterial(id));
+#else
             alpha *= textureAlpha(textureRegion,hitUV(tri,q.CandidateTriangleBarycentrics()));
+#endif
 #endif
         if (cutoff >= 0) {
             if (alpha < cutoff) continue;
@@ -276,10 +332,16 @@ float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out
                rec.c.yzw*hit.bary.x + rec.d.xyz*hit.bary.y;
 #else
     uint3 tri = triangleOffsets(hit.primitive);
+#if VERA_ACTORS
+    float2 uv = hitUVFor(hit.primitive,tri,hit.bary);
+    uint id = hitMaterialFor(hit.primitive,tri);
+    float3 n = hitNormalFor(hit.primitive,tri,hit.bary);
+#else
     float2 uv = hitUV(tri,hit.bary);
     uint id = vertices.Load(tri.x + 32);
     float3 n = asfloat(vertices.Load3(tri.x+12)) * (1-hit.bary.x-hit.bary.y)
              + asfloat(vertices.Load3(tri.y+12)) * hit.bary.x + asfloat(vertices.Load3(tri.z+12)) * hit.bary.y;
+#endif
 #endif
     n = safeNormal(n,-direction);
     if (dot(n,direction)>0) n = -n;

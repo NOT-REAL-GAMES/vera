@@ -1,7 +1,7 @@
 """Offline geometry, animation and OpenPBR conversion to Vera's three-LOD tiles."""
 from __future__ import annotations
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import math
@@ -165,13 +165,289 @@ def quat_matrix(q):
                      [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)]])
 
 
-def transform(node):
+def quat_from_matrix(r):
+    """xyzw quaternion for a 3x3 rotation matrix."""
+    m = np.asarray(r, dtype=float)
+    tr = m[0,0] + m[1,1] + m[2,2]
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        w = .25 * s
+        x = (m[2,1] - m[1,2]) / s
+        y = (m[0,2] - m[2,0]) / s
+        z = (m[1,0] - m[0,1]) / s
+    elif m[0,0] > m[1,1] and m[0,0] > m[2,2]:
+        s = math.sqrt(1.0 + m[0,0] - m[1,1] - m[2,2]) * 2
+        w = (m[2,1] - m[1,2]) / s
+        x = .25 * s
+        y = (m[0,1] + m[1,0]) / s
+        z = (m[0,2] + m[2,0]) / s
+    elif m[1,1] > m[2,2]:
+        s = math.sqrt(1.0 + m[1,1] - m[0,0] - m[2,2]) * 2
+        w = (m[0,2] - m[2,0]) / s
+        x = (m[0,1] + m[1,0]) / s
+        y = .25 * s
+        z = (m[1,2] + m[2,1]) / s
+    else:
+        s = math.sqrt(1.0 + m[2,2] - m[0,0] - m[1,1]) * 2
+        w = (m[1,0] - m[0,1]) / s
+        x = (m[0,2] + m[2,0]) / s
+        y = (m[1,2] + m[2,1]) / s
+        z = .25 * s
+    q = np.array([x,y,z,w], dtype=float)
+    return q / max(float(np.linalg.norm(q)), 1e-20)
+
+
+def decompose_matrix(m):
+    """Translation, xyzw rotation and scale from a row-major 4x4 matrix."""
+    m = np.asarray(m, dtype=float)
+    check(m.shape == (4,4) and np.isfinite(m).all(), 'Invalid node matrix')
+    t = m[:3,3].copy()
+    linear = m[:3,:3]
+    scale = np.linalg.norm(linear, axis=0)
+    check(np.all(scale > 1e-12), 'Singular node matrix')
+    rot = linear / scale
+    if np.linalg.det(rot) < 0:
+        scale[0] = -scale[0]
+        rot[:,0] = -rot[:,0]
+    return t, quat_from_matrix(rot), scale
+
+
+def node_trs(node):
     if 'matrix' in node:
-        return np.array(node['matrix'],dtype=float).reshape(4,4).T
-    t = np.eye(4)
-    t[:3,:3] = quat_matrix(node.get('rotation',[0,0,0,1])) * node.get('scale',[1]*3)
-    t[:3,3] = node.get('translation',[0]*3)
-    return t
+        return decompose_matrix(np.array(node['matrix'],dtype=float).reshape(4,4).T)
+    return (np.array(node.get('translation',[0,0,0]),dtype=float),
+            np.array(node.get('rotation',[0,0,0,1]),dtype=float),
+            np.array(node.get('scale',[1,1,1]),dtype=float))
+
+
+def trs_matrix(t, r, s):
+    m = np.eye(4)
+    m[:3,:3] = quat_matrix(r) * np.asarray(s, dtype=float)[None,:]
+    m[:3,3] = np.asarray(t, dtype=float)
+    return m
+
+
+def transform(node):
+    return trs_matrix(*node_trs(node))
+
+
+MAX_JOINTS = 256
+MAX_TARGETS = 64
+
+
+@dataclass
+class ClipSampler:
+    interpolation: str
+    width: int
+    times: np.ndarray
+    values: np.ndarray
+
+
+@dataclass
+class ClipChannel:
+    target_node: int
+    path: str
+    sampler: int
+
+
+@dataclass
+class Clip:
+    name: str
+    samplers: list
+    channels: list
+
+
+@dataclass
+class ActorNode:
+    parent: int
+    gltf_index: int
+    translation: np.ndarray
+    rotation: np.ndarray
+    scale: np.ndarray
+    name: str
+
+
+def compute_normals(points, triangles):
+    n = np.zeros_like(points, dtype=float)
+    a,b,c = points[triangles[:,0]], points[triangles[:,1]], points[triangles[:,2]]
+    face = np.cross(b-a, c-a)
+    for corner in range(3):
+        np.add.at(n, triangles[:,corner], face)
+    return unit(n)
+
+
+@dataclass
+class Actor:
+    name: str
+    vertices: np.ndarray
+    indices: np.ndarray
+    materials: list
+    texels: bytes
+    joints: np.ndarray
+    weights: np.ndarray
+    targets: list
+    default_weights: np.ndarray
+    nodes: list
+    joint_nodes: list
+    inverse_bind: np.ndarray
+    mesh_node: int
+    clips: list
+    bind_center: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    bind_radius: float = 0.0
+    animated_center: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    animated_radius: float = 0.0
+    gltf_joint_nodes: list = field(default_factory=list)
+
+    def rest_trs(self):
+        return [(n.translation.copy(), n.rotation.copy(), n.scale.copy()) for n in self.nodes]
+
+    def global_matrices(self, trs):
+        n = len(self.nodes)
+        out = [None] * n
+        active = set()
+        def get(i):
+            if out[i] is not None:
+                return out[i]
+            check(i not in active, 'Actor node cycle')
+            active.add(i)
+            t,r,s = trs[i]
+            local = trs_matrix(t,r,s)
+            p = self.nodes[i].parent
+            out[i] = local if p < 0 else get(p) @ local
+            active.remove(i)
+            return out[i]
+        for i in range(n):
+            get(i)
+        return out
+
+    def sample_clip(self, clip_index, time):
+        trs = self.rest_trs()
+        weights = np.asarray(self.default_weights, dtype=float).copy()
+        if clip_index is not None and 0 <= clip_index < len(self.clips):
+            clip = self.clips[clip_index]
+            node_map = {node.gltf_index: i for i,node in enumerate(self.nodes)}
+            mesh_gltf = self.nodes[self.mesh_node].gltf_index
+            for channel in clip.channels:
+                i = node_map.get(channel.target_node)
+                if i is None:
+                    continue
+                sampler = clip.samplers[channel.sampler]
+                value = sample(sampler.times, sampler.values, time, sampler.interpolation,
+                               channel.path == 'rotation')
+                if channel.path == 'weights':
+                    if channel.target_node == mesh_gltf:
+                        weights = np.asarray(value, dtype=float).copy()
+                else:
+                    t,r,s = trs[i]
+                    if channel.path == 'translation':
+                        t = np.asarray(value, dtype=float)
+                    elif channel.path == 'rotation':
+                        r = np.asarray(value, dtype=float)
+                    elif channel.path == 'scale':
+                        s = np.asarray(value, dtype=float)
+                    trs[i] = (t,r,s)
+        return self.global_matrices(trs), weights
+
+    def skin_matrices(self, joint_globals):
+        return np.matmul(np.asarray(joint_globals, dtype=float)[self.joint_nodes], self.inverse_bind)
+
+    def deform(self, joint_globals, weights):
+        pos = self.vertices[:,0:3].astype(float).copy()
+        nrm = self.vertices[:,3:6].astype(float).copy()
+        weights = np.asarray(weights, dtype=float)
+        for t, (vi, pd, nd) in enumerate(self.targets):
+            w = float(weights[t]) if t < len(weights) else 0.0
+            if w != 0 and len(vi):
+                np.add.at(pos, vi, w * pd)
+                np.add.at(nrm, vi, w * nd)
+        skin = self.skin_matrices(joint_globals)
+        blended = np.einsum('nk,nkij->nij', self.weights.astype(float), skin[self.joints])
+        pos_h = np.concatenate([pos, np.ones((len(pos),1))], axis=1)
+        out_pos = np.einsum('nij,nj->ni', blended, pos_h)[:,:3]
+        out_nrm = np.einsum('nij,nj->ni', blended[:,:3,:3], nrm)
+        out_nrm = unit(out_nrm)
+        return out_pos, out_nrm
+
+    def bounds_for(self, joint_globals, weights):
+        pos, _ = self.deform(joint_globals, weights)
+        lo, hi = pos.min(axis=0), pos.max(axis=0)
+        center = (lo + hi) * .5
+        radius = float(np.linalg.norm(pos - center, axis=1).max())
+        return center, radius
+
+    def geometry_bytes(self):
+        verts = np.ascontiguousarray(self.vertices, dtype='<f4')
+        indices = np.ascontiguousarray(self.indices, dtype='<u4')
+        materials = b''.join(struct.pack('<72f', *m) for m in self.materials)
+        texels = bytes(self.texels)
+        check(len(texels) % 4 == 0, 'Invalid actor texel count')
+        return struct.pack('<4I', len(verts), indices.size, len(self.materials), len(texels)//4) + \
+               verts.tobytes() + indices.tobytes() + materials + texels
+
+    def skin_bytes(self):
+        n = len(self.vertices)
+        w = np.clip(self.weights.astype(float), 0, None)
+        w = w / np.maximum(w.sum(axis=1, keepdims=True), 1e-20)
+        q = np.floor(w * 65535.0 + .5).astype(np.int64)
+        diff = 65535 - q.sum(axis=1)
+        idx = np.argmax(q, axis=1)
+        q[np.arange(n), idx] += diff
+        q = np.clip(q, 0, 65535).astype('<u2')
+        j = self.joints.astype('<u2')
+        data = np.concatenate([j, q], axis=1).astype('<u2')
+        return struct.pack('<4I', n, 0, 0, 0) + data.tobytes()
+
+    def morph_bytes(self):
+        out = bytearray(struct.pack('<I', len(self.targets)))
+        out += np.asarray(self.default_weights, dtype='<f4').tobytes()
+        for vi, pd, nd in self.targets:
+            vi = np.asarray(vi, dtype='<u4')
+            pd = np.asarray(pd, dtype='<f4').reshape(-1,3)
+            nd = np.asarray(nd, dtype='<f4').reshape(-1,3)
+            check(len(vi) == len(pd) == len(nd), 'Invalid morph target')
+            out += struct.pack('<I', len(vi))
+            if len(vi):
+                arr = np.empty((len(vi), 7), dtype='<u4')
+                arr[:,0] = vi
+                arr[:,1:4] = pd.view('<u4')
+                arr[:,4:7] = nd.view('<u4')
+                out += arr.tobytes()
+        return bytes(out)
+
+    def skeleton_bytes(self):
+        name = self.name.encode('utf-8')
+        out = bytearray(struct.pack('<4I', len(self.nodes), len(self.joint_nodes), self.mesh_node, len(name)))
+        out += name
+        for node in self.nodes:
+            n = node.name.encode('utf-8')
+            out += struct.pack('<ii3f4f3fI', node.parent, node.gltf_index,
+                               *node.translation, *node.rotation, *node.scale, len(n))
+            out += n
+        out += np.asarray(self.joint_nodes, dtype='<u4').tobytes()
+        ibm = np.asarray(self.inverse_bind, dtype='<f4').transpose(0,2,1)
+        out += ibm.tobytes()
+        return bytes(out)
+
+    def clips_bytes(self):
+        interp = {'LINEAR':0, 'STEP':1, 'CUBICSPLINE':2}
+        paths = {'translation':0, 'rotation':1, 'scale':2, 'weights':3}
+        out = bytearray(struct.pack('<I', len(self.clips)))
+        for clip in self.clips:
+            name = clip.name.encode('utf-8')
+            out += struct.pack('<I', len(name)) + name
+            out += struct.pack('<II', len(clip.samplers), len(clip.channels))
+            for s in clip.samplers:
+                times = np.asarray(s.times, dtype='<f4').ravel()
+                values = np.asarray(s.values, dtype='<f4').reshape(-1, s.width)
+                out += struct.pack('<4I', interp[s.interpolation], s.width, len(times), values.size)
+                out += times.tobytes() + values.tobytes()
+            for c in clip.channels:
+                out += struct.pack('<3I', c.target_node, paths[c.path], c.sampler)
+        return bytes(out)
+
+    def blocks(self):
+        return [self.geometry_bytes(), self.skin_bytes(), self.morph_bytes(),
+                self.skeleton_bytes(), self.clips_bytes()]
 
 
 def sample(times, data, when, kind, rotation):
@@ -325,19 +601,106 @@ class Gltf:
         self.materials[i] = result
         return result
 
-    def pose(self, seconds):
-        """Write the first animation's values at one time into the nodes."""
+    def node_trs(self, i):
+        return node_trs(self.doc['nodes'][i])
+
+    def parents(self):
+        nodes = self.doc.get('nodes',[])
+        parent = [-1] * len(nodes)
+        for i,n in enumerate(nodes):
+            for c in n.get('children',[]):
+                check(isinstance(c,int) and 0 <= c < len(nodes), 'Invalid child node')
+                check(parent[c] == -1, 'Node has multiple parents')
+                parent[c] = i
+        return parent
+
+    def sample_animation(self, anim_index, seconds):
+        """Sample one animation without mutating the document."""
         doc = self.doc
         nodes = doc.get('nodes',[])
-        if doc.get('animations'):
-            anim = doc['animations'][0]
+        anims = doc.get('animations',[])
+        trs, weights = {}, {}
+        if not anims:
+            return trs, weights
+        check(0 <= anim_index < len(anims), 'Invalid animation index')
+        anim = anims[anim_index]
+        for channel in anim['channels']:
+            target = channel['target']
+            key = target['path']
+            node_index = target.get('node')
+            check(isinstance(node_index,int) and 0 <= node_index < len(nodes), 'Invalid animation target node')
+            check(key in ('translation','rotation','scale','weights'), f'Unsupported animation target {key}')
+            s = anim['samplers'][channel['sampler']]
+            times = self.accessor(s['input']).ravel()
+            data = self.accessor(s['output'])
+            kind = s.get('interpolation','LINEAR')
+            check(kind in ('LINEAR','STEP','CUBICSPLINE'), 'Unsupported animation interpolation '+kind)
+            if key == 'weights':
+                mesh_index = nodes[node_index].get('mesh')
+                check(mesh_index is not None, 'Weights animation target has no mesh')
+                mesh = doc['meshes'][mesh_index]
+                target_count = max((len(p.get('targets',[])) for p in mesh['primitives']), default=0)
+                check(target_count > 0, 'Weights animation target mesh has no morph targets')
+                check(data.shape[1] == 1, 'Invalid weights animation output')
+                expected = len(times) * (3 if kind=='CUBICSPLINE' else 1) * target_count
+                check(data.size == expected, 'Invalid weights animation output count')
+                values = data.reshape(len(times)*(3 if kind=='CUBICSPLINE' else 1), target_count)
+                weights[node_index] = sample(times, values, seconds, kind, False)
+            else:
+                width = 4 if key == 'rotation' else 3
+                check(data.shape[1] == width, f'Invalid {key} animation output width')
+                trs.setdefault(node_index, {})[key] = sample(times, data, seconds, kind, key=='rotation')
+        return trs, weights
+
+    def pose(self, seconds):
+        """Write the first animation's TRS values at one time into the nodes."""
+        doc = self.doc
+        nodes = doc.get('nodes',[])
+        if not doc.get('animations'):
+            return
+        trs, _ = self.sample_animation(0, seconds)
+        for i, updates in trs.items():
+            nodes[i].pop('matrix', None)
+            nodes[i].update(updates)
+
+    def clips_for_nodes(self, node_set):
+        clips = []
+        for anim in self.doc.get('animations',[]):
+            samplers, channels, sampler_map = [], [], {}
             for channel in anim['channels']:
                 target = channel['target']
                 key = target['path']
-                check(key in ('translation','rotation','scale'),f'Unsupported animation target {key}')
+                node_index = target.get('node')
+                if node_index not in node_set:
+                    continue
+                check(key in ('translation','rotation','scale','weights'), f'Unsupported animation target {key}')
                 s = anim['samplers'][channel['sampler']]
-                nodes[target['node']][key] = sample(self.accessor(s['input']),self.accessor(s['output']),
-                                                    seconds,s.get('interpolation','LINEAR'),key=='rotation')
+                times = self.accessor(s['input']).ravel().astype('<f4')
+                data = self.accessor(s['output'])
+                kind = s.get('interpolation','LINEAR')
+                check(kind in ('LINEAR','STEP','CUBICSPLINE'), 'Unsupported animation interpolation '+kind)
+                if key == 'weights':
+                    mesh_index = self.doc['nodes'][node_index].get('mesh')
+                    check(mesh_index is not None, 'Weights animation target has no mesh')
+                    mesh = self.doc['meshes'][mesh_index]
+                    target_count = max((len(p.get('targets',[])) for p in mesh['primitives']), default=0)
+                    check(target_count > 0, 'Weights animation target mesh has no morph targets')
+                    width = target_count
+                    expected = len(times) * width * (3 if kind=='CUBICSPLINE' else 1)
+                    check(data.size == expected, 'Invalid animation output count')
+                    values = data.reshape(-1, target_count)
+                else:
+                    width = 4 if key == 'rotation' else 3
+                    check(data.shape[1] == width, f'Invalid {key} animation output width')
+                    values = data.astype('<f4')
+                expected = len(times) * width * (3 if kind=='CUBICSPLINE' else 1)
+                check(values.size == expected, 'Invalid animation output count')
+                if channel['sampler'] not in sampler_map:
+                    sampler_map[channel['sampler']] = len(samplers)
+                    samplers.append(ClipSampler(kind, width, times, values.astype('<f4')))
+                channels.append(ClipChannel(node_index, key, sampler_map[channel['sampler']]))
+            clips.append(Clip(anim.get('name', f'animation_{len(clips)}'), samplers, channels))
+        return clips
 
     def roots(self):
         doc = self.doc
@@ -432,11 +795,270 @@ class Gltf:
         return 1+max((len(self.lods(materials[p['material']],len(materials),'material'))
                       for p in mesh['primitives'] if p.get('material') is not None),default=0)
 
-    def tiles(self, seconds):
+    def node_has_actor(self, node):
+        if 'mesh' not in node:
+            return False
+        if 'skin' in node:
+            return True
+        mesh = self.doc['meshes'][node['mesh']]
+        return any(p.get('targets') for p in mesh['primitives'])
+
+    def actor_nodes(self):
+        nodes = self.doc.get('nodes',[])
+        stand_ins = self.lod_nodes()
+        return {i for i,n in enumerate(nodes) if i not in stand_ins and self.node_has_actor(n)}
+
+    def actor_for_node(self, node_index):
         doc = self.doc
         nodes = doc.get('nodes',[])
-        self.pose(seconds)
+        node = nodes[node_index]
+        check('mesh' in node, 'Actor node without a mesh')
+        check('EXT_mesh_gpu_instancing' not in node.get('extensions',{}),
+              'Instancing is not supported on deforming actors')
+        mesh_index = node['mesh']
+        check(isinstance(mesh_index,int) and not isinstance(mesh_index,bool) and
+              0 <= mesh_index < len(doc.get('meshes',[])), 'Invalid mesh index')
+        mesh = doc['meshes'][mesh_index]
+        prims = mesh['primitives']
+        check(prims, 'Actor mesh has no primitives')
+        target_counts = [len(p.get('targets',[])) for p in prims]
+        check(len(set(target_counts)) == 1, 'All primitives of a morphing mesh must have the same target count')
+        target_count = target_counts[0]
+        check(target_count <= MAX_TARGETS, f'Actor exceeds the {MAX_TARGETS} morph target limit')
+        skin_index = node.get('skin')
+        check(skin_index is None or (isinstance(skin_index,int) and not isinstance(skin_index,bool) and
+                                     0 <= skin_index < len(doc.get('skins',[]))), 'Invalid skin index')
+        skeleton_root = None
+        if skin_index is not None:
+            skin = doc['skins'][skin_index]
+            check(isinstance(skin.get('joints'),list), 'Skin joints must be a list')
+            joints_gltf = list(skin['joints'])
+            check(0 < len(joints_gltf) <= MAX_JOINTS, f'Actor exceeds the {MAX_JOINTS} joint limit')
+            check(all(isinstance(j,int) and 0 <= j < len(nodes) for j in joints_gltf), 'Invalid skin joint')
+            if 'inverseBindMatrices' in skin:
+                ibm = self.accessor(skin['inverseBindMatrices']).astype(float)
+                check(ibm.shape == (len(joints_gltf),16), 'Invalid inverse bind matrix count')
+                ibm = ibm.reshape(len(joints_gltf),4,4).transpose(0,2,1)
+            else:
+                ibm = np.tile(np.eye(4), (len(joints_gltf),1,1))
+            check(np.isfinite(ibm).all(), 'Non-finite inverse bind matrix')
+            skeleton_root = skin.get('skeleton')
+        else:
+            check(target_count > 0, 'Actor node has neither a skin nor morph targets')
+            joints_gltf = [node_index]
+            ibm = np.eye(4)[None,:,:]
+        actor_mesh = Mesh()
+        mat_cache = {}
+        verts_parts, idx_parts, joints_parts, weights_parts = [], [], [], []
+        target_entries = [[] for _ in range(target_count)]
+        vertex_offset = 0
+        for prim in prims:
+            points, ids, appearance, normals, uv = self.primitive(prim, 0)
+            points = np.asarray(points, dtype=float)
+            ids = np.asarray(ids, dtype=np.int64).reshape(-1,3)
+            check(len(points) and len(ids), 'Expected non-empty triangle mesh')
+            check(ids.min() >= 0 and ids.max() < len(points), 'Out-of-range vertex index')
+            if normals is None:
+                normals = compute_normals(points, ids)
+            else:
+                normals = unit(np.asarray(normals, dtype=float))
+            check(normals.shape == points.shape, 'Wrong normal count')
+            if uv is None:
+                uv = np.zeros((len(points),2))
+            uv = np.asarray(uv, dtype=float)
+            if appearance.uv_transform is not None:
+                t = appearance.uv_transform
+                a = t.get('rotation',0)
+                uv = (uv * t.get('scale',[1,1])) @ np.array([[math.cos(a), math.sin(a)],[-math.sin(a),math.cos(a)]])
+                uv += t.get('offset',[0,0])
+            check(uv.shape == (len(points),2), 'Wrong UV count')
+            key = prim.get('material')
+            if key not in mat_cache:
+                mat_cache[key] = appearance.to_mesh(actor_mesh, 2)
+            mat_index = mat_cache[key]
+            attrs = prim['attributes']
+            if skin_index is not None:
+                check('JOINTS_0' in attrs and 'WEIGHTS_0' in attrs,
+                      'Skinned primitive is missing JOINTS_0 or WEIGHTS_0')
+                ja = doc['accessors'][attrs['JOINTS_0']]
+                check(ja['componentType'] in (5121,5123), 'JOINTS_0 must use unsigned byte or short')
+                check(not ja.get('normalized'), 'JOINTS_0 must not be normalized')
+                j = self.accessor(attrs['JOINTS_0'])
+                check(j.shape == (len(points),4), 'JOINTS_0 must be VEC4')
+                j = j.astype(np.int64)
+                wa = doc['accessors'][attrs['WEIGHTS_0']]
+                check(wa['componentType'] in (5121,5123,5126),
+                      'WEIGHTS_0 must use unsigned byte, short or float')
+                w = self.accessor(attrs['WEIGHTS_0']).astype(float)
+                if wa['componentType'] != 5126 and not wa.get('normalized'):
+                    w /= np.iinfo(np.dtype({5121:'u1',5123:'<u2'}[wa['componentType']])).max
+                check(w.shape == (len(points),4), 'WEIGHTS_0 must be VEC4')
+                if 'JOINTS_1' in attrs or 'WEIGHTS_1' in attrs:
+                    warnings.warn(f'{self.path}: actor {node_index} has more than four skin influences; '
+                                  'JOINTS_1/WEIGHTS_1 dropped')
+                check(np.isfinite(w).all() and np.all(w >= 0), 'Invalid skin weights')
+                sums = w.sum(axis=1)
+                check(np.all(sums > 0), 'Vertex has zero skin weight')
+                w = w / sums[:,None]
+                check(np.all(j >= 0) and np.all(j < len(joints_gltf)), 'Joint index out of range')
+            else:
+                check('JOINTS_0' not in attrs and 'WEIGHTS_0' not in attrs,
+                      'Skin attributes without a skin')
+                j = np.zeros((len(points),4), dtype=np.int64)
+                w = np.zeros((len(points),4), dtype=float)
+                w[:,0] = 1.0
+            targets = prim.get('targets',[])
+            for t in range(target_count):
+                target = targets[t] if t < len(targets) else {}
+                pos_delta = self.accessor(target['POSITION']).astype(float) if 'POSITION' in target else np.zeros((len(points),3))
+                nrm_delta = self.accessor(target['NORMAL']).astype(float) if 'NORMAL' in target else np.zeros((len(points),3))
+                check(pos_delta.shape == (len(points),3) and nrm_delta.shape == (len(points),3),
+                      'Wrong morph target count')
+                mask = np.any(pos_delta != 0, axis=1) | np.any(nrm_delta != 0, axis=1)
+                if np.any(mask):
+                    local_ids = np.nonzero(mask)[0]
+                    target_entries[t].append((local_ids + vertex_offset, pos_delta[mask], nrm_delta[mask]))
+            v = np.zeros((len(points),9), dtype='<f4')
+            v[:,0:3], v[:,3:6], v[:,6:8] = points, normals, uv
+            v.view('<u4')[:,8] = mat_index
+            verts_parts.append(v)
+            idx_parts.append(ids + vertex_offset)
+            joints_parts.append(j.astype('<u2'))
+            weights_parts.append(w.astype('<f4'))
+            vertex_offset += len(points)
+        vertices = np.concatenate(verts_parts, axis=0)
+        indices = np.concatenate(idx_parts, axis=0).astype('<u4')
+        joints = np.concatenate(joints_parts, axis=0)
+        weights = np.concatenate(weights_parts, axis=0)
+        targets = []
+        for t in range(target_count):
+            if target_entries[t]:
+                vi = np.concatenate([e[0] for e in target_entries[t]]).astype('<u4')
+                pd = np.concatenate([e[1] for e in target_entries[t]], axis=0).astype('<f4')
+                nd = np.concatenate([e[2] for e in target_entries[t]], axis=0).astype('<f4')
+            else:
+                vi = np.zeros(0, dtype='<u4')
+                pd = np.zeros((0,3), dtype='<f4')
+                nd = np.zeros((0,3), dtype='<f4')
+            targets.append((vi, pd, nd))
+        materials = [list(struct.unpack_from('<72f', actor_mesh.materials, i*288))
+                     for i in range(len(actor_mesh.materials)//288)]
+        texels = bytes(actor_mesh.texels)
+        if 'weights' in node:
+            dw = np.asarray(node['weights'], dtype=float)
+        elif 'weights' in mesh:
+            dw = np.asarray(mesh['weights'], dtype=float)
+        else:
+            dw = np.zeros(target_count, dtype=float)
+        check(dw.shape == (target_count,), 'Morph weight count does not match targets')
+        check(np.isfinite(dw).all(), 'Non-finite morph weight')
+        parents = self.parents()
+        needed = set()
+        def add_ancestors(i):
+            seen = set()
+            while i >= 0:
+                check(i not in seen, 'glTF scene cycle')
+                seen.add(i)
+                needed.add(i)
+                i = parents[i]
+        for j in joints_gltf:
+            add_ancestors(j)
+        add_ancestors(node_index)
+        if skeleton_root is not None:
+            check(isinstance(skeleton_root,int) and 0 <= skeleton_root < len(nodes), 'Invalid skeleton root')
+            add_ancestors(skeleton_root)
+        ordered = sorted(needed)
+        node_map = {g:i for i,g in enumerate(ordered)}
+        actor_nodes = []
+        for g in ordered:
+            n = nodes[g]
+            t,r,s = node_trs(n)
+            actor_nodes.append(ActorNode(node_map.get(parents[g],-1), g, t, r, s,
+                                         n.get('name', f'node_{g}')))
+        actor = Actor(
+            name=node.get('name', f'actor_{node_index}'), vertices=vertices, indices=indices,
+            materials=materials, texels=texels, joints=joints, weights=weights, targets=targets,
+            default_weights=dw.astype('<f4'), nodes=actor_nodes,
+            joint_nodes=[node_map[g] for g in joints_gltf], inverse_bind=ibm,
+            mesh_node=node_map[node_index], clips=self.clips_for_nodes(needed),
+            gltf_joint_nodes=joints_gltf)
+        rest = actor.global_matrices(actor.rest_trs())
+        actor.bind_center, actor.bind_radius = actor.bounds_for(rest, actor.default_weights)
+        lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+        def include(globals, weights):
+            nonlocal lo, hi
+            pos, _ = actor.deform(globals, weights)
+            lo = np.minimum(lo, pos.min(axis=0))
+            hi = np.maximum(hi, pos.max(axis=0))
+        include(rest, actor.default_weights)
+        if target_count:
+            include(rest, np.zeros(target_count))
+            if target_count <= 16:
+                for t in range(target_count):
+                    w = np.zeros(target_count)
+                    w[t] = 1.0
+                    include(rest, w)
+        for ci, clip in enumerate(actor.clips):
+            times = set()
+            for s in clip.samplers:
+                ts = np.asarray(s.times, dtype=float).ravel()
+                times.update(ts.tolist())
+                if len(ts) > 1:
+                    times.update(((ts[:-1]+ts[1:])*.5).tolist())
+            if not times:
+                times = {0.0}
+            ts = sorted(times)
+            if len(ts) > 128:
+                ts = [ts[int(round(i*(len(ts)-1)/127))] for i in range(128)]
+            for t in ts:
+                g, w = actor.sample_clip(ci, t)
+                include(g, w)
+        center = (lo + hi) * .5
+        actor.animated_center = center
+        actor.animated_radius = float(np.linalg.norm(hi - center))
+        return actor
+
+    def build_actors(self):
+        return [self.actor_for_node(i) for i in sorted(self.actor_nodes())]
+
+    def bake_actor_tile(self, actor, seconds):
+        if actor.clips:
+            globals, weights = actor.sample_clip(0, seconds)
+        else:
+            globals, weights = actor.global_matrices(actor.rest_trs()), actor.default_weights
+        pos, nrm = actor.deform(globals, weights)
+        mesh = Mesh()
+        verts = actor.vertices.copy()
+        verts[:,0:3], verts[:,3:6] = pos, nrm
+        mesh.verts = bytearray(np.ascontiguousarray(verts, dtype='<f4').tobytes())
+        mesh.indices = bytearray(np.ascontiguousarray(actor.indices, dtype='<u4').tobytes())
+        mesh.materials = bytearray(b''.join(struct.pack('<72f', *m) for m in actor.materials))
+        mesh.texels = bytearray(actor.texels)
+        center = (pos.min(axis=0) + pos.max(axis=0)) * .5
+        radius = float(np.linalg.norm(pos - center, axis=1).max())
+        return (center, radius, lambda level: mesh)
+
+    def scene(self, seconds, bake_pose=False):
+        doc = self.doc
+        nodes = doc.get('nodes',[])
         stand_ins = self.lod_nodes()
+        actor_set = self.actor_nodes()
+        trs_updates, _ = self.sample_animation(0, seconds) if doc.get('animations') else ({}, {})
+        actors = []
+        if not bake_pose:
+            actors = [self.actor_for_node(i) for i in sorted(actor_set)]
+
+        def node_world(i, parent):
+            t,r,s = self.node_trs(i)
+            upd = trs_updates.get(i)
+            if upd:
+                if 'translation' in upd:
+                    t = np.asarray(upd['translation'], dtype=float)
+                if 'rotation' in upd:
+                    r = np.asarray(upd['rotation'], dtype=float)
+                if 'scale' in upd:
+                    s = np.asarray(upd['scale'], dtype=float)
+            return parent @ trs_matrix(t,r,s)
 
         def parts(node, world, material_level=0):
             check('mesh' in node, 'MSFT_lod level without a mesh')
@@ -449,11 +1071,14 @@ class Gltf:
         def visit(i, parent, ancestors):
             check(i not in ancestors and len(ancestors)<256, 'glTF scene cycle or excessive nesting')
             n = nodes[i]
-            world = parent @ transform(n)
-            check('skin' not in n, 'Skinning is not supported by the static pack')
+            world = node_world(i, parent)
             for j in n.get('children',[]):
                 if j not in stand_ins:
                     yield from visit(j,world,ancestors|{i})
+            if i in actor_set:
+                if bake_pose:
+                    yield self.bake_actor_tile(self.actor_for_node(i), seconds)
+                return
             if 'mesh' not in n:
                 return
             # This pack has no instance records, so each placement becomes geometry.
@@ -471,21 +1096,36 @@ class Gltf:
                     continue
                 for part in parts(n, world @ local):
                     yield make_lod_tile([[part]])
+        tiles = []
         for i in self.roots():
             if i not in stand_ins:
-                yield from visit(i,np.eye(4),set())
+                tiles.extend(visit(i,np.eye(4),set()))
+        return tiles, actors
+
+    def tiles(self, seconds):
+        return self.scene(seconds, bake_pose=False)[0]
+
+    def actors(self):
+        return self.build_actors()
 
 
-def import_tiles(path, seconds=0):
+def import_scene(path, seconds=0, bake_pose=False):
     path = Path(path)
     check(math.isfinite(seconds),'Non-finite animation time')
     ext = path.suffix.lower()
     if ext in ('.gltf','.glb'):
-        tiles = list(Gltf(path).tiles(seconds))
+        tiles, actors = Gltf(path).scene(seconds, bake_pose)
     elif ext in ('.usd','.usda','.usdc','.usdz','.mtlx'):
         from asset_usd import surface_tiles
-        tiles = list(surface_tiles(path,seconds))
+        tiles, actors = list(surface_tiles(path,seconds)), []
     else:
         raise ValueError(f'Unsupported asset format {ext}')
-    check(tiles,f'{path}: no renderable surfaces')
+    check(tiles or actors,f'{path}: no renderable surfaces')
+    return tiles, actors
+
+
+def import_tiles(path, seconds=0, bake_pose=False):
+    tiles, actors = import_scene(path, seconds, bake_pose)
+    if actors:
+        raise ValueError(f'{path}: scene contains deforming actors; use import_scene or --bake-pose')
     return tiles

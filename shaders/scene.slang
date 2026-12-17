@@ -99,9 +99,17 @@ Varying vsMain(Vertex a) {
 bool hasCoverage(uint id,float2 uv,float2 pos) {
     // Nonnegative opacity always passes a zero cutoff, including on masked draws.
     if (parameter(id,67) == 0.0 && parameter(id,53) >= 0.0) return true;
+#if VERA_ACTORS
+    uint3 region = actorMaterial(id) ? actorTextureRegion(id) : uint3(triple(id,68));
+#else
     uint3 region = uint3(triple(id,68));
+#endif
     float a = parameter(id,53);
+#if VERA_ACTORS
+    if (region.y != 0 && region.z != 0) a *= textureAlpha(region,uv,actorMaterial(id));
+#else
     if (region.y != 0 && region.z != 0) a *= textureAlpha(region,uv);
+#endif
     return covered(id,a,random(pixelSeed(uint2(pos))));
 }
 

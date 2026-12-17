@@ -1,13 +1,34 @@
 #ifndef VERA_DAY_FULL
 #define VERA_DAY_FULL 0
 #endif
+#ifndef VERA_ACTORS
+#define VERA_ACTORS 0
+#endif
 // Surface inputs follow vera::assets::Material. Keep scalar addressing explicit:
 // std430 float3 alignment differs from the packed asset format.
 [[vk::binding(0,0)]] ByteAddressBuffer materials;
 [[vk::binding(4,0)]] StructuredBuffer<uint> texels;
-
+#if VERA_ACTORS
+[[vk::binding(36,0)]] ByteAddressBuffer actorMaterials;
+[[vk::binding(37,0)]] StructuredBuffer<uint> actorTexels;
+bool actorMaterial(uint id) { return (id & 0x80000000u) != 0; }
+float parameter(uint id, uint offset) {
+    if (actorMaterial(id))
+        return asfloat(actorMaterials.Load((id & 0x7fffffffu) * 288 + offset * 4));
+    return asfloat(materials.Load(id * 288 + offset * 4));
+}
+float3 triple(uint id, uint offset) {
+    if (actorMaterial(id))
+        return asfloat(actorMaterials.Load3((id & 0x7fffffffu) * 288 + offset * 4));
+    return asfloat(materials.Load3(id * 288 + offset * 4));
+}
+uint3 actorTextureRegion(uint id) {
+    return uint3(asuint(parameter(id, 68)), uint(parameter(id, 69)), uint(parameter(id, 70)));
+}
+#else
 float parameter(uint id, uint offset) { return asfloat(materials.Load(id * 288 + offset * 4)); }
 float3 triple(uint id, uint offset) { return asfloat(materials.Load3(id * 288 + offset * 4)); }
+#endif
 
 struct Surface {
     uint materialId;
@@ -78,6 +99,17 @@ float4 texel(uint address) {
     float4 c = rawTexel(address);
     return float4(linearRGB(c.rgb), c.a);
 }
+#if VERA_ACTORS
+float4 rawTexel(uint address, bool actor) {
+    if (!actor) return rawTexel(address);
+    uint rgba = actorTexels[address];
+    return float4((uint4(rgba) >> uint4(0,8,16,24)) & 255) / 255.0;
+}
+float4 texel(uint address, bool actor) {
+    float4 c = rawTexel(address, actor);
+    return float4(linearRGB(c.rgb), c.a);
+}
+#endif
 
 // The bilinear footprint at repeated UVs crosses at most one edge per
 // axis. Avoid integer remainder by the variable texture dimensions.
@@ -94,26 +126,50 @@ uint4 footprint(uint3 region, float2 uv, out float2 f) {
 
 #include "texture_array.slang"
 float4 baseTexture(uint id, float2 uv) {
+#if VERA_ACTORS
+    uint3 region = actorMaterial(id) ? actorTextureRegion(id) : uint3(triple(id,68));
+#else
     uint3 region = uint3(triple(id,68));
+#endif
 #if VERA_TEXTURE_ARRAY
+#if VERA_ACTORS
+    if (!actorMaterial(id) && arrayTextureSize(region)) return sampleBaseArray(id,uv);
+#else
     if (arrayTextureSize(region)) return sampleBaseArray(id,uv);
+#endif
 #endif
     if (region.y == 0 || region.z == 0) return 1.0;
     float2 f;
     uint4 addr = footprint(region,uv,f);
+#if VERA_ACTORS
+    bool actor = actorMaterial(id);
+    return lerp(lerp(texel(addr.x, actor), texel(addr.y, actor), f.x),
+                lerp(texel(addr.z, actor), texel(addr.w, actor), f.x), f.y);
+#else
     return lerp(lerp(texel(addr.x), texel(addr.y), f.x),
                 lerp(texel(addr.z), texel(addr.w), f.x), f.y);
+#endif
 }
 
 // Paired textures use the same UV footprint. The second plane is linear,
 // stored directly after base RGBA with no padding between the two planes.
 void applyDetail(uint id, float2 uv, float3 bitangent, inout Surface s) {
     if (parameter(id,71) != -1.0) return;
+#if VERA_ACTORS
+    uint3 region = actorMaterial(id) ? actorTextureRegion(id) : uint3(triple(id,68));
+#else
     uint3 region = uint3(triple(id,68));
+#endif
     float2 f;
     uint4 addr = footprint(region,uv,f) + region.y*region.z;
+#if VERA_ACTORS
+    bool actor = actorMaterial(id);
+    float4 d = lerp(lerp(rawTexel(addr.x, actor), rawTexel(addr.y, actor), f.x),
+                    lerp(rawTexel(addr.z, actor), rawTexel(addr.w, actor), f.x), f.y);
+#else
     float4 d = lerp(lerp(rawTexel(addr.x),rawTexel(addr.y),f.x),
                     lerp(rawTexel(addr.z),rawTexel(addr.w),f.x),f.y);
+#endif
     float2 xy = d.xy*2.0-1.0;
     float3 n = s.geometry_normal, t = s.geometry_tangent;
     float3 b = cross(n,t);
@@ -136,6 +192,16 @@ float textureAlpha(uint3 region, float2 uv) {
     float4 alpha = float4(rgba >> 24) / 255.0;
     return lerp(lerp(alpha.x,alpha.y,f.x),lerp(alpha.z,alpha.w,f.x),f.y);
 }
+#if VERA_ACTORS
+float textureAlpha(uint3 region, float2 uv, bool actor) {
+    if (!actor) return textureAlpha(region, uv);
+    float2 f;
+    uint4 addr = footprint(region,uv,f);
+    uint4 rgba = uint4(actorTexels[addr.x],actorTexels[addr.y],actorTexels[addr.z],actorTexels[addr.w]);
+    float4 alpha = float4(rgba >> 24) / 255.0;
+    return lerp(lerp(alpha.x,alpha.y,f.x),lerp(alpha.z,alpha.w,f.x),f.y);
+}
+#endif
 
 bool covered(uint id, float alpha, float threshold) {
     float cutoff = parameter(id,67);

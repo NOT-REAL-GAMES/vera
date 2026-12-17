@@ -50,6 +50,7 @@ class Rays final {
     void tryCompact(VkCommandBuffer commands, uint32_t slot);
 #endif
     [[nodiscard]] VkAccelerationStructureKHR tlas() const;
+    [[nodiscard]] std::span<const VkAccelerationStructureInstanceKHR> instances() const;
     [[nodiscard]] VkDeviceSize allocatedBytes() const;
 #if VERA_OPT_CLASLOCAL || VERA_OPT_HITORDER
     [[nodiscard]] std::vector<uint32_t> takeClusterOrder();
@@ -57,6 +58,32 @@ class Rays final {
 #if VERA_OPT_CLAS && (!VERA_OPT_CLASLOCAL || VERA_CLUSTER_AUDIT)
     [[nodiscard]] VkDescriptorBufferInfo sourceMap() const;
 #endif
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Updatable BLASes for the combined actor vertex/index buffers plus one TLAS
+// holding the static instances first and one actor instance per actor after.
+class ActorRays final {
+  public:
+    struct Part {
+        std::uint32_t indexOffset{};
+        std::uint32_t indexCount{};
+        std::uint32_t triangleBase{};
+    };
+    ActorRays(VkPhysicalDevice physical, VkDevice device, VkBuffer actorIndices, VkBuffer actorVertices,
+              std::uint32_t vertexCount, std::span<const Part> parts);
+    ~ActorRays();
+    ActorRays(const ActorRays &) = delete;
+    ActorRays &operator=(const ActorRays &) = delete;
+    // Record actor BLAS builds/updates from outputVertices and rebuild the
+    // combined TLAS over staticInstances followed by the actor instances.
+    void record(VkCommandBuffer commands, VkBuffer outputVertices,
+                std::span<const VkAccelerationStructureInstanceKHR> staticInstances);
+    [[nodiscard]] VkAccelerationStructureKHR tlas() const;
+    [[nodiscard]] VkDeviceSize allocatedBytes() const;
 
   private:
     struct Impl;

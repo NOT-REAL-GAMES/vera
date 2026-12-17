@@ -104,6 +104,17 @@ int main(int argc, char **argv) try {
         return 0;
     }
     Stream stream(argv[1]);
+    if (auto actors = stream.actors(); actors && !actors->list.empty()) {
+        std::cout << "# actors " << actors->list.size() << " bytes " << actors->bytes() << '\n';
+        for (std::size_t i = 0; i < actors->list.size(); ++i) {
+            const auto &a = actors->list[i];
+            std::cout << "# actor " << i << " name " << a.name << " vertices " << a.vertices.size()
+                      << " triangles " << a.indices.size() / 3 << " joints " << a.joint_nodes.size()
+                      << " targets " << a.targets.size() << " clips " << a.clips.size()
+                      << " bind_radius " << a.bind_radius << " animated_radius " << a.animated_radius
+                      << '\n';
+        }
+    }
     std::uint32_t districts = stream.districts();
     if (limit)
         districts = std::min<std::uint64_t>(districts, *limit);
