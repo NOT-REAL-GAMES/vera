@@ -294,9 +294,10 @@ if(BUILD_TESTING)
     add_test(NAME island-benchmark COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/island_benchmark.py" "$<TARGET_FILE:vera-bench>")
     add_test(NAME usd-cache COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/usd_cache.py" "$<TARGET_FILE:vera-stream>")
     add_test(NAME usd-island COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/usd_island.py" "$<TARGET_FILE:vera-stream>" "$<TARGET_FILE:vera-bench>")
-    set_tests_properties(usd-cache usd-island PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME gltf-stream COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/gltf_stream.py" "$<TARGET_FILE:vera-stream>" "$<TARGET_FILE:vera-bench>")
+    set_tests_properties(usd-cache usd-island gltf-stream PROPERTIES SKIP_RETURN_CODE 77)
 endif()
-install(FILES tools/usd_stream.py tools/usd_surface.py tools/usd_subdivide.py tools/usd_geometry.cpp
+install(FILES tools/usd_stream.py tools/gltf_stream.py tools/usd_surface.py tools/usd_subdivide.py tools/usd_geometry.cpp
               tools/ptex_atlas.cpp tools/build_ptex.sh DESTINATION bin)
 install(FILES third_party/meshoptimizer/src/clusterizer.cpp third_party/meshoptimizer/src/simplifier.cpp
               third_party/meshoptimizer/src/meshoptimizer.h DESTINATION third_party/meshoptimizer/src)

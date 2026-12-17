@@ -165,6 +165,67 @@ class ImportTests(unittest.TestCase):
             subprocess.run([sys.executable,str(root/'tools/assets.py'),'convert',str(path),
                             str(self.d/'cli.vera'),'--raw'],check=True)
 
+    def lod_gltf(self):
+        doc = json.loads(self.make_gltf(False).read_text())
+        del doc['animations']
+        doc['materials'] += [{'pbrMetallicRoughness':{'baseColorFactor':rgb+[1]}} for rgb in ([1,0,0],[0,0,1])]
+        doc['meshes'] += [{'primitives':[{'attributes':{'POSITION':0},'material':m}]} for m in (1,2)]
+        return doc
+
+    def base_colors(self, tiles):
+        from asset_pack import SLOTS
+        at = SLOTS['base_color'][0]
+        return [self.read_tile(tiles,level)[1][at:at+3] for level in range(3)]
+
+    def test_gltf_node_lods(self):
+        doc = self.lod_gltf()
+        # Lower levels are separate nodes. Listing one in the scene must not draw it twice.
+        doc['nodes'][1].update(extensions={'MSFT_lod':{'ids':[2,3]}},extras={'MSFT_screencoverage':[.5,.2,.01]})
+        doc['nodes'] += [{'mesh':1,'translation':[0,0,5]},{'mesh':2}]
+        doc['nodes'][0]['children'] += [2]
+        doc['scenes'][0]['nodes'] += [3]
+        path = self.d/'lod.gltf'
+        path.write_text(json.dumps(doc))
+        tiles = import_tiles(path)
+        self.assertEqual(len(tiles),1)
+        # Coarse, middle and detail pages hold the lowest, middle and highest level.
+        self.assertEqual(self.base_colors(tiles),[(0,0,1),(1,0,0),(1,1,1)])
+        # A level keeps its own node transform under the shared parent.
+        np.testing.assert_allclose(self.read_tile(tiles,1)[0][0,:3],[0,2,5])
+        np.testing.assert_allclose(self.read_tile(tiles,0)[0][0,:3],[0,2,0])
+        doc['nodes'][1]['extensions']['MSFT_lod']['ids'] = [2]
+        path.write_text(json.dumps(doc))
+        self.assertEqual(self.base_colors(import_tiles(path))[:2],[(1,0,0),(1,0,0)])
+        doc['nodes'][1]['extensions']['MSFT_lod']['ids'] = [9]
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError,'MSFT_lod'):
+            import_tiles(path)
+
+    def test_gltf_material_lods(self):
+        doc = self.lod_gltf()
+        doc['materials'][0]['extensions']['MSFT_lod'] = {'ids':[1,2]}
+        path = self.d/'material.gltf'
+        path.write_text(json.dumps(doc))
+        tiles = import_tiles(path)
+        self.assertEqual(self.base_colors(tiles),[(0,0,1),(1,0,0),(1,1,1)])
+        np.testing.assert_array_equal(self.read_tile(tiles,0)[0][:,:3],self.read_tile(tiles,2)[0][:,:3])
+
+    def test_gltf_instancing(self):
+        doc = self.lod_gltf()
+        # Accessor 3 holds two VEC3 values, (0,0,0) and (2,0,0).
+        attributes = {'TRANSLATION':3}
+        doc['nodes'][1]['extensions'] = {'EXT_mesh_gpu_instancing':{'attributes':attributes}}
+        path = self.d/'instances.gltf'
+        doc['accessors'].append(dict(doc['accessors'][3],type='VEC4',count=1,byteOffset=60))
+        path.write_text(json.dumps(doc))
+        tiles = import_tiles(path)
+        self.assertEqual(len(tiles),2)
+        np.testing.assert_allclose([t[0] for t in tiles],[[.5,2.5,0],[2.5,2.5,0]])
+        attributes['ROTATION'] = 4
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError,'differ in count'):
+            import_tiles(path)
+
     def test_bad_gltf(self):
         path = self.make_gltf(False)
         doc = json.loads(path.read_text())

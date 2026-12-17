@@ -1,6 +1,6 @@
 # OpenUSD streaming
 
-Vera can open a static `.usd`, `.usda` or `.usdc` stage directly. A separate importer composes the stage with OpenUSD and publishes a disk cache in groups. The C++ renderer and the portable cache have no Python or OpenUSD dependency during playback. The existing [offline converter](assets.md) continues to support the earlier asset formats.
+Vera can open a static `.usd`, `.usda` or `.usdc` stage directly. A separate importer composes the stage with OpenUSD and publishes a disk cache in groups. The C++ renderer and the portable cache have no Python or OpenUSD dependency during playback. The existing [offline converter](assets.md) continues to support the earlier asset formats. glTF files can be opened the same way, see [glTF levels of detail and instancing](assets.md#gltf-levels-of-detail-and-instancing).
 
 ## Open a stage on Linux
 

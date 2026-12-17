@@ -17,10 +17,39 @@ Use trusted local scenes. The converter follows local image references and uses 
 
 ## Source coverage
 
-- **glTF 2.0 and GLB.** The default scene resolves hierarchical transforms, embedded or external buffers and images, interleaved and sparse accessors, triangles, strips and fans. Instances share authoring data and are expanded into world coordinates. The first animation is sampled at the requested time for translation, rotation and scale. A pack stores one pose. Skinning and animated morph weights require a separate deformation path.
+- **glTF 2.0 and GLB.** The default scene resolves hierarchical transforms, embedded or external buffers and images, interleaved and sparse accessors, triangles, strips and fans. Meshes used by several nodes and `EXT_mesh_gpu_instancing` placements are expanded into world coordinates, since a pack has no instance records. `MSFT_lod` levels fill the three pages of a tile. See [levels of detail and instancing](#gltf-levels-of-detail-and-instancing). The first animation is sampled at the requested time for translation, rotation and scale. A pack stores one pose. Skinning and animated morph weights require a separate deformation path.
 - **Material conversion.** Import base color, alpha, a base texture, UV selection and texture transform, metalness, roughness, emission and factors for volume, transmission, IOR, specular, clear coat, sheen, iridescence, anisotropy and dispersion. Other texture channels produce diagnostics. These mappings are approximations. Texture filtering uses bilinear repeat. glTF attenuation distances in metres become centimetres in the material record.
 - **OpenUSD.** The offline USD runtime composes the stage, follows instance proxies, applies transforms, stage units and up axis, resolves face subsets, and reads indexed UVs and normals at pose time. Convex polygons use fan triangulation. UsdPreviewSurface and OpenPBR UsdShade bindings are supported. Subdivision evaluation, point instancers and arbitrary shader implementations are outside this converter.
 - **MaterialX.** Load OpenPBR constants and connected base-color graphs. Standalone documents produce a row of reference panels. Static UV, image, checkerboard, extract, basic arithmetic, mix and clamp graphs bake at import. Animated time, frame, view direction and facing ratio can drive a bounded program of up to 16 operations, evaluated by Slang. Live destinations are base weight and color, specular weight and roughness, coat and fuzz weights, emission luminance and color. Unsupported graphs report errors. Graph partitioning uses dependency rules. Hardware-specific selection between equally faithful baked and compiled variants remains unimplemented.
+
+### glTF levels of detail and instancing
+
+glTF has no Khronos extension for levels of detail. Vera reads the two vendor extensions in common use, `MSFT_lod` and `EXT_mesh_gpu_instancing`, on both import paths. Nodes named in an `MSFT_lod` `ids` list are drawn only as lower levels of their owner, under the owner's parent and with the owner's placements.
+
+**Packs (`assets.py convert`).** A tile has three pages and no instance records.
+
+- A node with `MSFT_lod` becomes one tile. The detail page holds the node, the coarse page its lowest level and the middle page the level halfway down the list. An authored coarse level of more than 4,096 triangles is replaced by the usual box, because coarse pages stay resident.
+- A material with `MSFT_lod` on a node without node levels gives the same geometry three times with the highest, next and lowest material.
+- `MSFT_screencoverage` is not used. Packs switch pages by the renderer's own distance rule.
+- Each `EXT_mesh_gpu_instancing` placement becomes its own tile.
+
+**Streamed scenes (`vera-stream prepare`, or `--scene model.glb`).** `tools/gltf_stream.py` writes the same cache as the [USD importer](usd.md) and reuses its stand-in and impostor code. Instances stay instances.
+
+```sh
+build/vera-stream prepare model.glb build/model/scene.vera
+build/vera-viewer --scene build/model/scene.vera
+build/vera-viewer --scene model.glb --scene-cache build/model/scene.vera
+```
+
+- Each mesh is stored once as prototype pages. Every node that uses it, and every `EXT_mesh_gpu_instancing` placement, is one transform in the instance file.
+- A cell shows either its stand-in or its instances. The stand-in is the lowest `MSFT_lod` level under every placement. Levels between the highest and the lowest are not used, because a cell has two states.
+- `MSFT_screencoverage` sets the switch. The value below which the lowest level is meant to appear is read as the share of the view height covered by the object's bounding sphere, and converted to the cell's error at a view 1,080 pixels tall. The full mesh therefore stays up through the range meant for the skipped middle levels. A cell switches as a whole, so placements are split into cells that are small beside the switching distance. The last value, below which nothing should be drawn, is ignored. Stand-ins are always drawn.
+- Without `MSFT_lod` the stand-in is a reduction of the mesh, as for USD. It uses the lowest material level if the materials carry `MSFT_lod`.
+- When there are too many copies to keep the stand-in for each one within the budget of two million resident triangles, prototypes with at least eight placements fall back to the crossed-card impostors used for the island, and others to a further reduction.
+- Surfaces carry base color only. A base texture is kept when the UVs stay inside it, and sampled into vertex colors when it tiles. `MASK` materials become cutouts. Blended materials draw opaque. Stand-ins use vertex colors. Use a pack when the other material inputs matter.
+- Perspective cameras are exported by name. One animation pose is cached, at `--seconds` when the importer is run directly. This importer needs the same Python packages as the USD one, including `usd-core`.
+
+`ctest -R gltf-stream` builds two small scenes, checks the records and renders them.
 
 ### Alpha cutoff
 
