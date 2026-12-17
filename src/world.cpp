@@ -686,8 +686,9 @@ struct World::Impl {
         if (cfg.flags & VERA_SPARSE_RT) {
             const auto sparseExtent = sampling.densest().extent;
             // Alternate image halves so no trace reads its own dispatch.
-            // Night appends a lamp reservoir below each half's surface record.
-            const uint32_t records = (cfg.flags & VERA_POINT_LIGHTS) ? 4 : 2;
+            // Night appends a lamp reservoir and a lamp irradiance history
+            // below each half's surface record.
+            const uint32_t records = (cfg.flags & VERA_POINT_LIGHTS) ? 6 : 2;
             guideExtent = {sparseExtent.width, records * sparseExtent.height};
         }
         if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT))
@@ -1623,7 +1624,7 @@ struct World::Impl {
             u.indirect.y = float(grid.step.width);
             u.indirect.z = float(grid.step.height);
             u.reuse = {uint32_t(!cut && !changed && !doShadow && !motion),
-                       rayGuide.extent.height / (lightGrid ? 4 : 2),
+                       rayGuide.extent.height / (lightGrid ? 6 : 2),
                        priorGrid.step.width, priorGrid.step.height};
             u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
                                priorGrid.extent.height};
