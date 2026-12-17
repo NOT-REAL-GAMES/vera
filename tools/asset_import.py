@@ -67,7 +67,7 @@ class Appearance:
         return mesh.add(values, tex)
 
 
-def make_tile(positions, triangles, mat, transform, normals=None, uv=None):
+def shape(positions, triangles, mat, transform, normals=None, uv=None):
     """Transform geometry into the renderer's right-handed, metre-based world."""
     p = np.asarray(positions, dtype=np.float64)
     idx = np.array(triangles, dtype=np.int64).reshape(-1,3)
@@ -99,22 +99,61 @@ def make_tile(positions, triangles, mat, transform, normals=None, uv=None):
     vertices = np.zeros((len(p),9),dtype='<f4')
     vertices[:,0:3],vertices[:,3:6],vertices[:,6:8] = p,n,uv
     check(np.isfinite(vertices).all(), 'Non-finite vertex data')
-    lo, hi = p.min(axis=0), p.max(axis=0)
+    return vertices, idx, mat
+
+
+# The coarse page of every tile stays resident, so an authored lowest level
+# larger than this is replaced by a box like any other heavy mesh.
+AUTHORED_COARSE_TRIANGLES = 4096
+
+
+def make_lod_tile(levels):
+    """One tile from up to three authored levels, finest first.
+
+    Each level is a list of shaped parts. The finest fills the detail page,
+    the lowest the permanent coarse page and the middle one the page between.
+    """
+    check(levels and all(levels), 'Expected geometry at every level of detail')
+    fine = np.concatenate([v[:,:3] for v,_,_ in levels[0]])
+    lo, hi = fine.min(axis=0), fine.max(axis=0)
     center = (lo+hi)/2
     radius = float(np.linalg.norm(hi-center))
+    authored = len(levels) > 1
+    pages = [levels[-1], levels[len(levels)//2], levels[0]]
 
     def generate(level):
         mesh = Mesh()
-        mid = mat.to_mesh(mesh, level)
+        parts = pages[level]
+        triangles = sum(len(idx) for _,idx,_ in parts)
         # Conservative permanent proxy for large batches. Tiny meshes cost
         # less to retain exactly than to replace with a box.
-        if level == 0 and len(idx) > 48:
-            mesh.box(*center, *np.maximum(hi-lo, .0001), mid)
-        else:
-            mesh.verts = vertices.tobytes()
-            mesh.indices = idx.astype('<u4').tobytes()
+        if level == 0 and triangles > (AUTHORED_COARSE_TRIANGLES if authored else 48):
+            mesh.box(*center, *np.maximum(hi-lo, .0001), parts[0][2].to_mesh(mesh, level))
+            return mesh
+        offset = 0
+        for vertices, idx, mat in parts:
+            # The ninth vertex word is an integer material index.
+            vertices = vertices.copy()
+            vertices.view('<u4')[:,8] = mat.to_mesh(mesh, level)
+            mesh.verts += vertices.tobytes()
+            mesh.indices += (idx+offset).astype('<u4').tobytes()
+            offset += len(vertices)
         return mesh
     return tuple(center), radius, generate
+
+
+def make_tile(positions, triangles, mat, transform, normals=None, uv=None):
+    return make_lod_tile([[shape(positions, triangles, mat, transform, normals, uv)]])
+
+
+def quat_matrices(q):
+    """Rotation matrices for an (N,4) array of xyzw quaternions."""
+    q = np.asarray(q, dtype=float)
+    check(q.ndim == 2 and q.shape[1] == 4 and np.all(np.linalg.norm(q,axis=1)>1e-8), 'Invalid rotation quaternion')
+    x,y,z,w = unit(q).T
+    return np.stack([1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y),
+                     2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x),
+                     2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)],axis=1).reshape(-1,3,3)
 
 
 def quat_matrix(q):
@@ -286,7 +325,8 @@ class Gltf:
         self.materials[i] = result
         return result
 
-    def tiles(self, seconds):
+    def pose(self, seconds):
+        """Write the first animation's values at one time into the nodes."""
         doc = self.doc
         nodes = doc.get('nodes',[])
         if doc.get('animations'):
@@ -298,45 +338,142 @@ class Gltf:
                 s = anim['samplers'][channel['sampler']]
                 nodes[target['node']][key] = sample(self.accessor(s['input']),self.accessor(s['output']),
                                                     seconds,s.get('interpolation','LINEAR'),key=='rotation')
+
+    def roots(self):
+        doc = self.doc
+        nodes = doc.get('nodes',[])
         if doc.get('scenes'):
-            roots = doc['scenes'][doc.get('scene',0)].get('nodes',[])
+            return doc['scenes'][doc.get('scene',0)].get('nodes',[])
+        children = {c for n in nodes for c in n.get('children',[])}
+        return [i for i in range(len(nodes)) if i not in children]
+
+    def lods(self, item, count, what):
+        """Indices of an object's lower MSFT_lod levels, highest quality first."""
+        ids = item.get('extensions',{}).get('MSFT_lod',{}).get('ids',[])
+        check(isinstance(ids,list) and all(isinstance(i,int) and not isinstance(i,bool) and 0<=i<count for i in ids),
+              f'Invalid MSFT_lod ids on a {what}')
+        return ids
+
+    def lod_nodes(self):
+        """Nodes that only stand in for another node at a distance."""
+        nodes = self.doc.get('nodes',[])
+        return {j for n in nodes for j in self.lods(n,len(nodes),'node')}
+
+    def coverage(self, node):
+        """MSFT_screencoverage switching hints, or [] when absent or unusable."""
+        values = node.get('extras')
+        values = values.get('MSFT_screencoverage') if isinstance(values,dict) else None
+        if values is None:
+            return []
+        if not (isinstance(values,list) and all(isinstance(c,(int,float)) and not isinstance(c,bool)
+                                                and math.isfinite(c) and 0<=c<=1 for c in values)):
+            warnings.warn(f'{self.path}: ignoring invalid MSFT_screencoverage {values!r}')
+            return []
+        return values
+
+    def instances(self, node):
+        """EXT_mesh_gpu_instancing placements as (N,4,4) matrices in node space, or None."""
+        ext = node.get('extensions',{}).get('EXT_mesh_gpu_instancing')
+        if ext is None:
+            return None
+        attrs = ext.get('attributes',{})
+        parts = {k:self.accessor(attrs[k]).astype(float) for k in ('TRANSLATION','ROTATION','SCALE') if k in attrs}
+        check(parts, 'EXT_mesh_gpu_instancing without TRANSLATION, ROTATION or SCALE')
+        count = {len(a) for a in parts.values()}
+        check(len(count)==1, 'EXT_mesh_gpu_instancing attributes differ in count')
+        for key,width in (('TRANSLATION',3),('ROTATION',4),('SCALE',3)):
+            check(key not in parts or parts[key].shape[1]==width, f'Invalid instancing {key} accessor')
+        m = np.tile(np.eye(4),(count.pop(),1,1))
+        if 'ROTATION' in parts:
+            m[:,:3,:3] = quat_matrices(parts['ROTATION'])
+        if 'SCALE' in parts:
+            m[:,:3,:3] *= parts['SCALE'][:,None,:]
+        if 'TRANSLATION' in parts:
+            m[:,:3,3] = parts['TRANSLATION']
+        check(np.isfinite(m).all(), 'Non-finite instance transform')
+        return m
+
+    def primitive(self, prim, material_level=0):
+        """Triangles and appearance of one primitive: points, indices, appearance, normals, uv.
+
+        material_level picks a lower MSFT_lod material, clamped to the lowest one authored.
+        """
+        attrs = prim['attributes']
+        points = self.accessor(attrs['POSITION'])
+        if 'indices' in prim:
+            ids = self.accessor(prim['indices'])
+            check(ids.shape[1]==1 and ids.dtype.kind=='u', 'Expected unsigned scalar indices')
+            ids = ids.ravel()
         else:
-            children = {c for n in nodes for c in n.get('children',[])}
-            roots = [i for i in range(len(nodes)) if i not in children]
+            ids = np.arange(len(points))
+        mode = prim.get('mode',4)
+        if mode == 5:
+            ids = np.stack([ids[:-2],ids[1:-1],ids[2:]],axis=1)
+            ids[1::2,:2] = ids[1::2,1::-1]
+        elif mode == 6:
+            ids = np.stack([np.full(len(ids)-2,ids[0]),ids[1:-1],ids[2:]],axis=1)
+        else:
+            check(mode==4, f'Unsupported primitive mode {mode}')
+        index = prim.get('material')
+        if material_level and index is not None:
+            materials = self.doc['materials']
+            chain = [index, *self.lods(materials[index],len(materials),'material')]
+            index = chain[min(material_level,len(chain)-1)]
+        appearance = self.get_material(index)
+        key = f'TEXCOORD_{appearance.uvset}'
+        uv = self.accessor(attrs[key]) if key in attrs else None
+        check(appearance.image is None or uv is not None, f'Missing {key} for base texture')
+        normals = self.accessor(attrs['NORMAL']) if 'NORMAL' in attrs else None
+        return points, ids, appearance, normals, uv
+
+    def material_levels(self, mesh):
+        """How many material levels of detail a mesh's primitives offer."""
+        materials = self.doc.get('materials',[])
+        return 1+max((len(self.lods(materials[p['material']],len(materials),'material'))
+                      for p in mesh['primitives'] if p.get('material') is not None),default=0)
+
+    def tiles(self, seconds):
+        doc = self.doc
+        nodes = doc.get('nodes',[])
+        self.pose(seconds)
+        stand_ins = self.lod_nodes()
+
+        def parts(node, world, material_level=0):
+            check('mesh' in node, 'MSFT_lod level without a mesh')
+            result = []
+            for prim in doc['meshes'][node['mesh']]['primitives']:
+                points, ids, appearance, normals, uv = self.primitive(prim, material_level)
+                result.append(shape(points, ids, appearance, world, normals, uv))
+            return result
+
         def visit(i, parent, ancestors):
             check(i not in ancestors and len(ancestors)<256, 'glTF scene cycle or excessive nesting')
             n = nodes[i]
             world = parent @ transform(n)
             check('skin' not in n, 'Skinning is not supported by the static pack')
             for j in n.get('children',[]):
-                yield from visit(j,world,ancestors|{i})
+                if j not in stand_ins:
+                    yield from visit(j,world,ancestors|{i})
             if 'mesh' not in n:
                 return
-            for prim in doc['meshes'][n['mesh']]['primitives']:
-                attrs = prim['attributes']
-                points = self.accessor(attrs['POSITION'])
-                if 'indices' in prim:
-                    ids = self.accessor(prim['indices'])
-                    check(ids.shape[1]==1 and ids.dtype.kind=='u', 'Expected unsigned scalar indices')
-                    ids = ids.ravel()
-                else:
-                    ids = np.arange(len(points))
-                mode = prim.get('mode',4)
-                if mode == 5:
-                    ids = np.stack([ids[:-2],ids[1:-1],ids[2:]],axis=1)
-                    ids[1::2,:2] = ids[1::2,1::-1]
-                elif mode == 6:
-                    ids = np.stack([np.full(len(ids)-2,ids[0]),ids[1:-1],ids[2:]],axis=1)
-                else:
-                    check(mode==4, f'Unsupported primitive mode {mode}')
-                appearance = self.get_material(prim.get('material'))
-                key = f'TEXCOORD_{appearance.uvset}'
-                uv = self.accessor(attrs[key]) if key in attrs else None
-                check(appearance.image is None or uv is not None, f'Missing {key} for base texture')
-                normals = self.accessor(attrs['NORMAL']) if 'NORMAL' in attrs else None
-                yield make_tile(points, ids, appearance, world, normals, uv)
-        for i in roots:
-            yield from visit(i,np.eye(4),set())
+            # This pack has no instance records, so each placement becomes geometry.
+            placed = self.instances(n)
+            lower = [nodes[j] for j in self.lods(n,len(nodes),'node')]
+            for local in [np.eye(4)] if placed is None else placed:
+                if lower:
+                    # Lower levels are siblings: they share the parent and the placements.
+                    yield make_lod_tile([parts(n, world @ local)] +
+                                        [parts(low, parent @ transform(low) @ local) for low in lower])
+                    continue
+                materials = self.material_levels(doc['meshes'][n['mesh']])
+                if materials > 1:
+                    yield make_lod_tile([parts(n, world @ local, level) for level in range(materials)])
+                    continue
+                for part in parts(n, world @ local):
+                    yield make_lod_tile([[part]])
+        for i in self.roots():
+            if i not in stand_ins:
+                yield from visit(i,np.eye(4),set())
 
 
 def import_tiles(path, seconds=0):

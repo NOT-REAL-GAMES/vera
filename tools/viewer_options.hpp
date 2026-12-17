@@ -81,7 +81,7 @@ struct Options {
             };
             if (arg == "--help" || arg == "-h") {
                 std::cout
-                    << "vera-viewer [--scene FILE.vera|FILE.usd[a|c]] [--frames N] [--validate] [--gpu N]\n"
+                    << "vera-viewer [--scene FILE.vera|FILE.usd[a|c]|FILE.gltf|FILE.glb] [--frames N] [--validate] [--gpu N]\n"
                        "            [--camera NAME] [--scene-cache FILE.vera] [--ram-mib N] [--vram-mib N]\n"
                        "            [--width N] [--height N] [--patches] [--start seconds]\n"
                        "            [--vsync | --no-vsync | --present auto|mailbox|immediate|fifo] "

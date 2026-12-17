@@ -37,6 +37,15 @@ uint64_t ioBytes() {
     while(io>>label>>n) if(label=="read_bytes:")return n;
     return 0;
 }
+std::string extension(const fs::path&p){
+    auto ext=p.extension().string();
+    for(auto& c:ext)c=char(std::tolower((unsigned char)c));
+    return ext;
+}
+bool isGltf(const fs::path&p){
+    auto ext=extension(p);
+    return ext==".gltf"||ext==".glb";
+}
 struct Importer {
 #ifdef _WIN32
     intptr_t handle{};
@@ -90,6 +99,8 @@ struct Importer {
         auto env=std::getenv("VERA_USD_IMPORTER");
         fs::path script=env ? env : VERA_USD_IMPORTER;
         if(!env && !fs::is_regular_file(script))script=VERA_USD_INSTALLED;
+        // The glTF importer is installed beside the USD one and shares its helpers.
+        if(isGltf(source))script.replace_filename("gltf_stream.py");
         check(fs::is_regular_file(script),"set VERA_USD_IMPORTER to the path of usd_stream.py");
         auto python=std::getenv("VERA_USD_PYTHON");
         std::string exe=python?python:(fs::is_regular_file(VERA_ASSET_PYTHON)?VERA_ASSET_PYTHON:"python3");
@@ -116,9 +127,8 @@ struct Importer {
 };
 }
 bool isSource(const fs::path&p){
-    auto ext=p.extension().string();
-    for(auto& c:ext)c=char(std::tolower((unsigned char)c));
-    return ext==".usd"||ext==".usda"||ext==".usdc";
+    auto ext=extension(p);
+    return ext==".usd"||ext==".usda"||ext==".usdc"||isGltf(p);
 }
 bool isStage(const fs::path&p){
     if(isSource(p))return true;
