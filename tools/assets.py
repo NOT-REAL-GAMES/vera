@@ -22,6 +22,7 @@ def main():
     convert.add_argument('input',type=Path)
     convert.add_argument('output',type=Path)
     convert.add_argument("--seconds",type=float,default=0,help="pose time for animation")
+    convert.add_argument("--bake-pose",action="store_true",help="bake skinned and morphing meshes at --seconds into static tiles")
     for p in (route,convert):
         p.add_argument('--raw',action='store_true',help='omit zlib compression')
     args=cli.parse_args()
@@ -49,14 +50,16 @@ def main():
         if args.output.resolve()==args.input.resolve():
             cli.error('Input and output paths must differ')
         try:
-            from asset_import import import_tiles
-            tiles=import_tiles(args.input,args.seconds)
+            from asset_import import import_scene
+            tiles,actors=import_scene(args.input,args.seconds,args.bake_pose)
         except ImportError as exc:
             cli.error(f'{exc}. Install tools/asset-requirements.txt in a Python virtual environment')
         except (ValueError,KeyError,IndexError,OSError) as exc:
             cli.error(f'{args.input}: {exc}')
-    pack(args.output,tiles,args.raw,profile=bool(getattr(args,"profile",None)),workers=getattr(args,'workers',1))
-    print(f'{args.output}: {len(tiles)} coarse tiles, {len(tiles)*2} detail pages, {args.output.stat().st_size:,} bytes')
+    pack(args.output,tiles,args.raw,profile=bool(getattr(args,"profile",None)),workers=getattr(args,'workers',1),
+         actors=actors if args.command=='convert' else None)
+    extra=f', {len(actors)} actors' if args.command=='convert' and actors else ''
+    print(f'{args.output}: {len(tiles)} coarse tiles, {len(tiles)*2} detail pages{extra}, {args.output.stat().st_size:,} bytes')
 
 
 if __name__=='__main__':

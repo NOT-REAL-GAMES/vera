@@ -1,5 +1,6 @@
 #include "world.hpp"
 #include "sparse_sampling.hpp"
+#include "pose.hpp"
 #include "cull.hpp"
 #include "atlas.hpp"
 #include "rays.hpp"
@@ -34,6 +35,7 @@
 #include "vsFull.hpp"
 #include "vsVisibility.hpp"
 #include "fsVisibility.hpp"
+#include "fsVisibilityActors.hpp"
 #include "fsSolidVisibility.hpp"
 #include "vsCutoutVisibility.hpp"
 #include "fsCutoutVisibility.hpp"
@@ -43,7 +45,10 @@
 #include "fsFilteredVisibility.hpp"
 #endif
 #include "fsDeferred.hpp"
+#include "fsDeferredActors.hpp"
 #include "fsDeferredRT.hpp"
+#include "fsDeferredRTActors.hpp"
+#include "fsDayRTActors.hpp"
 #include "fsDayRT.hpp"
 #include "fsArrayRT.hpp"
 #include "fsArrayAdaptive.hpp"
@@ -80,11 +85,21 @@
 #include "alpha_tiles.hpp"
 #include "texture_array.hpp"
 #include "fsGlass.hpp"
+#include "fsGlassActors.hpp"
 #include "fsShadow.hpp"
+#include "fsShadowActors.hpp"
+#include "fsDepthActors.hpp"
+#include "fsProbeActors.hpp"
+#include "fsMainActors.hpp"
 #include "fsMainRT.hpp"
+#include "fsMainRTActors.hpp"
 #include "fsGlassRT.hpp"
+#include "fsGlassRTActors.hpp"
 #include "reconstructCS.hpp"
+#include "motionCS.hpp"
 #include "denoiseCS.hpp"
+#include "deformCS.hpp"
+#include "motion.hpp"
 #include "csSparseTrace.hpp"
 #if VERA_AUTO_MESHLETS
 #include "csSparseMeshletTrace.hpp"
@@ -99,10 +114,16 @@
 #include <vera/assets.hpp>
 #include <glm/glm.hpp>
 #include <glm/ext.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
 #include <future>
 #include <bit>
 #include <cstdlib>
+#include <limits>
 #include <thread>
+#include <vector>
 namespace vera {
 namespace {
 using glm::mat4;
@@ -118,6 +139,17 @@ bool useSparseVisibility([[maybe_unused]] const Context &ctx, [[maybe_unused]] b
 #else
     return false;
 #endif
+}
+bool sphereVisible(const mat4 &vp, const float center[3], float radius) {
+    const auto rows = glm::transpose(vp);
+    const vec4 planes[] = {rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1],
+                           rows[3] - rows[1], rows[2],           rows[3] - rows[2]};
+    for (const auto &plane : planes) {
+        const float d = plane.x * center[0] + plane.y * center[1] + plane.z * center[2] + plane.w;
+        if (d < -radius * glm::length(glm::vec3(plane)))
+            return false;
+    }
+    return true;
 }
 bool enabledByDefault(const char *name) {
     const char *value = std::getenv(name);
@@ -221,7 +253,8 @@ struct Batch {
           VkExtent2D depthExtent, bool sparseRT)
         : scene(std::move(src)), texture(std::move(reuse)) {
         auto &s = *scene;
-        require(!s.vertices.empty() && !s.indices.empty() && !s.materials.empty(), "empty asset");
+        const bool empty = s.vertices.empty() && s.indices.empty() && s.materials.empty();
+        require(empty || (!s.vertices.empty() && !s.indices.empty() && !s.materials.empty()), "empty asset");
         const auto requested = [](const char *name, bool fallback) {
             const char *value = std::getenv(name);
             return value ? std::strcmp(value, "0") != 0 : fallback;
@@ -269,6 +302,11 @@ struct Batch {
         });
         auto fill = [&](Buffer &dst, auto &values, VkBufferUsageFlags flags) {
             size_t bytes = sizeof(values[0]) * values.size();
+            if (!bytes) {
+                uint32_t zero[4]{};
+                dst.init(c, 16, flags | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, zero);
+                return;
+            }
             require(bytes <= c.props.limits.maxStorageBufferRange,
                     "scene batch exceeds supported storage buffer range");
             dst.init(c, bytes, flags | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, values.data());
@@ -328,7 +366,7 @@ struct Batch {
         else
             std::memcpy(texture->mapped, s.texels.data(), required);
         const bool sparseAMD = useSparseVisibility(c, sparseRT);
-        if (rt) {
+        if (rt && !empty) {
             auto profile = Rays::MeshletProfile::none;
             if (cache && simple && coherent) {
                 if (c.nightProfile)
@@ -340,7 +378,7 @@ struct Batch {
                                           ib.buffer, uint32_t(indices.size()), &s, indices,
                                           c.opacityMicromap && cache && simple && coherent, profile, mapping);
         }
-        const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW);
+        const bool culling = !skipCulling && (c.enabled & VERA_CAP_MULTIDRAW) && !empty;
         const bool indirectCount = compact && (c.enabled & VERA_CAP_INDIRECT_COUNT);
         // Compact culling appends clusters in arbitrary order, which lets
         // overlapping cutouts pass the depth test many times over. The
@@ -570,6 +608,25 @@ struct Cube {
 };
 } // namespace
 struct World::Impl {
+    struct ActorRange {
+        uint32_t vertexBase{}, vertexCount{}, indexOffset{}, indexCount{};
+        uint32_t glassOffset{}, glassCount{}, triangleBase{};
+        uint32_t jointBase{}, targetBase{};
+        float center[3]{}, radius{};
+    };
+    struct ActorVertexInput {
+        float position[3], normal[3], uv[2];
+        uint32_t material{};
+        uint32_t joints[4]{};
+        float weights[4]{};
+        uint32_t morphStart{}, morphCount{}, jointBase{}, targetBase{};
+    };
+    struct ActorMorphEntry {
+        uint32_t target{};
+        float position[3]{}, normal[3]{};
+    };
+    static_assert(sizeof(ActorVertexInput) == 84);
+    static_assert(sizeof(ActorMorphEntry) == 28);
     Context &ctx;
     VeraConfig config;
     VkExtent2D input;
@@ -578,12 +635,12 @@ struct World::Impl {
     Pool pool;
     VkDescriptorSet sets[VERA_IN_FLIGHT]{};
     Buffer globals[VERA_IN_FLIGHT];
-    Pipeline opaque, fullDay, glass, shadow, probe, pre, visibilityPipe;
+    Pipeline opaque, fullDay, glass, shadow, probe, pre, visibilityPipe, motionVisibilityPipe;
     // Same passes for geometry that needs no coverage test. Without a discard
     // the driver can resolve and write depth before any fragment work.
     Pipeline shadowSolid, preSolid, visibilitySolid;
     Handle<VkSampler, vkDestroySampler> linear, nearest;
-    Image opaqueColor, opaqueDepth, sunMap, visibility, incident;
+    Image opaqueColor, opaqueDepth, sunMap, visibility, incident, motionImage;
     Layout computeLayout, rayLayout;
     SerPipeline raygen;
     Buffer resolvedDI;
@@ -617,7 +674,8 @@ struct World::Impl {
     }
 #endif
     uint64_t sceneBytes() const {
-        return coarse->bytes() + texArray->bytes + coarse->hitRecords->size +
+        return coarse->bytes() + (texArray ? texArray->bytes : 0) +
+               (coarse->hitRecords ? coarse->hitRecords->size : 0) +
                (reservoirs ? reservoirs->bytes() : 0) + (directHistory ? directHistory->bytes() : 0) +
                resolvedDI.size + raygen.sbt.size + extraBytes + guideBytes;
     }
@@ -646,8 +704,21 @@ struct World::Impl {
     std::unique_ptr<TextureArray> texArray;
     std::unique_ptr<Atlas> atlas;
     std::unique_ptr<Reconstruct> filter;
+    std::unique_ptr<MotionVectors> motionVectors;
+    bool motionReady = false;
+    bool actorMotionReset = false;
     assets::Budgets budget;
     std::unique_ptr<assets::Stream> stream;
+    std::shared_ptr<const assets::Actors> actorSet;
+    std::unique_ptr<ActorRays> actorRays;
+    std::vector<ActorRange> actorRanges;
+    Buffer actorInput, actorMorph, actorIndices, actorMaterials, actorTexels, actorGlassIB;
+    Buffer actorPose[VERA_IN_FLIGHT], actorOutput[VERA_IN_FLIGHT];
+    Pipeline deformPass;
+    Layout deformLayout;
+    uint32_t actorVertices = 0, actorJoints = 0, actorWeights = 0, actorGlassIndices = 0;
+    uint64_t actorGpuBytes = 0;
+    bool hasActors() const { return actorSet && !actorSet->list.empty(); }
     using Ptr = std::shared_ptr<Batch>;
     Ptr coarse, active, slots[VERA_IN_FLIGHT];
     std::future<Ptr> loading;
@@ -694,8 +765,24 @@ struct World::Impl {
         if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT))
             guideBytes = uint64_t(guideExtent.width) * guideExtent.height * 16;
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
+        actorSet = stream->actors();
+        if (hasActors()) {
+            require(!(cfg.flags & VERA_SPARSE_RT), "skinned actors do not support sparse RT yet");
+            require(!(cfg.flags & VERA_POINT_LIGHTS), "skinned actors do not support point lights yet");
+            require(!(cfg.flags & (VERA_DENOISE_RT | VERA_RESTIR_GI | VERA_RESTIR_FAST)),
+                    "skinned actors do not support coherent or denoised RT paths yet");
+            setupActors();
+        }
         coarse = active =
             batch(stream->coarse(), {}, std::max<uint64_t>(4, stream->coarse()->texels.size() * 4));
+        if (hasActors() && rt) {
+            std::vector<ActorRays::Part> parts;
+            parts.reserve(actorRanges.size());
+            for (const auto &range : actorRanges)
+                parts.push_back({range.indexOffset, range.indexCount, range.triangleBase});
+            actorRays = std::make_unique<ActorRays>(ctx.physical, ctx.device, actorIndices.buffer,
+                                                    actorOutput[0].buffer, actorVertices, parts);
+        }
 #if VERA_CLUSTER_AUDIT
         require(!(cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT)),
                 "ray filtering is incompatible with cluster ID diagnostics");
@@ -783,7 +870,7 @@ struct World::Impl {
         auto usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         opaqueColor.init(c, in, cfg.temporal ? hdrFormat : colorFormat, usage);
         opaqueDepth.init(c, in, depthFormat, usage);
-        if (cfg.flags & VERA_DEFERRED)
+        if ((cfg.flags & VERA_DEFERRED) || (cfg.temporal && hasActors()))
             visibility.init(c, in, VK_FORMAT_R32_UINT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         sunMap.init(c, shadowSize, depthFormat,
@@ -795,8 +882,16 @@ struct World::Impl {
         ci.minFilter = ci.magFilter = VK_FILTER_LINEAR;
         VK(vkCreateSampler(c.device, &ci, nullptr, linear.put(c.device)));
         atlas = std::make_unique<Atlas>(ctx, layout);
-        if (cfg.temporal)
+        if (cfg.temporal) {
             filter = std::make_unique<Reconstruct>(c.physical, c.device, in, out, spv::reconstructCS);
+            if (hasActors()) {
+                const char *reset = std::getenv("VERA_ACTOR_MOTION_RESET");
+                actorMotionReset = reset && std::strcmp(reset, "0") != 0;
+                motionImage.init(c, in, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                motionVectors = std::make_unique<MotionVectors>(c, in, spv::motionCS);
+            }
+        }
     }
     ~Impl() {
 #if VERA_OPT_COUNTERS
@@ -812,7 +907,8 @@ struct World::Impl {
         return std::make_shared<Batch>(
             ctx, std::move(s), rt, config.flags & VERA_NO_CULL, config.flags & VERA_COMPACT,
             config.flags & VERA_DEFERRED, std::move(storage), limit,
-            rt && budget.resident && (config.flags & VERA_DAYLIGHT) && (config.flags & VERA_DEFERRED)
+            !hasActors() && rt && budget.resident && (config.flags & VERA_DAYLIGHT) &&
+                    (config.flags & VERA_DEFERRED)
                 ? &texArray
                 : nullptr,
             budget.vram - reserved, wantsCoherentRT(ctx, config),
@@ -900,6 +996,28 @@ struct World::Impl {
             for (auto &binding : bindings)
                 binding.stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR;
         }
+        if (hasActors()) {
+            for (uint32_t i = 31; i <= 37; ++i)
+                bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                    VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT});
+            const auto &limits = ctx.props.limits;
+            uint32_t perStage[3]{}, total = 0;
+            for (const auto &binding : bindings) {
+                if (binding.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    continue;
+                ++total;
+                if (binding.stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
+                    ++perStage[0];
+                if (binding.stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)
+                    ++perStage[1];
+                if (binding.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+                    ++perStage[2];
+            }
+            require(limits.maxPerStageDescriptorStorageBuffers >=
+                            std::max({perStage[0], perStage[1], perStage[2]}) &&
+                        limits.maxDescriptorSetStorageBuffers >= total,
+                    "insufficient storage descriptors for skinned actors");
+        }
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
                                              uint32_t(bindings.size()), bindings.data()};
         VK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, ds.put(ctx.device)));
@@ -918,7 +1036,8 @@ struct World::Impl {
         VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
              (5u + extraBuffers + coverageBuffers + (coarse->cutouts ? 1u : 0u) + (reservoirs ? 2u : 0u) +
-              (lightGrid ? 1u : 0u) + (directHistory ? 2u : 0u) + (resolvedDI.size ? 1u : 0u)) *
+              (lightGrid ? 1u : 0u) + (directHistory ? 2u : 0u) + (resolvedDI.size ? 1u : 0u) +
+              (hasActors() ? 7u : 0u)) *
                  VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (coarse->cutouts ? 7u : 6u) * VERA_IN_FLIGHT},
@@ -1047,21 +1166,31 @@ struct World::Impl {
         VkPipelineVertexInputStateCreateInfo vi{
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &binding, 4, attrs};
         if (config.flags & VERA_DEFERRED) {
+            std::span<const uint32_t> opaqueFragment = spv::fsDeferred;
+            if (hasActors()) {
+                if (rt)
+                    opaqueFragment = spv::fsDeferredRTActors;
+                else
+                    opaqueFragment = spv::fsDeferredActors;
+            } else if (coarse->compactHits)
+                opaqueFragment = spv::fsCompactAdaptive;
+            else if (texArray)
+                opaqueFragment = spv::fsArrayAdaptive;
+            else if (rt)
+                opaqueFragment = spv::fsDeferredRT;
             graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"},
-                     {coarse->compactHits ? std::span<const uint32_t>(spv::fsCompactAdaptive)
-                      : texArray          ? std::span<const uint32_t>(spv::fsArrayAdaptive)
-                      : rt                ? std::span<const uint32_t>(spv::fsDeferredRT)
-                                          : std::span<const uint32_t>(spv::fsDeferred),
-                      "fsDeferred"},
-                     false, nullptr, false, true);
+                     {opaqueFragment, "fsDeferred"}, false, nullptr, false, true);
             if (coarse->compactHits)
                 setupCoherent();
-            else if (rt && (config.flags & VERA_DAYLIGHT))
+            else if (rt && (config.flags & VERA_DAYLIGHT)) {
+                std::span<const uint32_t> dayFragment = spv::fsDayRT;
+                if (hasActors())
+                    dayFragment = spv::fsDayRTActors;
+                else if (texArray)
+                    dayFragment = spv::fsArrayRT;
                 graphics(ctx, fullDay, layout, targetFormat, {spv::vsFull, "vsFull"},
-                         {texArray ? std::span<const uint32_t>(spv::fsArrayRT)
-                                   : std::span<const uint32_t>(spv::fsDayRT),
-                          "fsDeferred"},
-                         false, nullptr, false, true);
+                         {dayFragment, "fsDeferred"}, false, nullptr, false, true);
+            }
             auto vis = vi;
             vis.vertexAttributeDescriptionCount = 3;
 #if VERA_OPT_VERTEX
@@ -1076,46 +1205,313 @@ struct World::Impl {
             }
 #endif
             std::span<const uint32_t> vertex = spv::vsVisibility, coverage = spv::fsVisibility;
+            if (hasActors()) {
+                coverage = spv::fsVisibilityActors;
+            } else {
 #if VERA_OPT_ALPHA
-            if (ctx.nightProfile && coarse->compactHits && ctx.props.limits.subTexelPrecisionBits >= 8)
-                coverage = spv::fsFilteredVisibility;
+                if (ctx.nightProfile && coarse->compactHits && ctx.props.limits.subTexelPrecisionBits >= 8)
+                    coverage = spv::fsFilteredVisibility;
 #endif
-            if (coarse->cutouts) {
-                vertex = spv::vsTileVisibility;
-                coverage = spv::fsTileVisibility;
-            } else if (useSparseVisibility(ctx, config.flags & VERA_SPARSE_RT) && coarse->compactHits) {
-                vertex = spv::vsCutoutVisibility;
-                coverage = spv::fsCutoutVisibility;
+                if (coarse->cutouts) {
+                    vertex = spv::vsTileVisibility;
+                    coverage = spv::fsTileVisibility;
+                } else if (useSparseVisibility(ctx, config.flags & VERA_SPARSE_RT) && coarse->compactHits) {
+                    vertex = spv::vsCutoutVisibility;
+                    coverage = spv::fsCutoutVisibility;
+                }
             }
             graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {vertex, "vsVisibility"},
                      {coverage, "fsVisibility"}, false, &vis);
             graphics(ctx, visibilitySolid, layout, VK_FORMAT_R32_UINT, {vertex, "vsVisibility"},
                      {spv::fsSolidVisibility, "fsSolidVisibility"}, false, &vis);
-        } else
+        } else {
+            std::span<const uint32_t> mainFragment = spv::fsMain;
+            if (hasActors()) {
+                if (rt)
+                    mainFragment = spv::fsMainRTActors;
+                else
+                    mainFragment = spv::fsMainActors;
+            } else if (rt)
+                mainFragment = spv::fsMainRT;
             graphics(ctx, opaque, layout, targetFormat, {spv::vsMain, "vsMain"},
-                     {rt ? std::span<const uint32_t>(spv::fsMainRT) : std::span<const uint32_t>(spv::fsMain),
-                      "fsMain"},
-                     false, &vi, config.flags & VERA_PREPASS);
-        graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"},
-                 {rt ? std::span<const uint32_t>(spv::fsGlassRT) : std::span<const uint32_t>(spv::fsGlass),
-                  "fsGlass"},
-                 false, &vi);
-        graphics(ctx, probe, layout, colorFormat, {spv::vsMain, "vsMain"}, {spv::fsProbe, "fsProbe"}, false,
+                     {mainFragment, "fsMain"}, false, &vi, config.flags & VERA_PREPASS);
+        }
+        std::span<const uint32_t> glassFragment = spv::fsGlass;
+        if (hasActors()) {
+            if (rt)
+                glassFragment = spv::fsGlassRTActors;
+            else
+                glassFragment = spv::fsGlassActors;
+        } else if (rt)
+            glassFragment = spv::fsGlassRT;
+        graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"}, {glassFragment, "fsGlass"}, false,
+                 &vi);
+        std::span<const uint32_t> probeFragment = spv::fsProbe;
+        if (hasActors())
+            probeFragment = spv::fsProbeActors;
+        graphics(ctx, probe, layout, colorFormat, {spv::vsMain, "vsMain"}, {probeFragment, "fsProbe"}, false,
                  &vi);
         vi.vertexAttributeDescriptionCount = 3;
+        if (config.temporal && hasActors() && !(config.flags & VERA_DEFERRED))
+            graphics(ctx, motionVisibilityPipe, layout, VK_FORMAT_R32_UINT, {spv::vsVisibility, "vsVisibility"},
+                     {spv::fsVisibilityActors, "fsVisibility"}, false, &vi, true);
         if (!visibilityPipe.h && (config.flags & VERA_PREPASS)) {
+            std::span<const uint32_t> depthFragment = spv::fsDepth;
+            if (hasActors())
+                depthFragment = spv::fsDepthActors;
             graphics(ctx, pre, layout, VK_FORMAT_UNDEFINED, {spv::vsAtlas, "vsAtlas"},
-                     {spv::fsDepth, "fsDepth"}, false, &vi);
+                     {depthFragment, "fsDepth"}, false, &vi);
             graphics(ctx, preSolid, layout, VK_FORMAT_UNDEFINED, {spv::vsAtlas, "vsAtlas"}, {}, false, &vi);
         }
+        std::span<const uint32_t> shadowFragment = spv::fsShadow;
+        if (hasActors())
+            shadowFragment = spv::fsShadowActors;
         graphics(ctx, shadow, layout, VK_FORMAT_UNDEFINED, {spv::vsShadow, "vsShadow"},
-                 {spv::fsShadow, "fsShadow"}, false, &vi);
+                 {shadowFragment, "fsShadow"}, false, &vi);
         graphics(ctx, shadowSolid, layout, VK_FORMAT_UNDEFINED, {spv::vsShadow, "vsShadow"}, {}, false, &vi);
+        if (hasActors())
+            createDeform();
+    }
+    struct DeformPush {
+        uint32_t vertexCount{}, totalJoints{};
+    };
+    void setupActors() {
+        const auto &list = actorSet->list;
+        std::vector<ActorVertexInput> inputs;
+        std::vector<ActorMorphEntry> morph;
+        std::vector<uint32_t> indices, glass;
+        std::vector<assets::Material> materials;
+        std::vector<uint32_t> texels;
+        for (const auto &a : list) {
+            require(!a.vertices.empty() && !a.indices.empty() && !a.materials.empty(),
+                    "empty actor");
+            require(a.indices.size() % 3 == 0 && a.joints.size() == a.vertices.size() &&
+                        a.weights.size() == a.vertices.size() && !a.joint_nodes.empty() &&
+                        a.default_weights.size() == a.targets.size(),
+                    "invalid actor geometry");
+            require(uint64_t(actorVertices) + a.vertices.size() <= uint64_t(UINT32_MAX) &&
+                        uint64_t(indices.size()) + a.indices.size() <= uint64_t(UINT32_MAX) &&
+                        uint64_t(glass.size()) + a.indices.size() <= uint64_t(UINT32_MAX),
+                    "actor geometry exceeds 32-bit indices");
+            require(materials.size() <= 0x7fffffffu - a.materials.size(),
+                    "too many actor materials");
+            ActorRange range{};
+            range.vertexBase = actorVertices;
+            range.vertexCount = uint32_t(a.vertices.size());
+            range.indexOffset = uint32_t(indices.size());
+            range.indexCount = uint32_t(a.indices.size());
+            range.triangleBase = range.indexOffset / 3;
+            range.glassOffset = uint32_t(glass.size());
+            range.jointBase = actorJoints;
+            range.targetBase = actorWeights;
+            for (int k = 0; k < 3; ++k)
+                range.center[k] = a.animated_center[k];
+            range.radius = a.animated_radius;
+            const uint32_t materialBase = uint32_t(materials.size());
+            const uint32_t texelBase = uint32_t(texels.size());
+            require(uint64_t(texels.size()) + a.texels.size() <= uint64_t(UINT32_MAX),
+                    "actor textures exceed 32-bit texel offsets");
+            for (const auto &m : a.materials) {
+                assets::Material copy = m;
+                const float localFloat = copy.values[assets::Material::texel_offset];
+                const uint32_t local = uint32_t(localFloat);
+                require(localFloat >= 0 && localFloat == float(local) &&
+                            uint64_t(texelBase) + local <= uint64_t(UINT32_MAX),
+                        "invalid actor texel offset");
+                // Actor material IDs carry bit 31, so slot 68 stores the full
+                // combined texel offset as raw uint bits rather than a float.
+                copy.values[assets::Material::texel_offset] =
+                    std::bit_cast<float>(uint32_t(uint64_t(texelBase) + local));
+                materials.push_back(copy);
+            }
+            texels.insert(texels.end(), a.texels.begin(), a.texels.end());
+            const uint32_t targetBase = actorWeights;
+            const uint32_t targetCount = uint32_t(a.targets.size());
+            require(uint64_t(actorWeights) + targetCount <= uint64_t(UINT32_MAX) &&
+                        uint64_t(actorJoints) + a.joint_nodes.size() <= uint64_t(UINT32_MAX),
+                    "actor joint or morph count overflow");
+            std::vector<std::vector<ActorMorphEntry>> perVertex(a.vertices.size());
+            for (uint32_t t = 0; t < targetCount; ++t) {
+                const auto &target = a.targets[t];
+                require(target.position_delta.size() == target.vertices.size() * 3 &&
+                            target.normal_delta.size() == target.vertices.size() * 3,
+                        "invalid actor morph target");
+                for (size_t k = 0; k < target.vertices.size(); ++k) {
+                    const uint32_t vi = target.vertices[k];
+                    require(vi < a.vertices.size(), "actor morph vertex out of range");
+                    ActorMorphEntry entry{};
+                    entry.target = t;
+                    for (int c = 0; c < 3; ++c) {
+                        entry.position[c] = target.position_delta[k * 3 + c];
+                        entry.normal[c] = target.normal_delta[k * 3 + c];
+                    }
+                    perVertex[vi].push_back(entry);
+                }
+            }
+            for (size_t i = 0; i < a.vertices.size(); ++i) {
+                const auto &v = a.vertices[i];
+                require(v.material < a.materials.size(), "actor vertex material out of range");
+                ActorVertexInput input{};
+                std::memcpy(input.position, v.position, sizeof(input.position));
+                std::memcpy(input.normal, v.normal, sizeof(input.normal));
+                std::memcpy(input.uv, v.uv, sizeof(input.uv));
+                input.material = 0x80000000u | (materialBase + v.material);
+                for (int k = 0; k < 4; ++k) {
+                    input.joints[k] = a.joints[i][k];
+                    input.weights[k] = a.weights[i][k];
+                }
+                input.morphStart = uint32_t(morph.size());
+                input.morphCount = uint32_t(perVertex[i].size());
+                morph.insert(morph.end(), perVertex[i].begin(), perVertex[i].end());
+                input.jointBase = actorJoints;
+                input.targetBase = targetBase;
+                inputs.push_back(input);
+            }
+            for (size_t i = 0; i < a.indices.size(); i += 3) {
+                const uint32_t x0 = a.indices[i], x1 = a.indices[i + 1], x2 = a.indices[i + 2];
+                require(x0 < a.vertices.size() && x1 < a.vertices.size() && x2 < a.vertices.size(),
+                        "actor index out of range");
+                indices.push_back(actorVertices + x0);
+                indices.push_back(actorVertices + x1);
+                indices.push_back(actorVertices + x2);
+                const auto &m = a.materials[a.vertices[x0].material].values;
+                if (m[assets::Material::transmission_weight] > 0 &&
+                    m[assets::Material::base_metalness] < 1) {
+                    glass.push_back(actorVertices + x0);
+                    glass.push_back(actorVertices + x1);
+                    glass.push_back(actorVertices + x2);
+                }
+            }
+            range.glassCount = uint32_t(glass.size()) - range.glassOffset;
+            actorRanges.push_back(range);
+            actorVertices += range.vertexCount;
+            actorJoints += uint32_t(a.joint_nodes.size());
+            actorWeights += targetCount;
+        }
+        auto upload = [&](Buffer &dst, const void *data, size_t bytes, VkBufferUsageFlags flags) {
+            const uint32_t zero[4]{};
+            require(bytes <= ctx.props.limits.maxStorageBufferRange,
+                    "actor data exceeds storage buffer range");
+            dst.init(ctx, std::max<size_t>(bytes, 16), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | flags, true,
+                     bytes ? data : zero);
+        };
+        const VkBufferUsageFlags buildUsage =
+            rt ? (VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+               : 0;
+        upload(actorInput, inputs.data(), inputs.size() * sizeof(ActorVertexInput), 0);
+        upload(actorMorph, morph.data(), morph.size() * sizeof(ActorMorphEntry), 0);
+        upload(actorIndices, indices.data(), indices.size() * 4,
+               VK_BUFFER_USAGE_INDEX_BUFFER_BIT | buildUsage);
+        upload(actorMaterials, materials.data(), materials.size() * sizeof(assets::Material), 0);
+        upload(actorTexels, texels.data(), texels.size() * 4, 0);
+        actorGlassIndices = uint32_t(glass.size());
+        if (!glass.empty())
+            actorGlassIB.init(ctx, glass.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, glass.data());
+        const uint64_t poseBytes = uint64_t(actorJoints) * 64 + uint64_t(actorWeights) * 4;
+        const uint64_t outputBytes = uint64_t(actorVertices) * sizeof(assets::Vertex);
+        require(poseBytes && outputBytes && poseBytes <= ctx.props.limits.maxStorageBufferRange &&
+                    outputBytes <= ctx.props.limits.maxStorageBufferRange,
+                "actor pose or vertex buffer exceeds storage range");
+        for (auto &b : actorPose)
+            b.init(ctx, poseBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        for (auto &b : actorOutput)
+            b.init(ctx, outputBytes,
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | buildUsage, false);
+        actorGpuBytes = uint64_t(actorInput.size) + actorMorph.size + actorIndices.size +
+                        actorMaterials.size + actorTexels.size + actorGlassIB.size +
+                        VERA_IN_FLIGHT * (poseBytes + outputBytes);
+        require(actorGpuBytes <= budget.vram, "actors exceed the scene budget");
+    }
+    void updateActorPose(uint32_t slot, float seconds) {
+        if (!hasActors())
+            return;
+        char *base = static_cast<char *>(actorPose[slot].mapped);
+        char *weightsBase = base + size_t(actorJoints) * 64;
+        for (size_t i = 0; i < actorSet->list.size(); ++i) {
+            const auto &actor = actorSet->list[i];
+            const auto &range = actorRanges[i];
+            const auto pose = assets::evaluate(actor, actor.clips.empty() ? -1 : 0, seconds);
+            require(pose.joints.size() == actor.joint_nodes.size() &&
+                        pose.weights.size() == actor.targets.size(),
+                    "invalid actor pose size");
+            for (size_t j = 0; j < pose.joints.size(); ++j)
+                std::memcpy(base + (size_t(range.jointBase) + j) * 64, pose.joints[j].data(), 64);
+            if (!pose.weights.empty())
+                std::memcpy(weightsBase + size_t(range.targetBase) * 4, pose.weights.data(),
+                            pose.weights.size() * 4);
+        }
+    }
+    void createDeform() {
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DeformPush)};
+        VkPipelineLayoutCreateInfo li{
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ds.h, 1, &range};
+        VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, deformLayout.put(ctx.device)));
+        Handle<VkShaderModule, vkDestroyShaderModule> module;
+        VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mc.codeSize = sizeof(spv::deformCS);
+        mc.pCode = spv::deformCS;
+        VK(vkCreateShaderModule(ctx.device, &mc, nullptr, module.put(ctx.device)));
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.layout = deformLayout;
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                    VK_SHADER_STAGE_COMPUTE_BIT, module, "csDeform"};
+        VK(vkCreateComputePipelines(ctx.device, ctx.pipelineCache, 1, &ci, nullptr,
+                                    deformPass.put(ctx.device)));
+    }
+    void deformActors(VkCommandBuffer cmd, uint32_t slot) {
+        if (!hasActors())
+            return;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, deformPass.h);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, deformLayout, 0, 1, &sets[slot], 0,
+                                nullptr);
+        const DeformPush push{actorVertices, actorJoints};
+        vkCmdPushConstants(cmd, deformLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, (actorVertices + 63) / 64, 1, 1);
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                               VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    void drawActors(VkCommandBuffer cmd, uint32_t slot, Pipeline &p, const Camera &cam, bool visibility,
+                    bool glass) {
+        if (!hasActors())
+            return;
+        Buffer &indexBuffer = glass ? actorGlassIB : actorIndices;
+        if (!indexBuffer.buffer)
+            return;
+        VkDeviceSize offset = 0;
+        VkBuffer vertexBuffer = actorOutput[slot].buffer;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &offset);
+        vkCmdBindIndexBuffer(cmd, indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.h);
+        const mat4 &vp = &p == &shadow ? shadowVP : cam.vp;
+        const bool cull = !(config.flags & VERA_NO_CULL);
+        for (const auto &range : actorRanges) {
+            const uint32_t first = glass ? range.glassOffset : range.indexOffset;
+            const uint32_t count = glass ? range.glassCount : range.indexCount;
+            if (!count)
+                continue;
+            if (cull && !sphereVisible(vp, range.center, range.radius))
+                continue;
+            const uint32_t instance = visibility ? (0x80000000u | range.triangleBase) : 0u;
+            vkCmdDrawIndexed(cmd, count, 1, first, 0, instance);
+        }
     }
     void updateSet(uint32_t slot, const Image &depth, const Image &color) {
-        VkWriteDescriptorSet w[31]{};
+        VkWriteDescriptorSet w[40]{};
         VkDescriptorImageInfo images[31]{};
-        VkDescriptorBufferInfo buffers[30]{};
+        VkDescriptorBufferInfo buffers[40]{};
         unsigned n = 0;
         auto add = [&](uint32_t i, VkDescriptorType type) -> VkWriteDescriptorSet & {
             auto &a = w[n++];
@@ -1136,6 +1532,15 @@ struct World::Impl {
         buf(2, active->ib);
         buf(4, *active->texture);
         buf(6, globals[slot]);
+        if (hasActors()) {
+            buf(31, actorInput);
+            buf(32, actorMorph);
+            buf(33, actorPose[slot]);
+            buf(34, actorOutput[slot]);
+            buf(35, actorIndices);
+            buf(36, actorMaterials);
+            buf(37, actorTexels);
+        }
         if (texArray)
             buf(16, *active->hitRecords);
 #if VERA_OPT_PREFIX || VERA_OPT_DICT
@@ -1204,8 +1609,11 @@ struct World::Impl {
         VkWriteDescriptorSetAccelerationStructureKHR wAs{
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas};
         if (rt) {
-            tlas = active->rays->tlas();
-            add(3, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR).pNext = &wAs;
+            tlas = hasActors() && actorRays ? actorRays->tlas()
+                   : active->rays           ? active->rays->tlas()
+                                            : VK_NULL_HANDLE;
+            if (tlas)
+                add(3, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR).pNext = &wAs;
         }
         vkUpdateDescriptorSets(ctx.device, n, w, 0, nullptr);
     }
@@ -1278,8 +1686,10 @@ struct World::Impl {
         if ((&p == &opaque || &p == &fullDay) && visibilityPipe.h)
             vkCmdDraw(cmd, 3, 1, 0, 0);
         else if (&p == &glass) {
-            vkCmdBindIndexBuffer(cmd, active->glassIB.buffer, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, uint32_t(active->glassIB.size / 4), 1, 0, 0, 0);
+            if (active->glassIB.size) {
+                vkCmdBindIndexBuffer(cmd, active->glassIB.buffer, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd, uint32_t(active->glassIB.size / 4), 1, 0, 0, 0);
+            }
         } else {
             // Coverage-only passes have a variant without a fragment discard.
             // Solid geometry goes first so it can also hide cutouts early.
@@ -1324,8 +1734,15 @@ struct World::Impl {
                 bind(p);
                 if (restEnd > restBegin)
                     vkCmdDrawIndexed(cmd, restEnd - restBegin, 1, restBegin, 0, restBegin / 3);
-            } else
+            } else if (total)
                 vkCmdDrawIndexed(cmd, total, 1, 0, 0, 0);
+        }
+        if (hasActors()) {
+            if (&p == &glass)
+                drawActors(cmd, slot, p, cam, false, true);
+            else if (&p == &visibilityPipe || &p == &pre || &p == &shadow || &p == &probe ||
+                     (&p == &opaque && !visibilityPipe.h))
+                drawActors(cmd, slot, p, cam, &p == &visibilityPipe, false);
         }
         vkCmdEndRendering(cmd);
     }
@@ -1507,6 +1924,8 @@ struct World::Impl {
     void render(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
                 Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
                 VkImageView motion) {
+        require(!hasActors() || f.path == VERA_INDEXED,
+                "skinned actors are currently supported only by the indexed raster path");
         auto stamp = [&](uint32_t id) {
 #if VERA_OPT_TIMESTAMPS
             (void)queries;
@@ -1540,6 +1959,12 @@ struct World::Impl {
         if (directHistory)
             metrics.vram_bytes += directHistory->bytes();
         metrics.vram_bytes += resolvedDI.size + raygen.sbt.size + extraBytes + guideBytes;
+        if (hasActors())
+            metrics.vram_bytes += actorGpuBytes;
+        if (actorRays)
+            metrics.vram_bytes += actorRays->allocatedBytes();
+        if (motionVectors)
+            metrics.vram_bytes += uint64_t(input.width) * input.height * 16;
         if (lightGrid) {
             lightSlots[slot].reset();
             metrics.vram_bytes += gridBytes();
@@ -1551,22 +1976,25 @@ struct World::Impl {
                 active->cutouts->layers->record(cmd, active->cutouts->upload->buffer);
         }
 #if VERA_HAS_HITCOMPACT
-        if (rt && !active->pending)
+        if (rt && active->rays && !active->pending)
             active->rays->tryCompact(cmd, slot);
 #endif
-        metrics.ray_bytes = rt ? coarse->rays->allocatedBytes() : 0;
+        metrics.ray_bytes = rt ? ((coarse->rays ? coarse->rays->allocatedBytes() : 0) +
+                                  (actorRays ? actorRays->allocatedBytes() : 0))
+                               : 0;
         for (unsigned i = 0; i < VERA_IN_FLIGHT; i++) {
             auto &ptr = slots[i];
             if (!ptr || ptr == coarse || std::find(slots, slots + i, ptr) != slots + i)
                 continue;
             metrics.vram_bytes += ptr->bytes();
-            metrics.ray_bytes += rt ? ptr->rays->allocatedBytes() : 0;
+            if (rt && ptr->rays)
+                metrics.ray_bytes += ptr->rays->allocatedBytes();
         }
         if (rt && active->pending) {
-            active->rays->record(cmd, resolvedDI.size != 0);
+            if (active->rays)
+                active->rays->record(cmd, resolvedDI.size != 0);
             active->pending = false;
         }
-        stamp(1);
         auto projection =
             glm::perspectiveRH_ZO(glm::radians(68.f), float(config.width) / config.height, .06f, 1000.f);
         projection[1][1] *= -1;
@@ -1653,7 +2081,16 @@ struct World::Impl {
             incidentReady = true;
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
+        updateActorPose(slot, f.seconds);
         updateSet(slot, depth, color);
+        deformActors(cmd, slot);
+        if (rt && actorRays) {
+            const auto staticInstances = active->rays
+                                             ? active->rays->instances()
+                                             : std::span<const VkAccelerationStructureInstanceKHR>{};
+            actorRays->record(cmd, actorOutput[slot].buffer, staticInstances);
+        }
+        stamp(1);
         atlas->record(cmd, slot, sets[slot], active->vb.buffer, active->ib.buffer, *active->scene, pos, dir,
                       active->atlasData, lamps);
         if (active->cull)
@@ -1721,7 +2158,7 @@ struct World::Impl {
             draw(cmd, slot, full ? fullDay : opaque, input, cam, true);
         stamp(4);
         auto colorLayout = coherent && filter ? VK_IMAGE_LAYOUT_GENERAL : colorAttachment;
-        if (active->glassIB.size) {
+        if (active->glassIB.size || actorGlassIndices) {
             if (colorLayout != colorAttachment) {
                 color.barrier(cmd, colorLayout, colorAttachment);
                 colorLayout = colorAttachment;
@@ -1732,13 +2169,56 @@ struct World::Impl {
             draw(cmd, slot, glass, input, cam, true);
         }
         stamp(5);
+        VkImageView internalMotion = VK_NULL_HANDLE;
+        const bool actorReset = actorMotionReset && hasActors() && config.temporal;
+        if (filter && motionVectors && !motion && !actorReset) {
+            if (!visibilityPipe.h) {
+                visibility.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+                VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                ca.imageView = visibility.view;
+                ca.imageLayout = colorAttachment;
+                ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                ca.clearValue.color.uint32[0] = 0;
+                VkRenderingAttachmentInfo da = ca;
+                da.imageView = depth.view;
+                da.imageLayout = depthAttachment;
+                da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                da.clearValue = {};
+                VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                ri.renderArea.extent = input;
+                ri.layerCount = 1;
+                ri.colorAttachmentCount = 1;
+                ri.pColorAttachments = &ca;
+                ri.pDepthAttachment = &da;
+                vkCmdBeginRendering(cmd, &ri);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0,
+                                        nullptr);
+                vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+                viewport(cmd, input);
+                drawActors(cmd, slot, motionVisibilityPipe, cam, true, false);
+                vkCmdEndRendering(cmd);
+                visibility.barrier(cmd, colorAttachment, sample);
+            }
+            motionImage.barrier(cmd, motionReady ? sample : VK_IMAGE_LAYOUT_UNDEFINED,
+                                VK_IMAGE_LAYOUT_GENERAL);
+            const uint32_t previousSlot = (slot + VERA_IN_FLIGHT - 1) % VERA_IN_FLIGHT;
+            motionVectors->record(cmd, slot, visibility.view, motionImage.view, actorOutput[slot].buffer,
+                                  actorOutput[previousSlot].buffer, actorIndices.buffer, cam.vp, vp,
+                                  previous, frame > 0);
+            motionImage.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
+            motionReady = true;
+            internalMotion = motionImage.view;
+        }
         if (filter) {
             color.barrier(cmd, colorLayout, sample);
             depth.barrier(cmd, depthAttachment, sample);
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
-                           config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter,
-                           motion, coherent && (denoisePass.h || sparseResolve.h));
+                           config.temporal - 1,
+                           cut || changed || lastMask != f.effects || actorReset, config.jitter,
+                           motion ? motion : internalMotion,
+                           coherent && (denoisePass.h || sparseResolve.h));
         }
         stamp(6);
         lastTime = f.seconds;

@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -50,10 +51,30 @@ struct Buffer {
     VkDeviceMemory memory{};
     VkDeviceAddress gpu{};
     VkDeviceSize bytes{};
+    void *mapped{};
 
     Buffer() = default;
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
+    Buffer(Buffer &&other) noexcept { *this = std::move(other); }
+    Buffer &operator=(Buffer &&other) noexcept {
+        if (this != &other) {
+            reset();
+            device = other.device;
+            buffer = other.buffer;
+            memory = other.memory;
+            gpu = other.gpu;
+            bytes = other.bytes;
+            mapped = other.mapped;
+            other.device = VK_NULL_HANDLE;
+            other.buffer = VK_NULL_HANDLE;
+            other.memory = VK_NULL_HANDLE;
+            other.gpu = 0;
+            other.bytes = 0;
+            other.mapped = nullptr;
+        }
+        return *this;
+    }
     ~Buffer() { reset(); }
     void reset() noexcept {
         if (buffer)
@@ -63,10 +84,11 @@ struct Buffer {
         buffer = VK_NULL_HANDLE;
         memory = VK_NULL_HANDLE;
         gpu = bytes = 0;
+        mapped = nullptr;
     }
 
     void allocate(VkPhysicalDevice physical, VkDevice logical, VkDeviceSize size, VkBufferUsageFlags usage,
-                  const void *source = nullptr, VkDeviceSize alignment = 1) {
+                  const void *source = nullptr, VkDeviceSize alignment = 1, bool persistent = false) {
         device = logical;
         VkBufferCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -113,14 +135,27 @@ struct Buffer {
             void *dst{};
             check(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &dst), "vkMapMemory (ray input)");
             std::memcpy(static_cast<char *>(dst) + offset, source, size);
+            if (persistent)
+                mapped = static_cast<char *>(dst) + offset;
             VkMappedMemoryRange range{};
             range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
             range.memory = memory;
             range.size = VK_WHOLE_SIZE;
             const auto result = vkFlushMappedMemoryRanges(device, 1, &range);
-            vkUnmapMemory(device, memory);
+            if (!persistent)
+                vkUnmapMemory(device, memory);
             check(result, "vkFlushMappedMemoryRanges (ray input)");
         }
+    }
+    void write(const void *source, VkDeviceSize size, VkDeviceSize offset = 0) {
+        if (!mapped || offset + size > bytes)
+            throw std::runtime_error("Ray buffer write out of range");
+        std::memcpy(static_cast<char *>(mapped) + offset, source, size);
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = memory;
+        range.size = VK_WHOLE_SIZE;
+        check(vkFlushMappedMemoryRanges(device, 1, &range), "vkFlushMappedMemoryRanges (ray update)");
     }
 };
 
@@ -289,6 +324,26 @@ struct Structure {
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
     VkDeviceSize scratchSize{};
 
+    Structure() = default;
+    Structure(const Structure &) = delete;
+    Structure &operator=(const Structure &) = delete;
+    Structure(Structure &&other) noexcept { *this = std::move(other); }
+    Structure &operator=(Structure &&other) noexcept {
+        if (this != &other) {
+            reset();
+            destroy = other.destroy;
+            handle = other.handle;
+            other.handle = VK_NULL_HANDLE;
+            other.destroy = nullptr;
+            geometry = other.geometry;
+            build = other.build;
+            geometries = std::move(other.geometries);
+            ranges = std::move(other.ranges);
+            scratchSize = other.scratchSize;
+            storage = std::move(other.storage);
+        }
+        return *this;
+    }
     ~Structure() { reset(); }
     void reset() noexcept {
         if (handle)
@@ -439,6 +494,7 @@ struct Rays::Impl {
     Structure maskedBottom;
 #endif
     bool recorded = false;
+    std::vector<VkAccelerationStructureInstanceKHR> topInstances;
 
     Impl(VkPhysicalDevice physical, VkDevice device, VkBuffer vertices, std::uint32_t vertexCount,
          VkBuffer indices, std::uint32_t indexCount, const assets::Scene *scene,
@@ -633,6 +689,7 @@ struct Rays::Impl {
         if (!records[1].accelerationStructureReference)
             throw std::runtime_error("Invalid masked BLAS device address");
 #endif
+        topInstances.assign(records, records + numInstances);
         top.prepareTop(physical, device, instances, {records, numInstances});
 
         // Reuse the same aligned region for both builds, separated by a barrier.
@@ -819,6 +876,9 @@ VkAccelerationStructureKHR Rays::tlas() const {
 #endif
     return impl_->top.handle;
 }
+std::span<const VkAccelerationStructureInstanceKHR> Rays::instances() const {
+    return {impl_->topInstances.data(), impl_->topInstances.size()};
+}
 #if VERA_OPT_HITORDER
 std::vector<uint32_t> Rays::takeClusterOrder() { return std::move(impl_->hitOrder); }
 #elif VERA_OPT_CLASLOCAL
@@ -849,5 +909,242 @@ VkDeviceSize Rays::allocatedBytes() const {
 #endif
     return bytes;
 }
+
+struct ActorRays::Impl {
+    VkPhysicalDevice physical{};
+    VkDevice device{};
+    PFN_vkCmdBuildAccelerationStructuresKHR cmdBuild{};
+    PFN_vkGetAccelerationStructureDeviceAddressKHR getAddress{};
+    VkDeviceSize scratchAlignment{1};
+    uint32_t totalVertices{};
+    uint32_t capacity{};
+    uint32_t policy{}; // 0 periodic rebuild, 1 refit, 2 always rebuild
+    uint32_t sinceRebuild{};
+    uint32_t currentInstances{};
+    bool first{true};
+    std::vector<Structure> blas;
+    std::vector<VkDeviceSize> blasScratch;
+    std::vector<VkAccelerationStructureInstanceKHR> actorInstances;
+    std::vector<VkAccelerationStructureInstanceKHR> cachedStatic;
+    Buffer instances, scratch;
+    Structure top;
+    VkDeviceSize topScratch{};
+    VkDeviceSize bytes{};
+
+    Impl(VkPhysicalDevice p, VkDevice d, VkBuffer indices, VkBuffer vertices, uint32_t vertexCount,
+         std::span<const ActorRays::Part> parts)
+        : physical(p), device(d), totalVertices(vertexCount) {
+        if (!physical || !device || !indices || !vertices || vertexCount < 3 || parts.empty())
+            throw std::invalid_argument("Expected non-empty actor buffers for ray queries");
+        cmdBuild = load<PFN_vkCmdBuildAccelerationStructuresKHR>(device, "vkCmdBuildAccelerationStructuresKHR");
+        getAddress =
+            load<PFN_vkGetAccelerationStructureDeviceAddressKHR>(device, "vkGetAccelerationStructureDeviceAddressKHR");
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR limits{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+        vkGetPhysicalDeviceProperties2(physical, &props);
+        scratchAlignment = std::max<VkDeviceSize>(1, limits.minAccelerationStructureScratchOffsetAlignment);
+        const char *mode = std::getenv("VERA_ACTOR_BLAS");
+        if (mode && std::strcmp(mode, "refit") == 0)
+            policy = 1;
+        else if (mode && std::strcmp(mode, "rebuild") == 0)
+            policy = 2;
+        if (parts.size() + 8 > limits.maxInstanceCount)
+            throw std::runtime_error("Actor ray queries exceed maxInstanceCount");
+        auto sizes = load<PFN_vkGetAccelerationStructureBuildSizesKHR>(
+            device, "vkGetAccelerationStructureBuildSizesKHR");
+        const VkDeviceAddress indexAddress = address(device, indices);
+        const VkDeviceAddress vertexAddress = address(device, vertices);
+        blas.reserve(parts.size());
+        blasScratch.reserve(parts.size());
+        actorInstances.reserve(parts.size());
+        for (const auto &part : parts) {
+            if (!part.indexCount || part.indexCount % 3 || part.indexOffset % 3 ||
+                part.triangleBase != part.indexOffset / 3)
+                throw std::invalid_argument("Invalid actor ray query part");
+            const uint32_t count = part.indexCount / 3;
+            if (count > limits.maxPrimitiveCount)
+                throw std::runtime_error("Actor ray query geometry exceeds maxPrimitiveCount");
+            Structure s;
+            s.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+            s.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            s.geometry.flags = 0;
+            auto &triangles = s.geometry.geometry.triangles;
+            triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            triangles.vertexData.deviceAddress = vertexAddress;
+            triangles.vertexStride = 36;
+            triangles.maxVertex = totalVertices - 1;
+            triangles.indexType = VK_INDEX_TYPE_UINT32;
+            triangles.indexData.deviceAddress = indexAddress + VkDeviceSize(part.indexOffset) * 4;
+            s.geometries.assign(1, s.geometry);
+            s.ranges.assign(1, VkAccelerationStructureBuildRangeInfoKHR{});
+            s.ranges[0].primitiveCount = count;
+            s.build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+            s.build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            s.build.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+            s.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            s.build.geometryCount = 1;
+            s.build.pGeometries = s.geometries.data();
+            VkAccelerationStructureBuildSizesInfoKHR result{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+            uint32_t counts[1]{count};
+            sizes(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &s.build, counts, &result);
+            if (!result.accelerationStructureSize || !result.updateScratchSize || !result.buildScratchSize)
+                throw std::runtime_error("Invalid actor BLAS build sizes");
+            s.scratchSize = std::max(result.buildScratchSize, result.updateScratchSize);
+            s.allocate(physical, device, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                       result.accelerationStructureSize);
+            s.build.dstAccelerationStructure = s.handle;
+            VkAccelerationStructureInstanceKHR instance{};
+            instance.transform.matrix[0][0] = instance.transform.matrix[1][1] =
+                instance.transform.matrix[2][2] = 1;
+            instance.mask = 0xff;
+            instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            instance.instanceCustomIndex = 0x80000000u | part.triangleBase;
+            VkAccelerationStructureDeviceAddressInfoKHR info{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+            info.accelerationStructure = s.handle;
+            instance.accelerationStructureReference = getAddress(device, &info);
+            if (!instance.accelerationStructureReference)
+                throw std::runtime_error("Invalid actor BLAS device address");
+            blasScratch.push_back(s.scratchSize);
+            actorInstances.push_back(instance);
+            blas.push_back(std::move(s));
+        }
+
+        capacity = uint32_t(parts.size()) + 8;
+        std::vector<VkAccelerationStructureInstanceKHR> zero(capacity);
+        instances.allocate(physical, device, capacity * sizeof(VkAccelerationStructureInstanceKHR),
+                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, zero.data(), 1,
+                           true);
+        top.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        top.geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        top.geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        top.geometry.geometry.instances.data.deviceAddress = instances.gpu;
+        top.geometry.geometry.instances.arrayOfPointers = VK_FALSE;
+        top.geometries.assign(1, top.geometry);
+        top.ranges.assign(1, VkAccelerationStructureBuildRangeInfoKHR{});
+        top.ranges[0].primitiveCount = capacity;
+        top.build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        top.build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        top.build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+        top.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        top.build.geometryCount = 1;
+        top.build.pGeometries = top.geometries.data();
+        VkAccelerationStructureBuildSizesInfoKHR topSizes{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        uint32_t counts[1]{capacity};
+        sizes(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &top.build, counts, &topSizes);
+        if (!topSizes.accelerationStructureSize || !topSizes.buildScratchSize)
+            throw std::runtime_error("Invalid actor TLAS build sizes");
+        topScratch = topSizes.buildScratchSize;
+        top.allocate(physical, device, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                     topSizes.accelerationStructureSize);
+        top.build.dstAccelerationStructure = top.handle;
+
+        auto alignUp = [&](VkDeviceSize value) {
+            return (value + scratchAlignment - 1) & ~(scratchAlignment - 1);
+        };
+        VkDeviceSize scratchBytes = 0;
+        for (auto size : blasScratch)
+            scratchBytes = alignUp(scratchBytes) + size;
+        scratchBytes = std::max(scratchBytes, alignUp(topScratch));
+        scratch.allocate(physical, device, scratchBytes + scratchAlignment - 1,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        bytes = instances.bytes + scratch.bytes + top.storage.bytes;
+        for (const auto &s : blas)
+            bytes += s.storage.bytes;
+    }
+
+    void record(VkCommandBuffer commands, VkBuffer outputVertices,
+                std::span<const VkAccelerationStructureInstanceKHR> staticInstances) {
+        if (!commands || !outputVertices)
+            throw std::invalid_argument("Actor ray query build needs a command buffer and vertex buffer");
+        VkMemoryBarrier2 pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        pre.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+        pre.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        pre.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        pre.dstAccessMask =
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        preDep.memoryBarrierCount = 1;
+        preDep.pMemoryBarriers = &pre;
+        vkCmdPipelineBarrier2(commands, &preDep);
+
+        bool staticChanged = first || staticInstances.size() != cachedStatic.size() ||
+                             (staticInstances.size() &&
+                              std::memcmp(staticInstances.data(), cachedStatic.data(),
+                                          staticInstances.size_bytes()) != 0);
+        if (staticChanged) {
+            const size_t count = staticInstances.size() + actorInstances.size();
+            if (count > capacity)
+                throw std::runtime_error("Too many instances for the actor TLAS");
+            std::vector<VkAccelerationStructureInstanceKHR> records;
+            records.reserve(count);
+            records.insert(records.end(), staticInstances.begin(), staticInstances.end());
+            records.insert(records.end(), actorInstances.begin(), actorInstances.end());
+            instances.write(records.data(), records.size() * sizeof(records[0]));
+            cachedStatic.assign(staticInstances.begin(), staticInstances.end());
+            currentInstances = uint32_t(count);
+        }
+        const bool rebuild = first || policy == 2 || (policy == 0 && sinceRebuild >= 60);
+        const VkDeviceAddress vertexAddress = address(device, outputVertices);
+        std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos;
+        std::vector<const VkAccelerationStructureBuildRangeInfoKHR *> ranges;
+        infos.reserve(blas.size());
+        ranges.reserve(blas.size());
+        const VkDeviceAddress scratchStart = (scratch.gpu + scratchAlignment - 1) & ~(scratchAlignment - 1);
+        VkDeviceAddress scratchCursor = scratchStart;
+        for (size_t i = 0; i < blas.size(); ++i) {
+            auto &s = blas[i];
+            s.geometry.geometry.triangles.vertexData.deviceAddress = vertexAddress;
+            s.geometries[0].geometry.triangles.vertexData.deviceAddress = vertexAddress;
+            s.build.pGeometries = s.geometries.data();
+            s.build.mode = rebuild ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+                                   : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            s.build.srcAccelerationStructure = rebuild ? VK_NULL_HANDLE : s.handle;
+            s.build.dstAccelerationStructure = s.handle;
+            scratchCursor = (scratchCursor + scratchAlignment - 1) & ~(scratchAlignment - 1);
+            s.build.scratchData.deviceAddress = scratchCursor;
+            scratchCursor += blasScratch[i];
+            infos.push_back(s.build);
+            ranges.push_back(s.ranges.data());
+        }
+        cmdBuild(commands, uint32_t(infos.size()), infos.data(), ranges.data());
+        dependency(commands, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+        top.geometries[0].geometry.instances.data.deviceAddress = instances.gpu;
+        top.build.pGeometries = top.geometries.data();
+        top.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        top.build.srcAccelerationStructure = VK_NULL_HANDLE;
+        top.build.dstAccelerationStructure = top.handle;
+        // The BLAS builds finish before the TLAS build can reuse the scratch range.
+        top.build.scratchData.deviceAddress = scratchStart;
+        top.ranges[0].primitiveCount = currentInstances;
+        const VkAccelerationStructureBuildRangeInfoKHR *topRange = top.ranges.data();
+        cmdBuild(commands, 1, &top.build, &topRange);
+        dependency(commands,
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        sinceRebuild = rebuild ? 0 : sinceRebuild + 1;
+        first = false;
+    }
+};
+
+ActorRays::ActorRays(VkPhysicalDevice physical, VkDevice device, VkBuffer actorIndices, VkBuffer actorVertices,
+                     std::uint32_t vertexCount, std::span<const Part> parts)
+    : impl_(std::make_unique<Impl>(physical, device, actorIndices, actorVertices, vertexCount, parts)) {}
+ActorRays::~ActorRays() = default;
+void ActorRays::record(VkCommandBuffer commands, VkBuffer outputVertices,
+                       std::span<const VkAccelerationStructureInstanceKHR> staticInstances) {
+    impl_->record(commands, outputVertices, staticInstances);
+}
+VkAccelerationStructureKHR ActorRays::tlas() const { return impl_->top.handle; }
+VkDeviceSize ActorRays::allocatedBytes() const { return impl_->bytes; }
 
 } // namespace vera

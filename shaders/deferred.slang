@@ -75,7 +75,11 @@ uint fsVisibility(VisibilityVarying a, uint primitive : SV_PrimitiveID) : SV_Tar
         // Only enabled with >=8 subtexel precision bits. Leave a generous
         // margin for rounding on both axes and interpolation of byte alpha.
         [branch] if (abs(alpha - .5) <= 8.0/255.0)
+#if VERA_ACTORS
+            alpha = textureAlpha(actorMaterial(a.material) ? actorTextureRegion(a.material) : uint3(triple(a.material,68)), a.uv, actorMaterial(a.material));
+#else
             alpha = textureAlpha(uint3(triple(a.material,68)), a.uv);
+#endif
         if (alpha < .5) discard;
     }
 #else
@@ -131,6 +135,58 @@ float3 weights(float3 a, float3 b, float3 c, float2 ndc, out float areaPerPixel)
     return bary;
 }
 
+#if VERA_ACTORS
+Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+    float3 a, b, c, na, nb, nc;
+    float2 ua, ub, uc;
+    uint material;
+    if ((primitive & 0x80000000u) != 0) {
+        uint first = 3u * (primitive & 0x7fffffffu);
+        uint3 vi = uint3(actorIndices[first], actorIndices[first+1], actorIndices[first+2]);
+        uint3 offset = vi * 36u;
+        a = asfloat(actorVertices.Load3(offset.x));
+        b = asfloat(actorVertices.Load3(offset.y));
+        c = asfloat(actorVertices.Load3(offset.z));
+        na = asfloat(actorVertices.Load3(offset.x+12));
+        nb = asfloat(actorVertices.Load3(offset.y+12));
+        nc = asfloat(actorVertices.Load3(offset.z+12));
+        ua = asfloat(actorVertices.Load2(offset.x+24));
+        ub = asfloat(actorVertices.Load2(offset.y+24));
+        uc = asfloat(actorVertices.Load2(offset.z+24));
+        material = actorVertices.Load(offset.x+32);
+    } else {
+        uint3 offset = triangleOffsets(primitive);
+        a = asfloat(vertices.Load3(offset.x));
+        b = asfloat(vertices.Load3(offset.y));
+        c = asfloat(vertices.Load3(offset.z));
+        na = asfloat(vertices.Load3(offset.x+12));
+        nb = asfloat(vertices.Load3(offset.y+12));
+        nc = asfloat(vertices.Load3(offset.z+12));
+        ua = asfloat(vertices.Load2(offset.x+24));
+        ub = asfloat(vertices.Load2(offset.y+24));
+        uc = asfloat(vertices.Load2(offset.z+24));
+        material = vertices.Load(offset.x+32);
+    }
+    float2 ndc = coord.xy*(2.0/float2(camera.controls.zw))-1.0;
+    float areaPerPixel;
+    float3 bary = weights(a,b,c,ndc,areaPerPixel);
+    Varying o;
+    o.clip = coord;
+    o.world = a*bary.x+b*bary.y+c*bary.z;
+    o.uv = ua*bary.x+ub*bary.y+uc*bary.z;
+    o.material = material;
+    o.normal = na*bary.x + nb*bary.y + nc*bary.z;
+    // Analytic per-triangle tangent remains stable at depth discontinuities.
+    float3 e1 = b-a, e2 = c-a;
+    float2 du = ub-ua, dv = uc-ua;
+    // The forward tangent cancels the winding sign in the UV determinant,
+    // whereas the geometric normal retains it on back-facing triangles.
+    t = (e1*dv.y-e2*du.y)*(abs(areaPerPixel)*sign(determinant2(du,dv)));
+    n = safeNormal(o.normal,safeNormal(cross(e1,e2)*areaPerPixel,float3(0,1,0)));
+    bitangent = (e2*du.x-e1*dv.x)*sign(determinant2(du,dv));
+    return o;
+}
+#else
 Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
     uint3 offset = triangleOffsets(primitive);
     float3 a = asfloat(vertices.Load3(offset.x));
@@ -160,6 +216,7 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
     bitangent = (e2*du.x-e1*dv.x)*sign(determinant2(du,dv));
     return o;
 }
+#endif
 
 [shader("fragment")]
 float4 fsDeferred(float4 coord : SV_Position) : SV_Target0 {

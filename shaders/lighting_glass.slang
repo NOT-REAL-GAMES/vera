@@ -53,15 +53,25 @@ float glassBoundary(uint material, float3 p, float3 d, out float3 normal) {
     q.TraceRayInline(world,RAY_FLAG_FORCE_NON_OPAQUE,0xff,ray);
     while (q.Proceed()) {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        uint3 tri = triangleOffsets(candidateSource(q));
+        uint prim = candidateSource(q);
+        uint3 tri = triangleOffsets(prim);
+#if VERA_ACTORS
+        if (hitMaterialFor(prim, tri) == material) q.CommitNonOpaqueTriangleHit();
+#else
         if (vertices.Load(tri.x+32) == material) q.CommitNonOpaqueTriangleHit();
+#endif
     }
     normal = -d;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0;
-    uint3 tri = triangleOffsets(committedSource(q));
+    uint prim = committedSource(q);
+    uint3 tri = triangleOffsets(prim);
     float2 b = q.CommittedTriangleBarycentrics();
+#if VERA_ACTORS
+    float3 n = hitNormalFor(prim, tri, b);
+#else
     float3 n = (1.0-b.x-b.y)*asfloat(vertices.Load3(tri.x+12))
              + b.x*asfloat(vertices.Load3(tri.y+12)) + b.y*asfloat(vertices.Load3(tri.z+12));
+#endif
     normal = safeNormal(n,-d);
     if (dot(normal,d)>0) normal = -normal;
     return q.CommittedRayT();

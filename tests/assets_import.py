@@ -1,6 +1,7 @@
 """Tiny source scenes check the writer, actual packed bytes and conversion errors."""
 import base64
 import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -19,7 +20,7 @@ except ImportError:
     print('Converter dependencies not installed, skipping optional import tests')
     sys.exit(77)
 
-from asset_import import import_tiles
+from asset_import import MAX_JOINTS, MAX_TARGETS, import_scene, import_tiles
 from asset_pack import Mesh, material, pack, profile_tiles
 from asset_pack import texture as profile_texture
 
@@ -31,6 +32,62 @@ try:
     import MaterialX
 except ImportError:
     MaterialX = None
+
+
+_COMPONENT_DTYPES = {5120: '<i1', 5121: 'u1', 5122: '<i2', 5123: '<u2', 5125: '<u4', 5126: '<f4'}
+_TYPE_WIDTHS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
+
+
+class GltfBuilder:
+    """Small embedded-buffer glTF writer for skinned and morphing scenes."""
+    def __init__(self):
+        self.buf = bytearray()
+        self.views = []
+        self.accessors = []
+
+    def view(self, data):
+        data = bytes(data)
+        self.buf += bytes((-len(self.buf)) % 4)
+        offset = len(self.buf)
+        self.buf += data
+        self.views.append({'buffer': 0, 'byteOffset': offset, 'byteLength': len(data)})
+        return len(self.views) - 1
+
+    def accessor(self, values, component_type, type_, normalized=False, count=None):
+        arr = np.ascontiguousarray(values, dtype=_COMPONENT_DTYPES[component_type])
+        width = _TYPE_WIDTHS[type_]
+        if count is None:
+            count = arr.size // width
+        entry = {'bufferView': self.view(arr.reshape(-1).tobytes()),
+                 'componentType': component_type, 'count': int(count), 'type': type_}
+        if normalized:
+            entry['normalized'] = True
+        self.accessors.append(entry)
+        return len(self.accessors) - 1
+
+    def sparse_accessor(self, count, component_type, type_, indices, values):
+        width = _TYPE_WIDTHS[type_]
+        idx = np.ascontiguousarray(indices, dtype='<u2')
+        vals = np.ascontiguousarray(values, dtype=_COMPONENT_DTYPES[component_type])
+        self.accessors.append({
+            'componentType': component_type, 'count': int(count), 'type': type_,
+            'sparse': {
+                'count': len(idx),
+                'indices': {'bufferView': self.view(idx.tobytes()), 'componentType': 5123},
+                'values': {'bufferView': self.view(vals.reshape(-1).tobytes())},
+            }})
+        return len(self.accessors) - 1
+
+    def write(self, path, doc):
+        doc = dict(doc)
+        doc['asset'] = {'version': '2.0'}
+        doc['buffers'] = [{'byteLength': len(self.buf),
+                           'uri': 'data:application/octet-stream;base64,' +
+                                  base64.b64encode(self.buf).decode()}]
+        doc['bufferViews'] = self.views
+        doc['accessors'] = self.accessors
+        Path(path).write_text(json.dumps(doc))
+        return Path(path)
 
 
 class ImportTests(unittest.TestCase):
@@ -132,6 +189,302 @@ class ImportTests(unittest.TestCase):
             doc['buffers'][0]['uri'] = 'data:;base64,' + base64.b64encode(buf).decode()
             path.write_text(json.dumps(doc))
         return path
+
+    def skinned_scene(self):
+        """Four vertices on a strip bound to a two-joint skin with a bend clip."""
+        b = GltfBuilder()
+        pos = np.array([[0,0,0],[.5,0,0],[1,0,0],[1.5,0,0]], dtype='<f4')
+        nrm = np.tile([0,0,1], (4,1)).astype('<f4')
+        uv = np.zeros((4,2), dtype='<f4')
+        joints = np.array([[0,0,0,0],[0,0,0,0],[1,0,0,0],[1,0,0,0]], dtype='<u1')
+        weights = np.array([[255,0,0,0]]*4, dtype='<u1')
+        ibm = np.stack([np.eye(4), [[1,0,0,-1],[0,1,0,0],[0,0,1,0],[0,0,0,1]]])
+        attrs = {
+            'POSITION': b.accessor(pos, 5126, 'VEC3'),
+            'NORMAL': b.accessor(nrm, 5126, 'VEC3'),
+            'TEXCOORD_0': b.accessor(uv, 5126, 'VEC2'),
+            'JOINTS_0': b.accessor(joints, 5121, 'VEC4'),
+            'WEIGHTS_0': b.accessor(weights, 5121, 'VEC4', normalized=True),
+        }
+        q = math.sin(math.pi / 4)
+        anim_t = b.accessor([0., 1.], 5126, 'SCALAR')
+        anim_r = b.accessor([[0,0,0,1],[0,0,q,q]], 5126, 'VEC4')
+        doc = {
+            'scene': 0, 'scenes': [{'nodes': [0, 2]}],
+            'nodes': [
+                {'name': 'root', 'children': [1]},
+                {'name': 'joint', 'translation': [1, 0, 0]},
+                {'name': 'mesh', 'mesh': 0, 'skin': 0},
+            ],
+            'meshes': [{'primitives': [{
+                'attributes': attrs,
+                'indices': b.accessor(np.array([0,1,2,1,2,3], dtype='<u2'), 5123, 'SCALAR'),
+                'material': 0}]}],
+            'materials': [{'pbrMetallicRoughness': {'baseColorFactor': [.5, .25, .125, 1]}}],
+            'skins': [{'joints': [0, 1],
+                       'inverseBindMatrices': b.accessor(ibm.transpose(0,2,1).reshape(2,16), 5126, 'MAT4'),
+                       'skeleton': 0}],
+            'animations': [{'name': 'bend',
+                            'channels': [{'sampler': 0, 'target': {'node': 1, 'path': 'rotation'}}],
+                            'samplers': [{'input': anim_t, 'output': anim_r, 'interpolation': 'LINEAR'}]}],
+        }
+        return b, doc
+
+    def morph_scene(self):
+        """A triangle with a dense normal delta target and a sparse position target."""
+        b = GltfBuilder()
+        pos = np.array([[0,0,0],[1,0,0],[0,1,0]], dtype='<f4')
+        nrm = np.tile([0,0,1], (3,1)).astype('<f4')
+        uv = np.zeros((3,2), dtype='<f4')
+        attrs = {
+            'POSITION': b.accessor(pos, 5126, 'VEC3'),
+            'NORMAL': b.accessor(nrm, 5126, 'VEC3'),
+            'TEXCOORD_0': b.accessor(uv, 5126, 'VEC2'),
+        }
+        doc = {
+            'scene': 0, 'scenes': [{'nodes': [0]}],
+            'nodes': [{'name': 'shape', 'mesh': 0, 'translation': [10, 0, 0], 'scale': [2, 2, 2]}],
+            'meshes': [{'weights': [.25, .5], 'primitives': [{
+                'attributes': attrs,
+                'indices': b.accessor(np.array([0,1,2], dtype='<u2'), 5123, 'SCALAR'),
+                'material': 0,
+                'targets': [
+                    {'POSITION': b.accessor([[1,0,0],[0,1,0],[0,0,1]], 5126, 'VEC3'),
+                     'NORMAL': b.accessor([[1,0,0],[0,0,0],[0,0,0]], 5126, 'VEC3')},
+                    {'POSITION': b.sparse_accessor(3, 5126, 'VEC3', [1], [[0,0,2]])},
+                ]}]}],
+            'materials': [{'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1]}}],
+        }
+        return b, doc
+
+    def test_gltf_skin_actor(self):
+        b, doc = self.skinned_scene()
+        path = b.write(self.d / 'skin.gltf', doc)
+        tiles, actors = import_scene(path)
+        self.assertEqual(tiles, [])
+        self.assertEqual(len(actors), 1)
+        a = actors[0]
+        self.assertEqual(a.name, 'mesh')
+        self.assertEqual(len(a.vertices), 4)
+        self.assertEqual(a.indices.shape, (2, 3))
+        self.assertEqual(a.joints.shape, (4, 4))
+        self.assertEqual(a.weights.shape, (4, 4))
+        self.assertEqual(a.nodes[a.mesh_node].gltf_index, 2)
+        self.assertEqual(a.gltf_joint_nodes, [0, 1])
+        np.testing.assert_allclose(a.weights, [[1,0,0,0]]*4)
+        self.assertEqual(len(a.clips), 1)
+        self.assertEqual(a.clips[0].name, 'bend')
+        self.assertEqual(a.clips[0].channels[0].path, 'rotation')
+        self.assertEqual(a.clips[0].samplers[0].interpolation, 'LINEAR')
+        base = np.array([[0,0,0],[.5,0,0],[1,0,0],[1.5,0,0]], dtype=float)
+        rest, weights = a.sample_clip(-1, 0)
+        pos, nrm = a.deform(rest, weights)
+        np.testing.assert_allclose(pos, base, atol=1e-6)
+        np.testing.assert_allclose(nrm, np.tile([0,0,1], (4,1)), atol=1e-6)
+        bent, weights = a.sample_clip(0, 1.0)
+        pos, nrm = a.deform(bent, weights)
+        np.testing.assert_allclose(pos[:2], base[:2], atol=1e-6)
+        np.testing.assert_allclose(pos[2:], [[1,0,0],[1,.5,0]], atol=1e-6)
+        np.testing.assert_allclose(nrm, np.tile([0,0,1], (4,1)), atol=1e-6)
+        half, weights = a.sample_clip(0, .5)
+        pos, _ = a.deform(half, weights)
+        np.testing.assert_allclose(pos[3], [1 + .5*math.cos(math.pi/4), .5*math.sin(math.pi/4), 0],
+                                   atol=1e-6)
+        with self.assertRaisesRegex(ValueError, 'deforming actors'):
+            import_tiles(path)
+        baked, baked_actors = import_scene(path, 1.0, True)
+        self.assertEqual(baked_actors, [])
+        self.assertEqual(len(baked), 1)
+        verts, _, _ = self.read_tile(baked, 2)
+        np.testing.assert_allclose(verts[3, :3], [1, .5, 0], atol=1e-5)
+
+    def test_gltf_morph_actor(self):
+        b, doc = self.morph_scene()
+        t = b.accessor([0., 2.], 5126, 'SCALAR')
+        out = b.accessor([0., 0., 1., .5], 5126, 'SCALAR')
+        doc['animations'] = [{'name': 'weights',
+                              'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'weights'}}],
+                              'samplers': [{'input': t, 'output': out, 'interpolation': 'LINEAR'}]}]
+        path = b.write(self.d / 'morph.gltf', doc)
+        tiles, actors = import_scene(path)
+        self.assertEqual(tiles, [])
+        a = actors[0]
+        self.assertEqual(len(a.targets), 2)
+        np.testing.assert_allclose(a.default_weights, [.25, .5])
+        self.assertEqual(a.targets[1][0].tolist(), [1])
+        np.testing.assert_allclose(a.targets[1][1], [[0, 0, 2]])
+        base = np.array([[0,0,0],[1,0,0],[0,1,0]], dtype=float)
+        d0 = np.array([[1,0,0],[0,1,0],[0,0,1]], dtype=float)
+        d1 = np.array([[0,0,0],[0,0,2],[0,0,0]], dtype=float)
+        n0 = np.array([[1,0,0],[0,0,0],[0,0,0]], dtype=float)
+        base_n = np.tile([0,0,1], (3,1)).astype(float)
+        def expected(weights):
+            pos = (base + weights[0]*d0 + weights[1]*d1) * 2 + [10, 0, 0]
+            n = base_n + weights[0]*n0
+            n = n / np.linalg.norm(n, axis=1, keepdims=True)
+            return pos, n
+        g, w = a.sample_clip(-1, 0)
+        pos, nrm = a.deform(g, w)
+        epos, enrm = expected([.25, .5])
+        np.testing.assert_allclose(pos, epos, atol=1e-5)
+        np.testing.assert_allclose(nrm, enrm, atol=1e-5)
+        g, w = a.sample_clip(0, 1.0)
+        np.testing.assert_allclose(w, [.5, .25], atol=1e-6)
+        pos, nrm = a.deform(g, w)
+        epos, enrm = expected([.5, .25])
+        np.testing.assert_allclose(pos, epos, atol=1e-5)
+        np.testing.assert_allclose(nrm, enrm, atol=1e-5)
+        baked, baked_actors = import_scene(path, 1.0, True)
+        self.assertEqual(baked_actors, [])
+        verts, _, _ = self.read_tile(baked, 2)
+        np.testing.assert_allclose(verts[:, :3], epos, atol=1e-5)
+        # Node weights override the mesh defaults.
+        doc2 = json.loads(json.dumps(doc))
+        doc2['nodes'][0]['weights'] = [.1, .2]
+        a2 = import_scene(b.write(self.d / 'morph_node.gltf', doc2))[1][0]
+        np.testing.assert_allclose(a2.default_weights, [.1, .2], atol=1e-6)
+
+    def test_gltf_actor_animation_modes(self):
+        b, doc = self.morph_scene()
+        doc['nodes'][0].pop('translation')
+        doc['nodes'][0].pop('scale')
+        t_tr = b.accessor([0., 2.], 5126, 'SCALAR')
+        o_tr = b.accessor([[0,0,0],[2,0,0]], 5126, 'VEC3')
+        t_rot = b.accessor([0., 1., 2.], 5126, 'SCALAR')
+        q = math.sin(math.pi / 4)
+        o_rot = b.accessor([[0,0,0,1],[0,0,q,q],[0,0,1,0]], 5126, 'VEC4')
+        t_sc = b.accessor([0., 1.], 5126, 'SCALAR')
+        sc = np.zeros((6, 3))
+        sc[1] = [1, 1, 1]
+        sc[4] = [3, 3, 3]
+        o_sc = b.accessor(sc, 5126, 'VEC3')
+        t2 = b.accessor([0., 1.], 5126, 'SCALAR')
+        o2 = b.accessor([[0,0,0],[0,5,0]], 5126, 'VEC3')
+        doc['animations'] = [
+            {'name': 'mixed',
+             'channels': [
+                 {'sampler': 0, 'target': {'node': 0, 'path': 'translation'}},
+                 {'sampler': 1, 'target': {'node': 0, 'path': 'rotation'}},
+                 {'sampler': 2, 'target': {'node': 0, 'path': 'scale'}}],
+             'samplers': [
+                 {'input': t_tr, 'output': o_tr, 'interpolation': 'LINEAR'},
+                 {'input': t_rot, 'output': o_rot, 'interpolation': 'STEP'},
+                 {'input': t_sc, 'output': o_sc, 'interpolation': 'CUBICSPLINE'}]},
+            {'name': 'second',
+             'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'translation'}}],
+             'samplers': [{'input': t2, 'output': o2, 'interpolation': 'STEP'}]},
+        ]
+        path = b.write(self.d / 'modes.gltf', doc)
+        a = import_scene(path)[1][0]
+        self.assertEqual(len(a.clips), 2)
+        self.assertEqual([c.path for c in a.clips[0].channels], ['translation', 'rotation', 'scale'])
+        g, w = a.sample_clip(0, .25)
+        np.testing.assert_allclose(np.diag(g[0])[:3], [1.3125]*3, atol=1e-6)
+        np.testing.assert_allclose(g[0][:3, 3], [.25, 0, 0], atol=1e-6)
+        g, w = a.sample_clip(0, 1.5)
+        np.testing.assert_allclose(g[0][:3, 3], [1.5, 0, 0], atol=1e-6)
+        r = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]) * 3
+        np.testing.assert_allclose(g[0][:3, :3], r, atol=1e-5)
+        np.testing.assert_allclose(a.sample_clip(1, .5)[0][0][:3, 3], [0, 0, 0], atol=1e-6)
+        np.testing.assert_allclose(a.sample_clip(1, 1.0)[0][0][:3, 3], [0, 5, 0], atol=1e-6)
+
+    def test_gltf_actor_limits(self):
+        b, doc = self.skinned_scene()
+        del doc['meshes'][0]['primitives'][0]['attributes']['JOINTS_0']
+        with self.assertRaisesRegex(ValueError, 'missing JOINTS_0'):
+            import_scene(b.write(self.d / 'no_joints.gltf', doc))
+
+        b, doc = self.skinned_scene()
+        zero = b.accessor(np.zeros((4,4), dtype='<u1'), 5121, 'VEC4', normalized=True)
+        doc['meshes'][0]['primitives'][0]['attributes']['WEIGHTS_0'] = zero
+        with self.assertRaisesRegex(ValueError, 'zero skin weight'):
+            import_scene(b.write(self.d / 'zero_weights.gltf', doc))
+
+        b, doc = self.skinned_scene()
+        bad = b.accessor(np.full((4,4), 2, dtype='<u1'), 5121, 'VEC4')
+        doc['meshes'][0]['primitives'][0]['attributes']['JOINTS_0'] = bad
+        with self.assertRaisesRegex(ValueError, 'Joint index out of range'):
+            import_scene(b.write(self.d / 'bad_joint.gltf', doc))
+
+        b, doc = self.skinned_scene()
+        attrs = doc['meshes'][0]['primitives'][0]['attributes']
+        attrs['JOINTS_1'] = b.accessor(np.zeros((4,4), dtype='<u1'), 5121, 'VEC4')
+        attrs['WEIGHTS_1'] = b.accessor(np.zeros((4,4), dtype='<u1'), 5121, 'VEC4', normalized=True)
+        wdata = np.zeros((4,4), dtype='<u1')
+        wdata[:, :2] = 128
+        attrs['WEIGHTS_0'] = b.accessor(wdata, 5121, 'VEC4', normalized=True)
+        with self.assertWarnsRegex(UserWarning, 'JOINTS_1/WEIGHTS_1 dropped'):
+            a = import_scene(b.write(self.d / 'influences.gltf', doc))[1][0]
+        np.testing.assert_allclose(a.weights, [[.5,.5,0,0]]*4, atol=1e-6)
+
+        b, doc = self.skinned_scene()
+        doc['meshes'][0]['primitives'][0]['attributes']['WEIGHTS_0'] = b.accessor(
+            np.array([[65535,0,0,0]]*4, dtype='<u2'), 5123, 'VEC4')
+        a = import_scene(b.write(self.d / 'u16_weights.gltf', doc))[1][0]
+        np.testing.assert_allclose(a.weights, [[1,0,0,0]]*4, atol=1e-6)
+
+        b, doc = self.skinned_scene()
+        doc['skins'][0]['joints'] = [0] * (MAX_JOINTS + 1)
+        with self.assertRaisesRegex(ValueError, f'{MAX_JOINTS} joint limit'):
+            import_scene(b.write(self.d / 'too_many_joints.gltf', doc))
+
+        b, doc = self.morph_scene()
+        d0 = b.accessor(np.zeros((3,3), dtype='<f4'), 5126, 'VEC3')
+        prim = doc['meshes'][0]['primitives'][0]
+        prim['targets'] = [{'POSITION': d0}] * (MAX_TARGETS + 1)
+        doc['meshes'][0]['weights'] = [0.] * (MAX_TARGETS + 1)
+        with self.assertRaisesRegex(ValueError, f'{MAX_TARGETS} morph target limit'):
+            import_scene(b.write(self.d / 'too_many_targets.gltf', doc))
+
+        b, doc = self.morph_scene()
+        prim = doc['meshes'][0]['primitives'][0]
+        doc['meshes'][0]['primitives'].append(dict(prim, targets=[]))
+        with self.assertRaisesRegex(ValueError, 'same target count'):
+            import_scene(b.write(self.d / 'mismatch.gltf', doc))
+
+        b, doc = self.morph_scene()
+        prim = doc['meshes'][0]['primitives'][0]
+        prim['attributes']['JOINTS_0'] = b.accessor(np.zeros((3,4), dtype='<u1'), 5121, 'VEC4')
+        prim['attributes']['WEIGHTS_0'] = b.accessor(np.ones((3,4), dtype='<u1'), 5121, 'VEC4', normalized=True)
+        with self.assertRaisesRegex(ValueError, 'Skin attributes without a skin'):
+            import_scene(b.write(self.d / 'no_skin.gltf', doc))
+
+        b, doc = self.skinned_scene()
+        doc['nodes'][2]['skin'] = 5
+        with self.assertRaisesRegex(ValueError, 'Invalid skin index'):
+            import_scene(b.write(self.d / 'bad_skin.gltf', doc))
+
+        b, doc = self.morph_scene()
+        doc['nodes'][0]['extensions'] = {'EXT_mesh_gpu_instancing': {
+            'attributes': {'TRANSLATION': b.accessor([[0,0,0]], 5126, 'VEC3')}}}
+        with self.assertRaisesRegex(ValueError, 'Instancing is not supported'):
+            import_scene(b.write(self.d / 'instanced_actor.gltf', doc))
+
+    def test_gltf_actor_pack_v3(self):
+        b, doc = self.skinned_scene()
+        path = b.write(self.d / 'actor.gltf', doc)
+        tiles, actors = import_scene(path)
+        for raw in (False, True):
+            out = self.d / f'actor_{raw}.vera'
+            pack(out, tiles, raw=raw, actors=actors)
+            buf = out.read_bytes()
+            self.assertEqual(struct.unpack_from('<8sII', buf), (b'VERAAS01', 0, 3))
+            self.assertEqual(struct.unpack_from('<QII', buf, 16), (32, 1, 0))
+        with self.assertRaisesRegex(ValueError, 'Expected 1 to'):
+            pack(self.d / 'empty.vera', [])
+        baked, baked_actors = import_scene(path, 0, True)
+        out = self.d / 'baked.vera'
+        pack(out, baked, raw=False)
+        self.assertEqual(struct.unpack_from('<I', out.read_bytes(), 12)[0], 1)
+        self.assertEqual(baked_actors, [])
+        cli = self.d / 'cli_actor.vera'
+        subprocess.run([sys.executable, str(root / 'tools/assets.py'), 'convert', str(path), str(cli),
+                        '--raw'], check=True)
+        self.assertEqual(struct.unpack_from('<8sII', cli.read_bytes()), (b'VERAAS01', 0, 3))
+        cli_baked = self.d / 'cli_baked.vera'
+        subprocess.run([sys.executable, str(root / 'tools/assets.py'), 'convert', str(path), str(cli_baked),
+                        '--bake-pose', '--seconds', '1', '--raw'], check=True)
+        self.assertEqual(struct.unpack_from('<8sII', cli_baked.read_bytes()), (b'VERAAS01', 1, 1))
 
     def test_settled_cutoff(self):
         # Cutoff 0 promises that no sample is rejected. Only provable cases may claim it.

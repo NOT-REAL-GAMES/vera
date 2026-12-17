@@ -167,23 +167,41 @@ def _parallel_profile(out, tiles, workers):
         raise ValueError('Invalid profile directory size')
 
 
-def pack(dest, tiles, raw=False, profile=False, workers=1):
+def _write_block(out, data, raw):
+    if len(data) > (512 << 20):
+        raise ValueError('Actor block exceeds 512 MiB')
+    compressed = data if raw else zlib.compress(data, 1)
+    block = data if len(compressed) >= len(data) else compressed
+    offset = out.tell()
+    out.write(block)
+    return offset, len(block), len(data)
+
+
+def pack(dest, tiles, raw=False, profile=False, workers=1, actors=None):
     # Reserve directory first and fill it as we write. Memory scales with the
     # largest tile, independent of the number of fine pages.
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not 0 < len(tiles) <= 1000000:
-        raise ValueError('Expected 1 to 1,000,000 tiles')
+    actors = list(actors) if actors else []
+    if len(tiles) > 1000000 or (not tiles and not actors):
+        raise ValueError('Expected 1 to 1,000,000 tiles, or actors without tiles')
+    if actors and (profile or workers > 1):
+        raise ValueError('Actor packs require serial uncompressed-profile generation')
+    header_size = 32 if actors else 16
+    version = 3 if actors else (2 if profile else 1)
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
         temp = Path(out.name)
         try:
-            out.write(struct.pack('<8sII', b'VERAAS01', len(tiles), 2 if profile else 1))
+            if actors:
+                out.write(struct.pack('<8sIIQII', b'VERAAS01', len(tiles), version, 0, len(actors), 0))
+            else:
+                out.write(struct.pack('<8sII', b'VERAAS01', len(tiles), version))
             if workers > 1:
                 if not profile or not raw or workers>12:
                     raise ValueError('Parallel generation requires an uncompressed profile and up to 12 workers')
                 _parallel_profile(out,tiles,workers)
             else:
-                out.seek(16+len(tiles)*64)
+                out.seek(header_size+len(tiles)*64)
                 for i,(center, radius, make) in enumerate(tiles):
                     entry = struct.pack('<4f', *center, radius)
                     for level in range(3):
@@ -195,8 +213,31 @@ def pack(dest, tiles, raw=False, profile=False, workers=1):
                         entry += struct.pack('<QII', out.tell(), len(block), len(data))
                         out.write(block)
                     end = out.tell()
-                    out.seek(16+i*64)
+                    out.seek(header_size+i*64)
                     out.write(entry)
+                    out.seek(end)
+                if actors:
+                    actor_offset = out.tell()
+                    out.write(bytes(128 * len(actors)))
+                    entries = []
+                    for actor in actors:
+                        blocks = []
+                        for data in actor.blocks():
+                            blocks.append(_write_block(out, data, raw))
+                        entry = struct.pack('<8f', *actor.bind_center, actor.bind_radius,
+                                            *actor.animated_center, actor.animated_radius)
+                        entry += b''.join(struct.pack('<QII', *b) for b in blocks)
+                        entry += struct.pack('<QII', 0, 0, 0)
+                        if len(entry) != 128:
+                            raise ValueError('Invalid actor entry size')
+                        entries.append(entry)
+                    end = out.tell()
+                    out.seek(actor_offset)
+                    for entry in entries:
+                        out.write(entry)
+                    out.seek(0)
+                    out.write(struct.pack('<8sIIQII', b'VERAAS01', len(tiles), 3,
+                                          actor_offset, len(actors), 0))
                     out.seek(end)
         except BaseException:
             out.close()
