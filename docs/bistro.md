@@ -35,7 +35,7 @@ tools/bistro_view.sh night-di street
 tools/bistro_view.sh night canopy
 ```
 
-On integrated or handheld GPUs, add `--sparse-rt` to the first command for [sparse night](viewer.md#sparse-night). It traces the light list on the sparse grid at 1280 × 800 instead of five to six rays per pixel.
+The `--rt` in that command selects full rate. Without it, `--night` alone runs [sparse night](viewer.md#sparse-night), the default and the right choice on integrated or handheld GPUs. It traces the light list on the sparse grid at 1280 × 800 instead of five to six rays per pixel.
 
 The Linux RTX 4080 profile enables meshlet-ordered cutout hits automatically on compatible scenes. Vera compacts the KHR BLAS by default on this path. Startup still needs enough memory for the original build. Set `VERA_COMPACT_NIGHT_BLAS=0` to disable compaction. See the [café image and measurements](../results/night/meshlet/README.md).
 

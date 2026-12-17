@@ -54,8 +54,8 @@ inline constexpr const char *controls =
     "View/Select toggles cursor lock. Options/Start quits.\n"
     "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
     "Sparse RT and night lighting keep all four effects enabled.\n"
-    "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate\n"
-    "unless --sparse-rt is added, which traces the light list on the sparse grid.\n"
+    "Night: sparse RT traces the light list by default. With --no-sparse-rt or --restir-di,\n"
+    "F7 toggles light reuse and RT remains at full rate.\n"
     "F1-F5 jump to route segments. [ and ] cycle authored cameras. P pauses streaming. X evicts detail.\n"
     "Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.\n";
 
@@ -95,8 +95,8 @@ struct Options {
                        "            [--sparse-rt [2x4|2x2|5x4] | --no-sparse-rt] [--night]\n"
                        "            [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
-                       "Sparse RT is the default pipeline for --scene. It is replaced by --rt, --night,\n"
-                       "--lights, RT overrides, --denoise, --forward, --prepass, --patches, --preset off\n"
+                       "Sparse RT is the default pipeline for --scene, including --night and --lights.\n"
+                       "It is replaced by --rt, RT overrides, --restir-di, --denoise, --forward, --prepass, --patches, --preset off\n"
                        "or --no-sparse-rt. It uses all four effects, streaming v3 caches and pinning\n"
                        "legacy scenes, at 1280x800 with jittered KRU Performance.\n"
                        "The grid starts at one sample site per 2x4 input pixels. A 16.67 ms (60 FPS)\n"
@@ -108,8 +108,9 @@ struct Options {
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
                        "KRU presets default to 1/3, 50%, 75%, and 100% per axis. --scale overrides.\n"
                        "Denoising runs on coherent full-rate RT frames with KRU. Default on for --night.\n"
-                       "--night --sparse-rt (or --lights FILE --sparse-rt) lights the sparse grid from the\n"
-                       "light list for slower GPUs. It starts at 1280 x 800 and adapts like daylight sparse RT.\n"
+                       "--night (or --lights FILE) lights the sparse grid from the light list. It starts at\n"
+                       "1280 x 800 and adapts like daylight sparse RT. Add --no-sparse-rt or --rt for the\n"
+                       "full-rate night pipeline with ReSTIR and denoising at 3440 x 1440.\n"
                        "--cpu-present copies frames through host memory for incompatible display GPUs.\n"
                        "Auto prefers mailbox, then FIFO. --vsync selects FIFO. --no-vsync tries\n"
                        "immediate (can tear), then mailbox, then FIFO. The title shows the active mode.\n"
@@ -239,8 +240,8 @@ struct Options {
             throw std::invalid_argument("Choose either --sparse-rt or --no-sparse-rt");
         // Sparse RT is the default for scenes unless another pipeline is requested.
         sparseDefault = config.scene && *config.scene && !(config.flags & VERA_SPARSE_RT) && !noSparse &&
-                        !night && !rtSet && !rtOverride &&
-                        !(config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI)) && !denoise.value_or(false) &&
+                        !rtSet && !rtOverride && !(config.flags & VERA_RESTIR_DI) &&
+                        !denoise.value_or(false) &&
                         frame.work != VERA_PATCHES && !(presetSet && !config.temporal) &&
                         !(pathSet && !(config.flags & VERA_DEFERRED));
         if (sparseDefault)

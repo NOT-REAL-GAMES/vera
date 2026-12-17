@@ -38,7 +38,7 @@ The grid specifies how many **input** pixels share one sample site. The viewer s
 
 `--budget 0` pins the starting grid. The title then shows `RT f sparse 2x4`. All four effects stay on. Reflections and thin shadows can soften on the 5×4 fallback. If the GPU is still over budget there, frame rate will fall. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare fixed and adaptive grids.
 
-`--rt`, `--night` or `--lights` without `--sparse-rt`, the RT overrides, `--denoise`, `--forward`, `--prepass`, `--preset off` and `--no-sparse-rt` select another pipeline instead.
+`--rt`, `--restir-di`, the RT overrides, `--denoise`, `--forward`, `--prepass`, `--preset off` and `--no-sparse-rt` select another pipeline instead.
 
 Both sparse modes automatically [fill gaps in lighting](rendering-pipeline.md#sparse-daylight-rt) using the visible surface, nearby rays and the daylight shadow map. Leave off `--denoise` with sparse RT. That switch selects the separate full-rate ray filter.
 
@@ -48,13 +48,13 @@ Sparse RT requires a resident deferred scene compatible with compact hit records
 
 ### Sparse night
 
-Add `--sparse-rt` to `--night` (or to `--lights FILE`) to light the sparse grid from the light list:
+`--night` (or `--lights FILE`) lights the sparse grid from the light list by default, like daylight:
 
 ```sh
-./vera-viewer --gpu 1 --scene bistro/exterior.vera --night --sparse-rt
+./vera-viewer --gpu 1 --scene bistro/exterior.vera --night
 ```
 
-This is the night mode for GPUs that cannot afford five to six rays per pixel, such as integrated and handheld AMD devices. It starts at 1280 × 800 with the performance preset and adapts the grid to the frame budget like daylight sparse RT. Each ray site keeps two shadow-tested lamps and the final pass shades every pixel with the lamps of its four nearest sites. It does not use ReSTIR DI, Fast GI or the ray denoiser, so **F7** is inactive and lamp shadows are softer than at full rate. Plain `--night` still selects the full-rate pipeline on every GPU.
+This suits GPUs that cannot afford five to six rays per pixel, such as integrated and handheld AMD devices. It starts at 1280 × 800 with the performance preset and adapts the grid to the frame budget like daylight sparse RT. Each ray site keeps two shadow-tested lamps and the final pass shades every pixel with the lamps of its four nearest sites. It does not use ReSTIR DI, Fast GI or the ray denoiser, so **F7** is inactive and lamp shadows are softer than at full rate. Add `--no-sparse-rt` or `--rt` (as in `--rt --night`) for the [full-rate night pipeline](bistro.md#night-lighting) at 3440 × 1440, which now starts on any GPU with ray queries.
 
 ## Presentation and V-Sync
 
