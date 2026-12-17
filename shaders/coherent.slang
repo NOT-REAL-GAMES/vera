@@ -55,6 +55,15 @@ uint packRayPair(float2 value) {
 void storeRayGuide(uint2 pixel, float3 lighting, float3 reflectance, float3 normal,
                    uint material, float3 world) {
     if (scene.indirect.w < 2) return;
+#if VERA_ACTORS
+    // The filter only mixes neighbors with the same 16-bit surface key.
+    // Like the DI history, actor surfaces use 0x8000 | ID so they never
+    // blend with static geometry. IDs outside 15 bits stay unfiltered.
+    if (actorMaterial(material))
+        material = (material & 0x7fffffffu) < 0x8000u ? (0x8000u | material) & 0xffffu : 0x10000u;
+    else if (material >= 0x8000u)
+        material = 0x10000u;
+#endif
     if (material > 65535u) {
         rayGuide[pixel] = 0;
         return;

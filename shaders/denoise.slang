@@ -1,5 +1,10 @@
 // Full-rate RT. Every invocation updates its own HDR texel. Neighbor reads
 // are restricted to the immutable guide, so a second color image isn't needed.
+// The filter is purely spatial: the guide is rewritten every frame and no
+// history is read here, so camera and actor object motion, history resets
+// and disocclusion are all handled by KRU afterwards. Skinned actor pixels
+// carry their deformed normal and depth plus a distinct 0x8000 | ID surface
+// key, so they are only smoothed against the same actor material.
 #include "ray_surface.slang"
 [[vk::binding(17,0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> color;
 [[vk::binding(28,0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> guide;

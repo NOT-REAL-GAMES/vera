@@ -67,10 +67,13 @@ static void aim(VeraFrame *frame) {
 enum { run_base, run_reset, run_hidden, run_far };
 static const float far_away[16] = {1, 0, 0, 1000, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
-// Sparse RT with temporal reconstruction. Every run starts from a new
-// renderer and renders the same frame sequence, so the final frames are
-// comparable. The skinned strip loops its clip to give it real motion.
-static int sparse_run(const char *scene, int mode, uint32_t *out) {
+#define sparse_flags (VERA_ENABLE_RT | VERA_SPARSE_RT | VERA_DEFERRED | VERA_COMPACT | VERA_RESIDENT | VERA_DAYLIGHT)
+#define denoise_flags (VERA_ENABLE_RT | VERA_DENOISE_RT | VERA_DEFERRED | VERA_COMPACT | VERA_RESIDENT | VERA_DAYLIGHT)
+
+// RT with temporal reconstruction. Every run starts from a new renderer and
+// renders the same frame sequence, so the final frames are comparable. The
+// skinned strip loops its clip to give it real motion.
+static int temporal_run(const char *scene, uint32_t flags, int mode, uint32_t *out) {
     VeraConfig config = vera_default_config();
     VeraFrame frame = vera_default_frame();
     VeraTicket ticket = {0};
@@ -81,10 +84,10 @@ static int sparse_run(const char *scene, int mode, uint32_t *out) {
     config.temporal = 2;
     config.jitter = 1;
     config.scale_percent = 100;
-    config.flags = VERA_ENABLE_RT | VERA_SPARSE_RT | VERA_DEFERRED | VERA_COMPACT | VERA_RESIDENT | VERA_DAYLIGHT;
+    config.flags = flags;
     Vera *v = vera_create(&config);
     if (!v) {
-        fprintf(stderr, "Sparse actor renderer initialization failed: %s\n", vera_error());
+        fprintf(stderr, "Temporal actor renderer 0x%x initialization failed: %s\n", flags, vera_error());
         return 0;
     }
     aim(&frame);
@@ -110,13 +113,13 @@ static int sparse_run(const char *scene, int mode, uint32_t *out) {
         }
     }
     if (vera_validation_errors(v) != 0) {
-        fprintf(stderr, "Sparse actor run reported validation errors\n");
+        fprintf(stderr, "Temporal actor run 0x%x reported validation errors\n", flags);
         goto done;
     }
     ok = 1;
 done:
     if (!ok)
-        fprintf(stderr, "Sparse actor run %d failed: %s\n", mode, vera_error() ? vera_error() : "");
+        fprintf(stderr, "Temporal actor run 0x%x mode %d failed: %s\n", flags, mode, vera_error() ? vera_error() : "");
     vera_destroy(v);
     return ok;
 }
@@ -351,17 +354,21 @@ int main(int argc, char **argv) {
     // Sparse RT with temporal history: runs are reproducible, a history
     // reset changes the reconstructed frame, and a hidden actor leaves the
     // same frame as one moved out of every ray's reach.
-    EXPECT(sparse_run(argv[1], run_base, base0));
-    EXPECT(sparse_run(argv[1], run_base, base1));
-    EXPECT(same(base0, base1));
-    EXPECT(sparse_run(argv[1], run_reset, reset));
-    EXPECT(!same(reset, base0));
-    EXPECT(sparse_run(argv[1], run_hidden, hidden));
-    EXPECT(different(hidden, base0));
-    EXPECT(sparse_run(argv[1], run_far, far));
-    EXPECT(same(hidden, far));
+    // Full-rate RT with ray denoising follows the same rules.
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint32_t flags = pass ? denoise_flags : sparse_flags;
+        EXPECT(temporal_run(argv[1], flags, run_base, base0));
+        EXPECT(temporal_run(argv[1], flags, run_base, base1));
+        EXPECT(same(base0, base1));
+        EXPECT(temporal_run(argv[1], flags, run_reset, reset));
+        EXPECT(!same(reset, base0));
+        EXPECT(temporal_run(argv[1], flags, run_hidden, hidden));
+        EXPECT(different(hidden, base0));
+        EXPECT(temporal_run(argv[1], flags, run_far, far));
+        EXPECT(same(hidden, far));
+    }
     puts("Actor host API count, info, playback, looping, weights, joints, rest pose, transform, "
-         "visibility, history reset and sparse RT passed");
+         "visibility, history reset, sparse RT and ray denoising passed");
     status = 0;
 cleanup:
     vera_destroy(v);

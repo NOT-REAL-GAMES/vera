@@ -830,7 +830,6 @@ struct World::Impl {
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
         actorSet = stream->actors();
         if (hasActors()) {
-            require(!(cfg.flags & VERA_DENOISE_RT), "skinned actors do not support ray denoising yet");
             require(!(cfg.flags & VERA_RAYGEN), "skinned actors do not support ray generation modes yet");
             setupActors();
         }

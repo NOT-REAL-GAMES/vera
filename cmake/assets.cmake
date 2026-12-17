@@ -51,6 +51,9 @@ if(BUILD_TESTING)
     add_test(NAME actor-sparse COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/actor_sparse.py"
              "$<TARGET_FILE:vera-bench>")
     set_tests_properties(actor-sparse PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME actor-denoise COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/actor_denoise.py"
+             "$<TARGET_FILE:vera-bench>")
+    set_tests_properties(actor-denoise PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME actor-host COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/actor_host.py"
              "$<TARGET_FILE:vera-actor-host-test>")
     set_tests_properties(actor-host PROPERTIES SKIP_RETURN_CODE 77)
