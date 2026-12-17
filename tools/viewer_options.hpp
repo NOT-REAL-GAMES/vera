@@ -54,7 +54,8 @@ inline constexpr const char *controls =
     "View/Select toggles cursor lock. Options/Start quits.\n"
     "World: R toggles ray effects, 1 shadows, 2 reflections, 3 AO, 4 GI (--rt).\n"
     "Sparse RT and night lighting keep all four effects enabled.\n"
-    "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate.\n"
+    "Night: F7 toggles light reuse with --night or --restir-di. RT remains at full rate\n"
+    "unless --sparse-rt is added, which traces the light list on the sparse grid.\n"
     "F1-F5 jump to route segments. [ and ] cycle authored cameras. P pauses streaming. X evicts detail.\n"
     "Grid: 1 indexed, 2 mesh, 3 objects, 4 mesh objects, Tab switch grid.\n";
 
@@ -91,7 +92,7 @@ struct Options {
                        "            [--preset performance|balanced|quality|native|off] [--fly]\n"
                        "            [--denoise | --no-denoise]\n"
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
-                       "            [--sparse-rt [2x4|2x2|5x4] | --no-sparse-rt | --night]\n"
+                       "            [--sparse-rt [2x4|2x2|5x4] | --no-sparse-rt] [--night]\n"
                        "            [--lights FILE [--restir-di]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
                        "Sparse RT is the default pipeline for --scene. It is replaced by --rt, --night,\n"
@@ -107,6 +108,8 @@ struct Options {
                        "and Fast GI at 3440x1440 with native jitter. Bistro starts at the cafe.\n"
                        "KRU presets default to 1/3, 50%, 75%, and 100% per axis. --scale overrides.\n"
                        "Denoising runs on coherent full-rate RT frames with KRU. Default on for --night.\n"
+                       "--night --sparse-rt (or --lights FILE --sparse-rt) lights the sparse grid from the\n"
+                       "light list for slower GPUs. It starts at 1280 x 800 and adapts like daylight sparse RT.\n"
                        "--cpu-present copies frames through host memory for incompatible display GPUs.\n"
                        "Auto prefers mailbox, then FIFO. --vsync selects FIFO. --no-vsync tries\n"
                        "immediate (can tear), then mailbox, then FIFO. The title shows the active mode.\n"
@@ -247,10 +250,9 @@ struct Options {
         if (sparse && !budgetSet)
             frame.budget_ms = 16.67f;
         if (sparse) {
-            if (night || rtOverride || (config.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI)) ||
-                denoise.value_or(false))
+            if (rtOverride || (config.flags & VERA_RESTIR_DI) || denoise.value_or(false))
                 throw std::invalid_argument(
-                    "--sparse-rt cannot combine with night lighting, RT overrides or denoising");
+                    "--sparse-rt cannot combine with --restir-di, RT overrides or denoising");
             if (frame.work == VERA_PATCHES || (presetSet && !config.temporal))
                 throw std::invalid_argument("--sparse-rt needs a world scene and KRU");
             if (!presetSet)
@@ -265,11 +267,13 @@ struct Options {
         if (presetSet && !config.temporal && (config.scale_percent != 100 || config.jitter))
             throw std::invalid_argument("--preset off requires native resolution without jitter");
         if (!widthSet)
-            config.width = night ? 3440 : 1280;
+            config.width = night && !sparse ? 3440 : 1280;
         if (!heightSet)
-            config.height = night ? 1440 : sparse ? 800 : 720;
+            config.height = sparse ? 800 : night ? 1440 : 720;
         if (night || sparse) {
             const std::string mode = night ? "--night" : "--sparse-rt";
+            // Sparse night keeps its own lamp reservoirs and the adaptive grid.
+            const bool fullNight = night && !sparse;
             if (!config.scene || !*config.scene)
                 throw std::invalid_argument(mode + " needs --scene");
             if (pathSet && !(config.flags & VERA_DEFERRED))
@@ -278,7 +282,7 @@ struct Options {
                 frame.effects = 15;
             if (frame.effects != 15)
                 throw std::invalid_argument(mode + " requires all four RT effects");
-            if (night && frame.budget_ms != 0)
+            if (fullNight && frame.budget_ms != 0)
                 throw std::invalid_argument("--night requires a fixed ray budget");
             const std::filesystem::path scene(config.scene);
             config.flags &= ~VERA_PREPASS;
@@ -288,7 +292,9 @@ struct Options {
                     throw std::invalid_argument("--night uses --restir-fast and cannot combine GI modes");
                 if (!(config.flags & VERA_POINT_LIGHTS))
                     lights = (scene.parent_path() / "night.lights").string();
-                config.flags |= VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_RESTIR_FAST;
+                config.flags |= VERA_POINT_LIGHTS;
+                if (fullNight)
+                    config.flags |= VERA_RESTIR_DI | VERA_RESTIR_FAST;
             }
             if (!presetSet || config.temporal)
                 config.jitter = 1;
@@ -310,8 +316,9 @@ struct Options {
             throw std::invalid_argument(
                 "Choose at most one of --reference-rt, --independent-ao, --restir-gi and --restir-fast");
         if ((config.flags & VERA_POINT_LIGHTS) &&
-            (lights.empty() || frame.effects != 15 || frame.budget_ms > 0))
-            throw std::invalid_argument("--lights needs a light file and --rt 15 without --budget");
+            (lights.empty() || frame.effects != 15 || (!sparse && frame.budget_ms > 0)))
+            throw std::invalid_argument(
+                "--lights needs a light file and --rt 15, without --budget unless --sparse-rt is set");
         reuseDirect = config.flags & VERA_RESTIR_DI;
         initialPose = eyeSet || targetSet;
         if (initialPose) {
@@ -338,7 +345,7 @@ struct Options {
             config.temporal = 2;
         if (!config.temporal && config.jitter)
             config.temporal = 4;
-        if (denoise.value_or(night && config.temporal)) {
+        if (denoise.value_or(night && !sparse && config.temporal)) {
             if (!(config.flags & VERA_ENABLE_RT) || !config.temporal)
                 throw std::invalid_argument("--denoise requires --rt and a KRU preset");
             config.flags |= VERA_DENOISE_RT;

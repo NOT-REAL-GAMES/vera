@@ -96,10 +96,16 @@ struct Vera {
         require((sparseGrid & (sparseGrid - 1u)) == 0, "sparse RT accepts at most one grid");
         if (cfg.flags & VERA_SPARSE_RT) {
             const auto required = VERA_ENABLE_RT | (streamed?0:VERA_RESIDENT) | VERA_DEFERRED | VERA_DAYLIGHT;
+            // Point lights imply VERA_DAYLIGHT below, which disables the route lamps.
+            if (cfg.flags & VERA_POINT_LIGHTS)
+                cfg.flags |= VERA_DAYLIGHT;
             require(cfg.scene && cfg.temporal && (cfg.flags & required) == required,
                     "sparse RT needs resident deferred daylight RT and KRU");
-            require(!variant && !(cfg.flags & (VERA_DENOISE_RT | VERA_POINT_LIGHTS)),
-                    "sparse RT is incompatible with ray overrides, the ray denoiser and point lights");
+            require(!variant && !(cfg.flags & VERA_DENOISE_RT),
+                    "sparse RT is incompatible with ray overrides and the ray denoiser");
+            // Sparse night keeps its own lamp reservoirs in the ray guide.
+            require(!(cfg.flags & (VERA_RESTIR_DI | VERA_DI_REFERENCE | raygenFlags)),
+                    "sparse RT point lights are incompatible with DI variants and raygen modes");
         }
         const auto di = cfg.flags & (VERA_RESTIR_DI | VERA_DI_REFERENCE);
         require(!di || (cfg.flags & VERA_POINT_LIGHTS), "DI variants require point lights");
@@ -209,7 +215,7 @@ struct Vera {
         if (cfg.flags & VERA_SPARSE_RT)
             require(f.effects == 15 && std::isfinite(f.budget_ms) && f.budget_ms >= 0,
                     "sparse RT requires mask 15 and a nonnegative budget");
-        if (cfg.flags & VERA_POINT_LIGHTS)
+        if ((cfg.flags & VERA_POINT_LIGHTS) && !(cfg.flags & VERA_SPARSE_RT))
             require(f.effects == 15 && f.budget_ms == 0 &&
                         std::all_of(f.maximum, f.maximum + 4, [](float r) { return r == 1.f; }),
                     "point lights require all four RT effects at fixed full rate");

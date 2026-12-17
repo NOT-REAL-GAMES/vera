@@ -90,6 +90,11 @@
 #include "csSparseMeshletTrace.hpp"
 #endif
 #include "csSparseResolve.hpp"
+#include "csSparseNightTrace.hpp"
+#if VERA_AUTO_MESHLETS
+#include "csSparseNightMeshletTrace.hpp"
+#endif
+#include "csSparseNightResolve.hpp"
 #include "cullCS.hpp"
 #include <vera/assets.hpp>
 #include <glm/glm.hpp>
@@ -681,7 +686,9 @@ struct World::Impl {
         if (cfg.flags & VERA_SPARSE_RT) {
             const auto sparseExtent = sampling.densest().extent;
             // Alternate image halves so no trace reads its own dispatch.
-            guideExtent = {sparseExtent.width, 2 * sparseExtent.height};
+            // Night appends a lamp reservoir below each half's surface record.
+            const uint32_t records = (cfg.flags & VERA_POINT_LIGHTS) ? 4 : 2;
+            guideExtent = {sparseExtent.width, records * sparseExtent.height};
         }
         if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT))
             guideBytes = uint64_t(guideExtent.width) * guideExtent.height * 16;
@@ -694,6 +701,11 @@ struct World::Impl {
 #endif
         if (cfg.flags & VERA_SPARSE_RT)
             require(coarse->compactHits, "sparse RT requires a scene compatible with compact ray hits");
+        // Report the lighting mode before the filter that depends on it.
+        if (cfg.flags & VERA_POINT_LIGHTS)
+            require(coarse->compactHits,
+                    "night lighting needs compact ray hits: a scene without transmission, coat, fuzz, "
+                    "thin film, subsurface or material graphs that fits the VRAM budget");
         if (cfg.flags & VERA_DENOISE_RT)
             require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
         if (coarse->compactHits && cfg.temporal) {
@@ -704,7 +716,6 @@ struct World::Impl {
         if (coarse->compactHits && (cfg.flags & (VERA_RESTIR_GI | VERA_RESTIR_FAST)))
             setupReservoirs();
         if (cfg.flags & VERA_POINT_LIGHTS) {
-            require(coarse->compactHits, "night lighting needs a compatible coherent RT scene and GPU");
             require(!(cfg.flags & VERA_RESTIR_FAST) || reservoirs, "insufficient space for night GI history");
             const auto &limits = c.props.limits;
             const bool di = cfg.flags & VERA_RESTIR_DI;
@@ -924,16 +935,19 @@ struct World::Impl {
     }
     void setupCoherent() {
         if (config.flags & VERA_SPARSE_RT) {
-            std::span<const uint32_t> trace = spv::csSparseTrace;
+            const bool night = bool(lightGrid);
+            using Blob = std::span<const uint32_t>;
+            Blob trace = night ? Blob(spv::csSparseNightTrace) : Blob(spv::csSparseTrace);
 #if VERA_AUTO_MESHLETS
             if (coarse->meshletHits)
-                trace = spv::csSparseMeshletTrace;
+                trace = night ? Blob(spv::csSparseNightMeshletTrace) : Blob(spv::csSparseMeshletTrace);
 #endif
             if (std::getenv("VERA_TRACE_PROFILE"))
                 std::fprintf(stderr, "Vera sparse RT alpha_tiles=%d meshlet_hits=%d\n",
                              int(bool(coarse->cutouts)), int(coarse->meshletHits));
             createCompute(coherentPass, trace);
-            createCompute(sparseResolve, spv::csSparseResolve);
+            createCompute(sparseResolve,
+                          night ? Blob(spv::csSparseNightResolve) : Blob(spv::csSparseResolve));
             return;
         }
         if (config.flags & VERA_DENOISE_RT)
@@ -1608,7 +1622,8 @@ struct World::Impl {
             const auto priorPhase = priorGrid.offset(frame - 1);
             u.indirect.y = float(grid.step.width);
             u.indirect.z = float(grid.step.height);
-            u.reuse = {uint32_t(!cut && !changed && !doShadow && !motion), rayGuide.extent.height / 2,
+            u.reuse = {uint32_t(!cut && !changed && !doShadow && !motion),
+                       rayGuide.extent.height / (lightGrid ? 4 : 2),
                        priorGrid.step.width, priorGrid.step.height};
             u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
                                priorGrid.extent.height};

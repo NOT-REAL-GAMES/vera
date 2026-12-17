@@ -215,7 +215,26 @@ int main() {
     reject({"viewer", "--sparse-rt"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--sparse-rt", "5x4"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "0x4"});
-    reject({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--night"});
+    // Night on the sparse grid: the light list without the full-rate reservoirs,
+    // the denoiser or the ultrawide default, and with the adaptive budget.
+    for (const auto &dusk : {parse({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--night"}),
+                             parse({"viewer", "--night", "--scene", scene, "--sparse-rt"})}) {
+        const auto &cfg = dusk.config;
+        check(cfg.flags == (baseline.config.flags | VERA_POINT_LIGHTS) && !dusk.reuseDirect &&
+                  cfg.width == 1280 && cfg.height == 800 && cfg.temporal == 1 && cfg.jitter,
+              "wrong sparse night pipeline");
+        check(std::filesystem::path(dusk.lights) == std::filesystem::path(scene).parent_path() / "night.lights",
+              "sparse night should load the lights beside the scene");
+        check(dusk.frame.effects == 15 && dusk.frame.budget_ms == 16.67f && dusk.initialPose,
+              "wrong sparse night mask, budget or Bistro camera");
+    }
+    const auto rig = parse({"viewer", "--scene", scene, "--sparse-rt", "5x4", "--lights", "other.lights",
+                            "--budget", "0"});
+    check((rig.config.flags & VERA_POINT_LIGHTS) && (rig.config.flags & VERA_SPARSE_5X4) &&
+              rig.lights == "other.lights" && rig.frame.budget_ms == 0 && !rig.reuseDirect,
+          "an explicit light list should work with sparse RT");
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--night", "--denoise"});
+    reject({"viewer", "--scene", scene, "--sparse-rt", "--night", "--restir-fast"});
     reject({"viewer", "--sparse-rt", "--scene", scene, "--rt", "0"});
     reject({"viewer", "--scene", scene, "--rt", "7", "--sparse-rt"});
     auto adaptive =
@@ -226,8 +245,7 @@ int main() {
           "adaptive sparse grid changed native AA or the ray mask");
     reject({"viewer", "--scene", scene, "--sparse-rt", "--budget", "-1"});
     reject({"viewer", "--scene", scene, "--sparse-rt", "--preset", "off"});
-    reject({"viewer", "--scene", scene, "--sparse-rt", "--lights", "other.lights"});
-    for (auto option : {"--night", "--denoise", "--restir-di", "--reference-rt", "--independent-ao",
+    for (auto option : {"--denoise", "--restir-di", "--reference-rt", "--independent-ao",
                         "--restir-gi", "--restir-fast", "--forward", "--prepass", "--patches"})
         reject({"viewer", "--scene", scene, option, "--sparse-rt"});
     reject({"vera-viewer", "--night"});

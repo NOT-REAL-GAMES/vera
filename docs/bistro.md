@@ -35,6 +35,8 @@ tools/bistro_view.sh night-di street
 tools/bistro_view.sh night canopy
 ```
 
+On integrated or handheld GPUs, add `--sparse-rt` to the first command for [sparse night](viewer.md#sparse-night). It traces the light list on the sparse grid at 1280 × 800 instead of five to six rays per pixel.
+
 The Linux RTX 4080 profile enables meshlet-ordered cutout hits automatically on compatible scenes. Vera compacts the KHR BLAS by default on this path. Startup still needs enough memory for the original build. Set `VERA_COMPACT_NIGHT_BLAS=0` to disable compaction. See the [café image and measurements](../results/night/meshlet/README.md).
 
 The launcher can generate the 427 lights from `build/bistro/exterior.npz` with NumPy. To use the recorded rig with an existing pack, set `BISTRO_LIGHTS=results/night/bistro.lights`. Press **F7** in `night-di` to switch estimators live. Both modes keep all four effects at full rate, so the daytime **R** and **1–4** controls are disabled. The `night` mode saves the DI buffer allocation. Append `--restir-fast` to either night mode for optional GI reuse. The [paired comparison](../results/night/README.md) uses shared AO and GI in both modes.

@@ -44,7 +44,7 @@ typedef enum VeraFlags {
     VERA_INDEPENDENT_AO = 4096, /* trace a separate AO ray on the coherent path */
     VERA_RESTIR_GI = 8192,      /* experimental GI resampling on the coherent path */
     VERA_RESTIR_FAST = 16384,   /* experimental fast GI resampling on the coherent path */
-    VERA_POINT_LIGHTS = 32768,  /* direct and one-bounce diffuse lighting, full-rate resident deferred RT */
+    VERA_POINT_LIGHTS = 32768,  /* direct and one-bounce diffuse lighting, resident deferred RT at full rate or with VERA_SPARSE_RT */
     VERA_RESTIR_DI = 65536,     /* temporal and spatial resampling of point lights */
     VERA_DI_REFERENCE = 131072, /* enumerate primary point lights, retain sampled diffuse bounce */
     /* Optional night experiments (-DVERA_SER=ON). Choose one with POINT_LIGHTS, RESTIR_DI and RESTIR_FAST.

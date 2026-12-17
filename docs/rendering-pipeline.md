@@ -79,6 +79,14 @@ The result enters the incident radiance before shared AO and GI resampling. Fast
 
 With primary DI, the maximum is five queries per covered pixel, including one moon shadow, two local shadows, one reflection and one diffuse ray. Fast GI can add a sixth query to revalidate a reused connection. See [the Bistro results](../results/night/bounce/README.md) for actual query counts, timing and image comparisons.
 
+### Sparse night
+
+`VERA_POINT_LIGHTS` with `VERA_SPARSE_RT` selects night variants of the [sparse shaders](../shaders/sparse.slang). The moon replaces the sun query and each diffuse hit adds the same shadowed lamp sample as the full-rate path. The ray guide doubles in height to hold a second 16-byte record per site with two lamp slots: a light ID, a proposal count and age, and a visible weight.
+
+A world cell that lists one or two lamps assigns one slot to each and tests both every frame, so such cells carry no selection noise. Longer lists run two independent four-proposal reservoirs. Each also receives the matching slot of the nearest reprojected site when depth and normal agree, capped at six earlier proposals and twelve frames. Every winner is shadow-tested again at the current site. A site therefore costs at most six queries: moon, reflection, diffuse, its lamp connection and two lamp shadows.
+
+The resolve reads the slots of the four surrounding sites and evaluates distance falloff and the full BRDF again at each pixel, using the same depth and normal weights as the indirect terms. Where fewer than a quarter of those weights match, it blends toward the unweighted neighbors so thin and grazing surfaces do not turn black. Lamp light raises the noise estimate passed to KRU. `VERA_RESTIR_DI`, `VERA_DI_REFERENCE`, the ReSTIR GI modes, raygen modes and `VERA_DENOISE_RT` are rejected with sparse RT. Frames may use an adaptive budget.
+
 ## Experimental ReSTIR GI
 
 Enable `--restir-gi` or `VERA_RESTIR_GI` on the full-rate compute path. [Slang code](../shaders/restir.slang) performs the following work inside the lighting dispatch.

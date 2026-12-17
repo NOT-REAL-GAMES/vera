@@ -104,13 +104,15 @@ struct Shader {
 };
 // Only opt the measured Raphael iGPU into coherent lighting automatically.
 // Sparse RT is an explicit opt-in and does not need a fixed subgroup size.
+// Point lights exist only in the coherent kernels, so they select it on any GPU.
 inline bool isRaphael(const VkPhysicalDeviceProperties &props) {
     return props.vendorID == 0x1002 && props.deviceID == 0x164e;
 }
 inline bool wantsCoherentRT(const Context &ctx, const VeraConfig &config) {
     constexpr uint32_t required = VERA_ENABLE_RT | VERA_RESIDENT | VERA_DEFERRED | VERA_DAYLIGHT;
     return config.scene && (config.flags & (required | VERA_REFERENCE_RT)) == required &&
-           (ctx.props.vendorID == 0x10de || isRaphael(ctx.props) || (config.flags & VERA_SPARSE_RT));
+           (ctx.props.vendorID == 0x10de || isRaphael(ctx.props) ||
+            (config.flags & (VERA_SPARSE_RT | VERA_POINT_LIGHTS)));
 }
 constexpr auto colorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
