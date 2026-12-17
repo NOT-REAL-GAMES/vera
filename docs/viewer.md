@@ -38,13 +38,23 @@ The grid specifies how many **input** pixels share one sample site. The viewer s
 
 `--budget 0` pins the starting grid. The title then shows `RT f sparse 2x4`. All four effects stay on. Reflections and thin shadows can soften on the 5×4 fallback. If the GPU is still over budget there, frame rate will fall. Use the [café alley replay](../results/amd-bistro/README.md#native-cafe-alley) to compare fixed and adaptive grids.
 
-`--rt`, `--night`, `--lights`, the RT overrides, `--denoise`, `--forward`, `--prepass`, `--preset off` and `--no-sparse-rt` select another pipeline instead.
+`--rt`, `--night` or `--lights` without `--sparse-rt`, the RT overrides, `--denoise`, `--forward`, `--prepass`, `--preset off` and `--no-sparse-rt` select another pipeline instead.
 
 Both sparse modes automatically [fill gaps in lighting](rendering-pipeline.md#sparse-daylight-rt) using the visible surface, nearby rays and the daylight shadow map. Leave off `--denoise` with sparse RT. That switch selects the separate full-rate ray filter.
 
 On AMD integrated GPUs the default build automatically combines [alpha tiles and meshlet-ordered ray hits](../results/amd-bistro/README.md#alpha-tiles-and-meshlet-hits) with `--sparse-rt` on compatible scenes. Both fixed and adaptive grids use it. Existing Bistro packs work without conversion. Set `VERA_TRACE_PROFILE=1` before the command to check for `alpha_tiles=1 meshlet_hits=1` at startup. See the [independent switches](experiments.md#sparse-visibility-on-amd-integrated-gpus) for comparisons.
 
-Sparse RT requires a resident deferred daylight scene compatible with compact hit records. It cannot be combined with night lighting, point lights, RT overrides or the separate ray denoiser.
+Sparse RT requires a resident deferred scene compatible with compact hit records. It cannot be combined with `--restir-di`, RT overrides or the separate ray denoiser.
+
+### Sparse night
+
+Add `--sparse-rt` to `--night` (or to `--lights FILE`) to light the sparse grid from the light list:
+
+```sh
+./vera-viewer --gpu 1 --scene bistro/exterior.vera --night --sparse-rt
+```
+
+This is the night mode for GPUs that cannot afford five to six rays per pixel, such as integrated and handheld AMD devices. It starts at 1280 × 800 with the performance preset and adapts the grid to the frame budget like daylight sparse RT. Each ray site keeps two shadow-tested lamps and the final pass shades every pixel with the lamps of its four nearest sites. It does not use ReSTIR DI, Fast GI or the ray denoiser, so **F7** is inactive and lamp shadows are softer than at full rate. Plain `--night` still selects the full-rate pipeline on every GPU.
 
 ## Presentation and V-Sync
 

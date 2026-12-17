@@ -34,9 +34,15 @@ void testOptions(VeraConfig cfg) {
         reject(invalid);
     }
     for (auto flag : {VERA_REFERENCE_RT, VERA_INDEPENDENT_AO, VERA_RESTIR_GI, VERA_RESTIR_FAST,
-                      VERA_POINT_LIGHTS, VERA_DENOISE_RT}) {
+                      VERA_DENOISE_RT}) {
         auto invalid = cfg;
         invalid.flags |= flag;
+        reject(invalid);
+    }
+    // The sparse lattice keeps its own lamp reservoirs.
+    for (auto flag : {VERA_RESTIR_DI, VERA_DI_REFERENCE}) {
+        auto invalid = cfg;
+        invalid.flags |= VERA_POINT_LIGHTS | flag;
         reject(invalid);
     }
     cfg.temporal = cfg.jitter = 0;
@@ -176,6 +182,62 @@ void checkColdFill(VeraConfig cfg) {
     }
     check(!vera_validation_errors(renderer.get()), "cold-start validation error");
 }
+
+// Sparse night: lamps must light the room, respond to a replaced list and
+// follow the adaptive grid without validation errors.
+void checkNight(VeraConfig cfg) {
+    cfg.flags |= VERA_POINT_LIGHTS;
+    vera::Renderer renderer(cfg);
+    check(renderer.fullRateGI() == VERA_GI_NONE, "sparse night advertised as full-rate GI");
+    auto f = vera_default_frame();
+    f.work = VERA_WORLD;
+    f.manual_camera = f.capture = 1;
+    f.effects = 15;
+    f.eye[1] = 2;
+    f.eye[2] = 5;
+    f.target[1] = 1;
+    Image image(pixels);
+    std::vector<float> depth(w * h);
+    auto settle = [&](float budget) {
+        double red = 0, blue = 0;
+        for (int i = 0; i < 16; ++i) {
+            f.camera_cut = i == 0;
+            f.budget_ms = i < 8 ? 0 : budget;
+            auto ticket = renderer.render(f);
+            auto m = renderer.wait(ticket.value);
+            check(!m.missing_pages && !m.upload_failures && m.ray_bytes, "incomplete night scene");
+            if (!vera_read(renderer.get(), ticket.value, image.data(), depth.data(), pixels))
+                throw std::runtime_error(vera_error());
+        }
+        for (auto pixel : image) {
+            check((pixel >> 24) == 255, "incomplete night output");
+            red += pixel & 255u;
+            blue += (pixel >> 16) & 255u;
+        }
+        return std::array{red / pixels, blue / pixels};
+    };
+    const auto moon = settle(0);
+    // One warm lamp exercises the enumerated list.
+    const VeraPointLight warm{{.5f, 2.8f, 2}, 9, {8, 3, 1}};
+    renderer.setPointLights({&warm, 1});
+    const auto one = settle(0);
+    check(one[0] > moon[0] + 12, "a warm lamp did not brighten the sparse night room");
+    check(one[0] - moon[0] > 1.5 * (one[1] - moon[1]), "lamp color was lost in the sparse resolve");
+    // Twelve overlapping lamps use the alias table and reservoir reuse,
+    // then the overload fallback changes the lattice under that history.
+    std::array<VeraPointLight, 12> lights;
+    for (int i = 0; i < int(lights.size()); ++i)
+        lights[i] = {
+            {float(i % 4) - 1.5f, 2.8f, 1.5f * (i / 4 - 1)}, 9, {i % 2 ? .1f : 1.f, .25f, i % 2 ? 1.f : .1f}};
+    renderer.setPointLights(lights);
+    const auto many = settle(.00001f);
+    check(many[0] > moon[0] + 6 && many[1] > moon[1] + 6, "the light list did not reach the sparse resolve");
+    renderer.setPointLights({});
+    const auto cleared = settle(0);
+    check(std::abs(cleared[0] - moon[0]) < 3 && std::abs(cleared[1] - moon[1]) < 3,
+          "cleared lamps left light in the sparse history");
+    check(!vera_validation_errors(renderer.get()), "sparse night validation error");
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -199,6 +261,13 @@ int main(int argc, char **argv) try {
     testOptions(cfg);
     const auto baseline = checkReplay(cfg);
     checkColdFill(cfg);
+    checkNight(cfg);
+    {
+        // Lamps replace neither the replay guarantee nor the grid checks.
+        auto night = cfg;
+        night.flags |= VERA_POINT_LIGHTS;
+        checkReplay(night);
+    }
     for (auto grid : {VERA_SPARSE_2X2, VERA_SPARSE_5X4}) {
         auto other = cfg;
         other.flags |= grid;

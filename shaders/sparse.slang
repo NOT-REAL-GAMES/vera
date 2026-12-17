@@ -3,6 +3,63 @@
 #include "deferred.slang"
 #include "ray_surface.slang"
 #include "ray_sampling.slang"
+#if VERA_POINT_LIGHTS
+// Night keeps two lamp slots per ray site in a second 16-byte record. Each
+// holds a light ID, proposal count and age, then its visible weight. The
+// resolve adds both slots, so the two reservoirs store half weights.
+#define VERA_NIGHT_COMPUTE 0
+#define VERA_SER_MODE 0
+#define VERA_DI_PASS 0
+#define VERA_RAYGEN 0
+#include "direct_lights.slang"
+uint2 lampRecord(uint2 site) { return site+uint2(0,2u*scene.reuse.y); }
+float3 nightTint() { return float3(.45,.69,1.0); }
+#if VERA_TRACE_FIELD
+uint2 traceLamp(float3 p,float3 origin,float3 n,uint2 list,uint slot,uint rng,uint2 prior,bool reuse) {
+    // One or two lamps need no selection: test each one every frame.
+    if (list.y<=2) {
+        if (slot>=list.y) return 0;
+        float target;
+        Light lamp = evaluateLamp(p,n,lampAt(list,slot),target);
+        bool lit = target>0 && lampVisible(p,origin,lamp);
+        return uint2(lamp.slot,asuint(lit ? 1.0 : 0.0));
+    }
+    // Propose four lamps from the receiver's world cell. A short list is
+    // enumerated, each lamp standing for one stratum of a uniform PDF.
+    LocalReservoir r = (LocalReservoir)0;
+    const uint taps = 4;
+    uint proposals = min(taps,list.y);
+    [unroll] for (uint j=0;j<taps;++j) {
+        if (j>=proposals) break;
+        uint id;
+        float invPdf;
+        if (list.y<=taps) {
+            id = lampAt(list,j);
+            invPdf = float(list.y);
+        } else {
+            id = sampleLamp(list,rng+j*2,invPdf);
+        }
+        float target;
+        Candidate lamp = scoreLamp(p,n,id,target);
+        addLamp(r,lamp,target,invPdf,1,0,rng+j*2+1);
+    }
+    // Offer the earlier site's lamp. A short memory keeps half of every
+    // estimate fresh, so cell-sized blotches fade instead of persisting.
+    uint count = min(6u,(prior.x>>16)&255u), age = prior.x>>24;
+    if (reuse && count!=0 && age<12) {
+        float target;
+        Candidate lamp = scoreLamp(p,n,prior.x&65535u,target);
+        addLamp(r,lamp,target,2*asfloat(prior.y),count,age+1,rng+33);
+    }
+    // A blocked winner keeps its proposal count with zero weight.
+    float W = r.selected>0 ? r.sum/(r.selected*float(r.count)) : 0;
+    if (W>0 && !lampVisible(p,origin,finishLamp(r.lamp))) W = 0;
+    return uint2(r.lamp.slot | (min(r.count,255u)<<16) | (min(r.age,255u)<<24),asuint(.5*W));
+}
+#endif
+#else
+float3 nightTint() { return 1; }
+#endif
 
 [[vk::binding(28,0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> field;
 [[vk::binding(17,0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> targetColor;
@@ -36,6 +93,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint primitive = visibilityBuffer.Load(int3(pixel,0));
     if (primitive == 0xffffffffu) {
         field[start+cell] = 0;
+#if VERA_POINT_LIGHTS
+        field[lampRecord(start+cell)] = 0;
+#endif
         return;
     }
     float3 n,t,b;
@@ -56,13 +116,28 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Hit gi = traceScene(origin,giDir,250,false,seed);
     float3 specular = shadeRay(origin,reflDir,refl);
     float ao = nearVisibility(gi.distance);
+#if VERA_POINT_LIGHTS
+    // Connect a finite diffuse hit to one lamp, as the full-rate kernel does.
+    float3 hitNormal, hitDiffuse;
+    float3 irradiance = shadeRay(origin,giDir,gi,hitNormal,hitDiffuse);
+    if (gi.distance>=0 && any(hitDiffuse>0)) {
+        float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
+        if (dot(geometric,giDir)>0) geometric = -geometric;
+        irradiance += hitDiffuse*bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
+    }
+    irradiance *= ao;
+    uint2 lampList = lightCell(a.world);
+    uint4 priorLamps = 0;
+    bool reuseLamps = false;
+#else
     float3 irradiance = shadeRay(origin,giDir,gi)*ao;
+#endif
 
     // On a turn, newly visible sites have no history. Seed them with a
     // sky/ground estimate so a single colored hit cannot light a whole cell.
     // A rough reflection already samples a second direction for local AO.
     float visibility = lerp(ao,nearVisibility(refl.distance),.42*s.specular_roughness);
-    float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5));
+    float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5))*nightTint();
     float3 diffuseBase = ambient*gain(camera.extras.w)*visibility;
     float3 reflectionBase = lerp(.42*sky(r),diffuseBase,s.specular_roughness);
     float support = 0;
@@ -97,6 +172,17 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             float norm = rcp(max(.0001,total));
             diffuseBase = lerp(diffuseBase,light*norm,support);
             reflectionBase = lerp(reflectionBase,gloss*norm,support);
+#if VERA_POINT_LIGHTS
+            // The nearest earlier site offers its lamps to the new reservoirs.
+            if (lampList.y>2) {
+                uint2 prior = uint2(clamp(int2(floor(q+.5)),0,int2(scene.sparseExtents.zw)-1));
+                prior.y += scene.reuse.y-start.y;
+                uint4 surface = field[prior];
+                float oldZ = abs(unpackPair(surface.w&65535u).x);
+                reuseLamps = abs(oldZ-prev.w)<.03*prev.w && dot(normalDI(surface.w>>16),n)>.92;
+                priorLamps = field[lampRecord(prior)];
+            }
+#endif
         }
     }
     // Limit bright excursions with one scale for RGB. Consistent hits can
@@ -112,6 +198,12 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                         packPair(min(float2(irradiance.b,specular.r),65504)),
                         packPair(min(specular.gb,65504)),
                         (packPair(float2(blocked ? -z : z,0)) & 65535u) | (packDI(n,0)<<16));
+#if VERA_POINT_LIGHTS
+    uint lampSeed = hash32(seed ^ (camera.controls.y*0x9e3779b9u) ^ 0x92a25fd9u);
+    field[lampRecord(start+cell)] = uint4(
+        traceLamp(a.world,origin,n,lampList,0,lampSeed,priorLamps.xy,reuseLamps),
+        traceLamp(a.world,origin,n,lampList,1,lampSeed^0x5bd1e995u,priorLamps.zw,reuseLamps));
+#endif
 }
 #else
 // Reconstruct direct light from the raster map at the actual receiver.
@@ -140,7 +232,15 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     if (any(pixel>=camera.controls.zw)) return;
     uint primitive = visibilityBuffer.Load(int3(pixel,0));
     if (primitive == 0xffffffffu) {
+#if VERA_POINT_LIGHTS
+        float2 ndc = (float2(pixel)+.5)*2/float2(camera.controls.zw)-1;
+        float4 farPoint = mul(scene.inverseVP,float4(ndc,1,1));
+        float3 dir = normalize(farPoint.xyz-camera.eyeTime.xyz*farPoint.w);
+        float3 horizon = lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65));
+        targetColor[pixel] = kruSource(sceneColor(horizon),0,0);
+#else
         targetColor[pixel] = kruSource(sceneColor(float3(.63,.76,.89)),0,0);
+#endif
         return;
     }
     float3 n,t,b;
@@ -160,9 +260,13 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float invZ = rcp(max(.003,z*lerp(.09,.025,abs(dot(v,n)))));
     float weight = 0, sun = 0, enclosure = 0;
     float3 irradiance = 0, specular = 0;
+#if VERA_POINT_LIGHTS
+    float3 local = 0, loose = 0;
+#endif
     [unroll] for (int i=0;i<4;i++) {
         int2 offset = int2(i&1,i>>1);
-        uint4 data = field[start+uint2(clamp(base+offset,0,int2(extent)-1))];
+        uint2 site = start+uint2(clamp(base+offset,0,int2(extent)-1));
+        uint4 data = field[site];
         float sampleZ = unpackPair(data.w&65535u).x;
         float3 sampleN = normalDI(data.w>>16);
         float dz = (abs(sampleZ)-z)*invZ;
@@ -177,6 +281,23 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         specular += float3(pair.y,unpackPair(data.z))*w;
         sun += sampleZ>0 ? w : 0;
         weight += w;
+#if VERA_POINT_LIGHTS
+        // Each nearby site contributes its own shadow-tested lamp. Falloff
+        // and the BRDF are evaluated again at this pixel.
+        uint4 h = field[lampRecord(site)];
+        [unroll] for (int k=0;k<2;k++) {
+            float W = asfloat(k==0 ? h.y : h.w);
+            if (W>0) {
+                float target;
+                Light lamp = evaluateLamp(a.world,n,(k==0 ? h.x : h.z)&65535u,target);
+                if (target>0) {
+                    float3 lit = direct(s,v,lamp.direction)*lamp.radiance*W;
+                    local += lit*w;
+                    loose += lit*(xy.x*xy.y);
+                }
+            }
+        }
+#endif
     }
     float shadow = 0;
     if (dot(n,sunDirection())>0) {
@@ -195,7 +316,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float total = max(.5,weight);
     float ao = 1-.75*enclosure;
     float hemi = saturate(n.y*.5+.5);
-    float3 ambient = lerp(float3(.034,.029,.026),float3(.12,.167,.23),hemi)*gain(camera.extras.w);
+    float3 ambient = lerp(float3(.034,.029,.026),float3(.12,.167,.23),hemi)*nightTint()*gain(camera.extras.w);
     irradiance += ambient*(ao*fill);
     specular += lerp(sky(reflect(-v,n))*.33,ambient,s.specular_roughness)*(ao*fill);
     float3 f = indirectFresnel(s,saturate(dot(n,v)));
@@ -204,6 +325,14 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float3 result = (diffuse*irradiance + f*specular)/total + light;
     result += s.emission_color*s.emission_luminance;
     float noise = .66+.20*kruLuma(diffuse*irradiance)/(.01+total*kruLuma(result));
+#if VERA_POINT_LIGHTS
+    // Weighted mean over the nearby sites of their two lamp slots.
+    // A thin or grazing surface can miss every matching site. Borrow the
+    // neighbors' lamps there, still shaded with this pixel's own normal.
+    local = lerp(loose,local/max(.001,weight),saturate(4*weight));
+    result += local;
+    noise = min(1,noise+.3*kruLuma(local)/(.01+kruLuma(result)));
+#endif
     targetColor[pixel] = kruSource(result,kruReactivity(s,f),noise);
 }
 #endif

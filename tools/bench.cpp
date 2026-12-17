@@ -83,7 +83,8 @@ void usage() {
   --reference-rt | --independent-ao | --restir-gi | --restir-fast
       Coherent full-rate daylight shares AO and GI by default.
       --independent-ao and both experimental ReSTIR modes apply to that path only.
-  --lights FILE [--restir-di | --di-reference] (night, requires --resident --deferred --fixed --rt 15)
+  --lights FILE [--restir-di | --di-reference] (night, requires --resident --deferred --fixed --rt 15,
+      or --sparse-rt for the sparse night path without the DI variants)
   --ser compute|raygen|direction|material|bounce|validation|hits|stratum|surface
       Requires -DVERA_SER=ON for raygen modes, night DI + Fast GI.
   --resident (pin finest LOD) --daylight (omit synthetic street lamps)
@@ -317,9 +318,8 @@ Options parse(int argc, char **argv) {
             throw runtime_error("--sparse-rt requires all four effects without --gate or --all-effects");
         if (workSet || o.calibrate || (pipelineSet && !(c.flags & VERA_DEFERRED)) || (c.flags & VERA_NO_CULL))
             throw runtime_error("--sparse-rt requires deferred rendering with compact scene draws");
-        if (rtOverride || serSet ||
-            (c.flags & (VERA_POINT_LIGHTS | VERA_RESTIR_DI | VERA_DI_REFERENCE | VERA_DENOISE_RT)))
-            throw runtime_error("--sparse-rt cannot combine with night lighting, RT overrides or denoising");
+        if (rtOverride || serSet || (c.flags & (VERA_RESTIR_DI | VERA_DI_REFERENCE | VERA_DENOISE_RT)))
+            throw runtime_error("--sparse-rt cannot combine with DI variants, RT overrides or denoising");
         c.flags &= ~VERA_PREPASS;
         c.flags |= VERA_RESIDENT | VERA_DAYLIGHT | VERA_DEFERRED | VERA_COMPACT;
         o.mask = 15;
@@ -366,8 +366,10 @@ Options parse(int argc, char **argv) {
         throw runtime_error("requires --scene");
     if (o.path < 0 || o.path == VERA_OBJECTS || o.path == VERA_MESH_OBJECTS || o.path == VERA_AUTO)
         c.flags |= VERA_ENABLE_OBJECTS;
-    if ((c.flags & VERA_POINT_LIGHTS) && (o.lights.empty() || !o.fixed || o.mask != 15 || o.allEffects))
-        throw runtime_error("--lights requires a light file, --rt 15 and --fixed");
+    const bool sparseLights = c.flags & VERA_SPARSE_RT;
+    if ((c.flags & VERA_POINT_LIGHTS) &&
+        (o.lights.empty() || (!o.fixed && !sparseLights) || (o.mask != 15 && !sparseLights) || o.allEffects))
+        throw runtime_error("--lights requires a light file, --rt 15 and --fixed, or --sparse-rt");
     if ((c.flags & VERA_DENOISE_RT) && (!(c.flags & VERA_ENABLE_RT) || !c.temporal))
         throw runtime_error("--denoise requires --rt or --all-effects and --temporal 1..4");
     if (o.gate) {
