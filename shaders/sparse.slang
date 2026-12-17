@@ -6,7 +6,8 @@
 #if VERA_POINT_LIGHTS
 // Night keeps two lamp slots per ray site in a second 16-byte record. Each
 // holds a light ID, proposal count and age, then its visible weight. The
-// resolve adds both slots, so the two reservoirs store half weights.
+// resolve adds both slots, so the two reservoirs store half weights. A third
+// record accumulates the site's shadowed lamp irradiance over frames.
 // A site can instead shadow-test one slot per frame and carry the other
 // from the reprojected site (VERA_NIGHT_LAMP_RAYS 1).
 // Cost switches, measured on the Raphael iGPU. The moon ray was the costly one.
@@ -19,8 +20,6 @@
 #ifndef VERA_NIGHT_MOON_RAY
 #define VERA_NIGHT_MOON_RAY 0     // 1 traces moon visibility instead of using the shadow map
 #endif
-// resolve adds both slots, so the two reservoirs store half weights. A third
-// record accumulates the site's shadowed lamp irradiance over frames.
 #define VERA_NIGHT_COMPUTE 0
 #define VERA_SER_MODE 0
 #define VERA_DI_PASS 0
@@ -266,10 +265,6 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         if (k==0) lampOut.xy = slot; else lampOut.zw = slot;
     }
     field[lampRecord(start+cell)] = lampOut;
-    uint4 lamps = uint4(
-        traceLamp(a.world,origin,n,lampList,0,lampSeed,priorLamps.xy,reuseLamps),
-        traceLamp(a.world,origin,n,lampList,1,lampSeed^0x5bd1e995u,priorLamps.zw,reuseLamps));
-    field[lampRecord(start+cell)] = lamps;
     // Lamp selection and visibility vary from frame to frame. Accumulate
     // the site's lamp irradiance like its indirect light, reprojected with
     // the same depth and normal weights. The resolve keeps each pixel's own
@@ -278,10 +273,10 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     // as grid-sized blotches that KRU's 3x3 clamp cannot reject.
     float3 fresh = 0;
     [unroll] for (int k=0;k<2;k++) {
-        float W = asfloat(k==0 ? lamps.y : lamps.w);
+        float W = asfloat(k==0 ? lampOut.y : lampOut.w);
         if (W>0) {
             float target;
-            Light lamp = evaluateLamp(a.world,n,(k==0 ? lamps.x : lamps.z)&65535u,target);
+            Light lamp = evaluateLamp(a.world,n,(k==0 ? lampOut.x : lampOut.z)&65535u,target);
             if (target>0) fresh += lamp.radiance*(W*saturate(dot(n,lamp.direction)));
         }
     }
