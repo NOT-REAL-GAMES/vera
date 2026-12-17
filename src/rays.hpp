@@ -66,6 +66,11 @@ class Rays final {
 
 // Updatable BLASes for the combined actor vertex/index buffers plus one TLAS
 // holding the static instances first and one actor instance per actor after.
+// Every frame slot owns a separate BLAS set, TLAS, instance buffer and scratch.
+// Actor instances carry actorInstanceBit | triangleBase in their 24-bit
+// instanceCustomIndex; static instances must leave that bit clear.
+inline constexpr std::uint32_t actorInstanceBit = 0x800000u;
+inline constexpr std::uint32_t actorTriangleMask = 0x7fffffu;
 class ActorRays final {
   public:
     struct Part {
@@ -74,15 +79,21 @@ class ActorRays final {
         std::uint32_t triangleBase{};
     };
     ActorRays(VkPhysicalDevice physical, VkDevice device, VkBuffer actorIndices, VkBuffer actorVertices,
-              std::uint32_t vertexCount, std::span<const Part> parts);
+              std::uint32_t vertexCount, std::span<const Part> parts, std::uint32_t slots);
     ~ActorRays();
     ActorRays(const ActorRays &) = delete;
     ActorRays &operator=(const ActorRays &) = delete;
-    // Record actor BLAS builds/updates from outputVertices and rebuild the
-    // combined TLAS over staticInstances followed by the actor instances.
-    void record(VkCommandBuffer commands, VkBuffer outputVertices,
-                std::span<const VkAccelerationStructureInstanceKHR> staticInstances);
-    [[nodiscard]] VkAccelerationStructureKHR tlas() const;
+    // Record this slot's actor BLAS builds/updates from outputVertices and
+    // rebuild its TLAS over staticInstances followed by the actor instances.
+    // visible is empty (all visible) or one flag per part; hidden parts get a
+    // zero instance mask.
+    void record(VkCommandBuffer commands, std::uint32_t slot, VkBuffer outputVertices,
+                std::span<const VkAccelerationStructureInstanceKHR> staticInstances,
+                std::span<const std::uint8_t> visible = {});
+    // Force full BLAS builds instead of refits on each slot's next record,
+    // e.g. after a teleport where a refit would degrade badly.
+    void requestRebuild() noexcept;
+    [[nodiscard]] VkAccelerationStructureKHR tlas(std::uint32_t slot) const;
     [[nodiscard]] VkDeviceSize allocatedBytes() const;
 
   private:

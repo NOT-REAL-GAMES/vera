@@ -1,5 +1,6 @@
-"""Build a two-actor pack separated on screen and run the C host API test."""
+"""Build a three-actor pack separated on screen and run the C host API test."""
 from pathlib import Path
+import copy
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,24 @@ def main():
         morph.vertices[:, 0:3] += shift
         morph.bind_center = np.asarray(morph.bind_center) + shift
         morph.animated_center = np.asarray(morph.animated_center) + shift
+        # A clip-less copy of the morphing mesh above the others exercises
+        # clearing overrides back to the rest pose without any clip.
+        still = copy.deepcopy(morph)
+        still.name = 'still'
+        still.clips = []
+        lift = np.array([-1.8, 1.3, 0], dtype='<f4')
+        still.vertices[:, 0:3] += lift
+        still.bind_center = np.asarray(still.bind_center) + lift
+        still.animated_center = np.asarray(still.animated_center) + lift
+        actors.append(still)
+        # The skinned strip's fourth clip repeats 'linear' with its keys moved
+        # from [0, 1] to [2, 3], so looping must wrap within [first, last].
+        skinned = actors[0]
+        late = copy.deepcopy(skinned.clips[0])
+        late.name = 'late'
+        for sampler in late.samplers:
+            sampler.times = np.asarray(sampler.times) + 2
+        skinned.clips.append(late)
         pack_path = tmp / 'actors.vera'
         pack(pack_path, tiles, raw=False, actors=actors)
         result = subprocess.run([binary, str(pack_path)], capture_output=True, text=True)

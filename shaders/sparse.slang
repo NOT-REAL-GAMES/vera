@@ -433,12 +433,14 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     // neighbors' lamps there, still shaded with this pixel's own normal.
     local = lerp(loose,local/max(.001,weight),saturate(4*weight));
     // Scale this frame's per-pixel lamp shading to the sites' accumulated
-    // irradiance. Where every fresh lamp was blocked, light the remainder
-    // as diffuse irradiance.
+    // irradiance. The scale is capped at 4, so where every fresh lamp was
+    // blocked (or nearly so) the uncovered remainder of the accumulated
+    // irradiance is lit as diffuse irradiance with this pixel's albedo.
+    // Lamp irradiance carries no 1/pi, unlike the indirect irradiance above.
     float3 ratio = min(4,lampLevel/max(lampFresh,1e-5));
     float3 missing = max(0,lampLevel-lampFresh*ratio)/max(.001,weight);
     float trust = saturate(4*weight);
-    local = lerp(local,local*ratio,trust);
+    local = lerp(local,local*ratio,trust) + diffuse*missing*(invPi*trust);
     result += local;
     noise = min(1,noise+.3*kruLuma(local)/(.01+kruLuma(result)));
 #endif

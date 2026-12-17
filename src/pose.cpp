@@ -116,37 +116,56 @@ void sample(const ActorSampler &s, float when, bool rotation, std::vector<float>
 } // namespace
 
 Pose evaluate(const Actor &actor, int clipIndex, float seconds) {
+    Pose pose;
+    PoseScratch scratch;
+    evaluate(actor, clipIndex, seconds, pose, scratch);
+    return pose;
+}
+
+void evaluate(const Actor &actor, int clipIndex, float seconds, Pose &pose, PoseScratch &scratch) {
     const std::size_t n = actor.nodes.size();
     check(n && actor.mesh_node < n, "Invalid actor skeleton");
-    std::vector<std::array<float, 3>> translation(n), scale(n);
-    std::vector<std::array<float, 4>> rotation(n);
+    auto &translation = scratch.translation;
+    auto &rotation = scratch.rotation;
+    auto &scale = scratch.scale;
+    translation.resize(n);
+    rotation.resize(n);
+    scale.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
         const auto &node = actor.nodes[i];
         std::memcpy(translation[i].data(), node.translation, 12);
         std::memcpy(rotation[i].data(), node.rotation, 16);
         std::memcpy(scale[i].data(), node.scale, 12);
     }
-    Pose pose;
-    pose.weights = actor.default_weights;
+    pose.weights.assign(actor.default_weights.begin(), actor.default_weights.end());
     if (clipIndex >= 0 && std::size_t(clipIndex) < actor.clips.size()) {
         const auto &clip = actor.clips[clipIndex];
-        std::unordered_map<int, std::size_t> nodeMap;
-        for (std::size_t i = 0; i < n; ++i)
-            nodeMap.emplace(actor.nodes[i].gltf_index, i);
+        auto &nodeMap = scratch.nodeMap;
+        if (nodeMap.size() != n) {
+            nodeMap.clear();
+            nodeMap.reserve(n);
+            for (std::size_t i = 0; i < n; ++i)
+                nodeMap.emplace_back(actor.nodes[i].gltf_index, i);
+            // Stable order keeps the first actor node for a repeated glTF index.
+            std::stable_sort(nodeMap.begin(), nodeMap.end(),
+                             [](const auto &a, const auto &b) { return a.first < b.first; });
+        }
         const int meshGltf = actor.nodes[actor.mesh_node].gltf_index;
-        std::vector<float> value;
+        auto &value = scratch.value;
         for (const auto &channel : clip.channels) {
-            auto it = nodeMap.find(int(channel.target_node));
-            if (it == nodeMap.end())
+            const int target = int(channel.target_node);
+            auto it = std::lower_bound(nodeMap.begin(), nodeMap.end(), target,
+                                       [](const auto &entry, int key) { return entry.first < key; });
+            if (it == nodeMap.end() || it->first != target)
                 continue;
             const std::size_t ni = it->second;
             check(channel.sampler < clip.samplers.size(), "Invalid animation channel");
             const auto &sampler = clip.samplers[channel.sampler];
             sample(sampler, seconds, channel.path == 1, value);
             if (channel.path == 3) {
-                if (int(channel.target_node) == meshGltf) {
+                if (target == meshGltf) {
                     check(value.size() == pose.weights.size(), "Invalid weights animation width");
-                    pose.weights = value;
+                    pose.weights.assign(value.begin(), value.end());
                 }
             } else if (channel.path == 0) {
                 check(value.size() == 3, "Invalid translation animation width");
@@ -162,8 +181,10 @@ Pose evaluate(const Actor &actor, int clipIndex, float seconds) {
             }
         }
     }
-    std::vector<Mat4> globals(n);
-    std::vector<unsigned char> state(n, 0);
+    auto &globals = scratch.globals;
+    auto &state = scratch.state;
+    globals.resize(n);
+    state.assign(n, 0);
     auto get = [&](auto &&self, std::size_t i) -> const Mat4 & {
         if (state[i] == 2)
             return globals[i];
@@ -182,7 +203,6 @@ Pose evaluate(const Actor &actor, int clipIndex, float seconds) {
         check(actor.joint_nodes[j] < n && j < actor.inverse_bind.size(), "Invalid actor joint");
         pose.joints[j] = multiply(globals[actor.joint_nodes[j]], inverseBindRowMajor(actor.inverse_bind[j]));
     }
-    return pose;
 }
 
 Pose skinFromGlobals(const Actor &actor, const float *globals4x4, std::uint32_t count) {

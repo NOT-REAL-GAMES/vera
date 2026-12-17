@@ -96,6 +96,8 @@ float sunVisibility(float3 p) {
 [[vk::binding(34,0)]] ByteAddressBuffer actorVertices;
 [[vk::binding(35,0)]] StructuredBuffer<uint> actorIndices;
 bool actorPrimitive(uint primitive) { return (primitive & 0x80000000u) != 0; }
+static const uint actorInstanceBit = 0x800000u;
+static const uint actorInstanceMask = 0x7fffffu;
 #endif
 uint3 triangleOffsets(uint primitive) {
 #if VERA_ACTORS
@@ -140,9 +142,11 @@ uint3 triangleOffsets(uint primitive) {
 #endif
 uint candidateSource<let flags:uint>(inout RayQuery<flags> q) {
 #if VERA_ACTORS
+    // instanceCustomIndex has 24 bits. Bit 23 tags actor instances and the
+    // low 23 bits carry the actor triangle base; hits keep bit 31 as the tag.
     uint instance = q.CandidateInstanceID();
-    if (instance & 0x80000000u)
-        return 0x80000000u | ((instance & 0x7fffffffu) + q.CandidatePrimitiveIndex());
+    if (instance & actorInstanceBit)
+        return 0x80000000u | ((instance & actorInstanceMask) + q.CandidatePrimitiveIndex());
 #endif
 #if VERA_OPT_HITORDER
     // The first geometry is opaque. Only the meshlet-ordered cutout suffix
@@ -164,8 +168,8 @@ uint candidateSource<let flags:uint>(inout RayQuery<flags> q) {
 uint committedSource<let flags:uint>(inout RayQuery<flags> q) {
 #if VERA_ACTORS
     uint instance = q.CommittedInstanceID();
-    if (instance & 0x80000000u)
-        return 0x80000000u | ((instance & 0x7fffffffu) + q.CommittedPrimitiveIndex());
+    if (instance & actorInstanceBit)
+        return 0x80000000u | ((instance & actorInstanceMask) + q.CommittedPrimitiveIndex());
 #endif
 #if VERA_OPT_HITSPLIT
     // Each instance has one geometry and carries its first compact hit index.

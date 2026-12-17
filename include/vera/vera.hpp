@@ -55,6 +55,21 @@ class Renderer {
         if (!vera_actor_set_weights(get(), actor, weights.data(), uint32_t(weights.size())))
             throw std::runtime_error(vera_error());
     }
+    // Clears joint and weight overrides and returns to the rest pose.
+    void restActor(uint32_t actor) { playActor(actor, VERA_ACTOR_CLIP_NONE); }
+    // Row-major affine 4x4 root transform (see vera_actor_set_transform).
+    void setActorTransform(uint32_t actor, std::span<const float, 16> matrix4x4) {
+        if (!vera_actor_set_transform(get(), actor, matrix4x4.data()))
+            throw std::runtime_error(vera_error());
+    }
+    void setActorVisible(uint32_t actor, bool visible) {
+        if (!vera_actor_set_visible(get(), actor, visible ? 1u : 0u))
+            throw std::runtime_error(vera_error());
+    }
+    void resetActorHistory(uint32_t actor) {
+        if (!vera_actor_reset_history(get(), actor))
+            throw std::runtime_error(vera_error());
+    }
     Vera *get() const noexcept { return handle.get(); }
     VeraBackend backend() const noexcept { return vera_backend(get()); }
     VeraFullRateGI fullRateGI() const noexcept { return vera_full_rate_gi(get()); }

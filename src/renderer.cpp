@@ -462,6 +462,36 @@ int vera_actor_set_weights(Vera *v, uint32_t actor, const float *weights, uint32
     throw std::runtime_error("scene required");
 #endif
 } CATCH(0)
+int vera_actor_set_transform(Vera *v, uint32_t actor, const float *matrix4x4) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->setActorTransform(actor, matrix4x4);
+    return 1;
+#else
+    (void)v; (void)actor; (void)matrix4x4;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
+int vera_actor_set_visible(Vera *v, uint32_t actor, uint32_t visible) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->setActorVisible(actor, visible);
+    return 1;
+#else
+    (void)v; (void)actor; (void)visible;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
+int vera_actor_reset_history(Vera *v, uint32_t actor) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "expected an actor scene");
+    v->world->resetActorHistory(actor);
+    return 1;
+#else
+    (void)v; (void)actor;
+    throw std::runtime_error("scene required");
+#endif
+} CATCH(0)
 void vera_destroy(Vera *v) { delete v; }
 int vera_render(Vera *v, const VeraFrame *f, VeraTicket *t) try {
     require(v && f && t, "null argument");

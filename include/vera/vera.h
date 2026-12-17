@@ -168,9 +168,13 @@ VERA_API int vera_select_camera(Vera *, const char *name);
 // functions return 0 and set vera_error() on invalid indices or arguments.
 VERA_API uint32_t vera_actor_count(Vera *);
 VERA_API int vera_actor_info(Vera *, uint32_t actor, VeraActorInfo *);
+// Pass as the clip to vera_actor_play to select the rest pose (no clip). Valid
+// for every actor, including actors with clip_count == 0.
+#define VERA_ACTOR_CLIP_NONE 0xffffffffu
 // Select built-in clip playback at frame.seconds + start_seconds. loop=0 clamps
-// at the last key; loop=1 wraps within the clip span. Clears manual joint and
-// weight overrides for this actor.
+// at the last key; loop=1 wraps within the clip's [first key, last key] span.
+// Clears manual joint and weight overrides for this actor. VERA_ACTOR_CLIP_NONE
+// clears them and returns to the rest pose and default morph weights.
 VERA_API int vera_actor_play(Vera *, uint32_t actor, uint32_t clip, float start_seconds, uint32_t loop);
 // Global joint transforms in world space, row-major, ordered like the skin's
 // joint list. Vera multiplies each by its inverse bind matrix. Overrides the
@@ -179,6 +183,20 @@ VERA_API int vera_actor_set_joints(Vera *, uint32_t actor, const float *matrices
 // Morph target weights in target order. Overrides built-in weights until
 // changed or cleared by vera_actor_play.
 VERA_API int vera_actor_set_weights(Vera *, uint32_t actor, const float *weights, uint32_t count);
+// Root transform applied after the pose (clip or vera_actor_set_joints), as a
+// row-major affine 4x4 matrix with translation in elements 3, 7 and 11 and a
+// last row of 0 0 0 1. Identity by default. Normals use its linear part, so
+// prefer rotation, translation and uniform scale. Does not reset history; call
+// vera_actor_reset_history as well for a teleport.
+VERA_API int vera_actor_set_transform(Vera *, uint32_t actor, const float *matrix4x4);
+// visible=0 hides the actor from raster, shadows, motion vectors and ray
+// queries from the next frame on; visible=1 (default) shows it again.
+VERA_API int vera_actor_set_visible(Vera *, uint32_t actor, uint32_t visible);
+// Drop temporal history (reconstruction, sparse reuse and ReSTIR) on the next
+// frame, e.g. after a teleport or an abrupt pose cut, and rebuild the actor
+// acceleration structures instead of refitting them. History is shared, so this
+// resets it for the whole frame, not only this actor.
+VERA_API int vera_actor_reset_history(Vera *, uint32_t actor);
 VERA_API void vera_destroy(Vera *);
 VERA_API const char *vera_error(void); // thread local
 VERA_API VeraBackend vera_backend(Vera *);

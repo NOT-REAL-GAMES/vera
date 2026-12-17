@@ -746,16 +746,37 @@ struct World::Impl {
     std::unique_ptr<ActorRays> actorRays;
     std::vector<ActorRange> actorRanges;
     struct ActorHostPose {
-        int clip = -1;
+        int clip = -1; // -1 selects the rest pose
         float start = 0;
         uint32_t loop = 0;
+        float firstKey = 0, lastKey = 0; // key span of the selected clip
         bool hostJoints = false, hostWeights = false;
+        bool visible = true, transformed = false;
+        assets::Mat4 root{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // row-major
         std::vector<assets::Mat4> joints;
         std::vector<float> weights;
+        // Reused clip evaluation output and working storage, so steady-state
+        // pose updates do not allocate.
+        assets::Pose pose;
+        assets::PoseScratch scratch;
     };
     std::vector<ActorHostPose> actorHost;
+    std::vector<uint8_t> actorVisible; // per actor, mirrors ActorHostPose::visible for ray instances
+    bool actorResetPending = false;
+    uint32_t actorMaterialCount = 0;
     Buffer actorInput, actorMorph, actorIndices, actorMaterials, actorTexels, actorGlassIB;
-    Buffer actorPose[VERA_IN_FLIGHT], actorOutput[VERA_IN_FLIGHT];
+    // Deformed vertices form a ring one longer than the frames in flight.
+    // Frame k writes ring entry k and its motion pass reads entry k-1. Entry k
+    // was last read (as "previous") by frame k-3, which the renderer has
+    // already waited for before recording frame k, so a deform write never
+    // races an older frame's motion read. The k-1 write is ordered before the
+    // k read by the deform barrier, whose first scope covers earlier
+    // submissions on the queue.
+    static constexpr uint32_t actorOutputCount = VERA_IN_FLIGHT + 1;
+    Buffer actorPose[VERA_IN_FLIGHT], actorOutput[actorOutputCount];
+    uint64_t actorFrame = 0;
+    uint32_t actorCurrent = 0, actorPrevious = 0;
+    bool actorHasPrevious = false;
     Pipeline deformPass;
     Layout deformLayout;
     uint32_t actorVertices = 0, actorJoints = 0, actorWeights = 0, actorGlassIndices = 0;
@@ -821,7 +842,8 @@ struct World::Impl {
             for (const auto &range : actorRanges)
                 parts.push_back({range.indexOffset, range.indexCount, range.triangleBase});
             actorRays = std::make_unique<ActorRays>(ctx.physical, ctx.device, actorIndices.buffer,
-                                                    actorOutput[0].buffer, actorVertices, parts);
+                                                    actorOutput[0].buffer, actorVertices, parts,
+                                                    VERA_IN_FLIGHT);
         }
 #if VERA_CLUSTER_AUDIT
         require(!(cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT)),
@@ -880,7 +902,12 @@ struct World::Impl {
             reuseDirect = di;
             if (di) {
                 const uint64_t size = uint64_t(input.width) * input.height * 16;
-                require(coarse->scene->materials.size() <= 65536 && size <= limits.maxStorageBufferRange &&
+                // DI history keys are 16 bits. Actor keys are 0x8000 | id, so
+                // with actors both static and actor IDs must fit in 15 bits.
+                const uint64_t staticLimit = hasActors() ? 32768 : 65536;
+                require(!hasActors() || actorMaterialCount <= 32768,
+                        "ReSTIR DI history supports at most 32768 actor materials");
+                require(coarse->scene->materials.size() <= staticLimit && size <= limits.maxStorageBufferRange &&
                             sceneBytes() + 2 * size <= budget.vram,
                         "DI history exceeds material or storage limits");
                 directHistory = std::make_unique<Reservoirs>();
@@ -965,7 +992,11 @@ struct World::Impl {
         const uint64_t side = (config.flags & VERA_RESTIR_FAST) ? 2u : 1u;
         const uint64_t size = ((input.width + side - 1) / side) * ((input.height + side - 1) / side) * 32;
         const uint64_t resident = sceneBytes();
-        // The upper 12 metadata bits identify the primary material.
+        // The upper 12 metadata bits identify the primary material. With
+        // actors, keys are 0x800 | actor ID, so both sets must fit in 11 bits.
+        if (hasActors())
+            require(coarse->scene->materials.size() <= 2048 && actorMaterialCount <= 2048,
+                    "ReSTIR GI history supports at most 2048 static and 2048 actor materials with actors");
         if (coarse->scene->materials.size() > 4096 || resident + 2 * size > budget.vram ||
             size > limits.maxStorageBufferRange ||
             limits.maxPerStageDescriptorStorageBuffers < 7 + coverageBuffers ||
@@ -1502,9 +1533,57 @@ struct World::Impl {
                         actorMaterials.size + actorTexels.size + actorGlassIB.size +
                         VERA_IN_FLIGHT * (poseBytes + outputBytes);
         require(actorGpuBytes <= budget.vram, "actors exceed the scene budget");
+        actorMaterialCount = uint32_t(materials.size());
         actorHost.assign(list.size(), ActorHostPose{});
-        for (size_t i = 0; i < list.size(); ++i)
+        actorVisible.assign(list.size(), 1);
+        for (size_t i = 0; i < list.size(); ++i) {
             actorHost[i].clip = list[i].clips.empty() ? -1 : 0;
+            clipSpan(list[i], actorHost[i]);
+        }
+    }
+    static void clipSpan(const assets::Actor &actor, ActorHostPose &host) {
+        host.firstKey = host.lastKey = 0;
+        if (host.clip < 0)
+            return;
+        bool any = false;
+        for (const auto &sampler : actor.clips[size_t(host.clip)].samplers) {
+            if (sampler.times.empty())
+                continue;
+            const float first = sampler.times.front(), last = sampler.times.back();
+            host.firstKey = any ? std::min(host.firstKey, first) : first;
+            host.lastKey = any ? std::max(host.lastKey, last) : last;
+            any = true;
+        }
+    }
+    static assets::Mat4 multiplyRowMajor(const assets::Mat4 &a, const assets::Mat4 &b) {
+        assets::Mat4 out{};
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0;
+                for (int k = 0; k < 4; ++k)
+                    sum += a[r * 4 + k] * b[k * 4 + c];
+                out[r * 4 + c] = sum;
+            }
+        return out;
+    }
+    // Bounding sphere of an actor after its host root transform.
+    void actorSphere(size_t i, float center[3], float &radius) const {
+        const auto &range = actorRanges[i];
+        const auto &host = actorHost[i];
+        if (!host.transformed) {
+            std::memcpy(center, range.center, sizeof(range.center));
+            radius = range.radius;
+            return;
+        }
+        const auto &m = host.root;
+        float stretch = 0;
+        for (int r = 0; r < 3; ++r) {
+            center[r] = m[r * 4] * range.center[0] + m[r * 4 + 1] * range.center[1] +
+                        m[r * 4 + 2] * range.center[2] + m[r * 4 + 3];
+            const float column = std::sqrt(m[r] * m[r] + m[4 + r] * m[4 + r] + m[8 + r] * m[8 + r]);
+            stretch = std::max(stretch, column);
+        }
+        radius = range.radius * stretch;
     }
     void updateActorPose(uint32_t slot, float seconds) {
         if (!hasActors())
@@ -1514,37 +1593,38 @@ struct World::Impl {
         for (size_t i = 0; i < actorSet->list.size(); ++i) {
             const auto &actor = actorSet->list[i];
             const auto &range = actorRanges[i];
-            const auto &host = actorHost[i];
-            std::vector<assets::Mat4> joints;
-            std::vector<float> weights;
-            if (host.hostJoints)
-                joints = host.joints;
-            if (host.hostWeights)
-                weights = host.weights;
+            auto &host = actorHost[i];
             if (!host.hostJoints || (!host.hostWeights && !actor.targets.empty())) {
                 double when = double(seconds) + double(host.start);
                 if (host.loop && host.clip >= 0) {
-                    const auto &clip = actor.clips[host.clip];
-                    double duration = 0;
-                    for (const auto &sampler : clip.samplers)
-                        if (!sampler.times.empty())
-                            duration = std::max(duration, double(sampler.times.back()));
-                    if (duration > 0) {
-                        when = std::fmod(when, duration);
+                    // Wrap within [firstKey, lastKey]; a clip whose keys do not
+                    // start at zero keeps its offset instead of drifting.
+                    const double first = host.firstKey;
+                    const double span = double(host.lastKey) - first;
+                    if (span > 0) {
+                        when = std::fmod(when - first, span);
                         if (when < 0)
-                            when += duration;
+                            when += span;
+                        when += first;
+                    } else {
+                        when = first;
                     }
                 }
-                auto pose = assets::evaluate(actor, host.clip, float(when));
-                if (!host.hostJoints)
-                    joints = std::move(pose.joints);
-                if (!host.hostWeights)
-                    weights = std::move(pose.weights);
+                assets::evaluate(actor, host.clip, float(when), host.pose, host.scratch);
             }
+            const auto &joints = host.hostJoints ? host.joints : host.pose.joints;
+            const auto &weights = host.hostWeights ? host.weights : host.pose.weights;
             require(joints.size() == actor.joint_nodes.size() && weights.size() == actor.targets.size(),
                     "invalid actor pose size");
-            for (size_t j = 0; j < joints.size(); ++j)
-                std::memcpy(base + (size_t(range.jointBase) + j) * 64, joints[j].data(), 64);
+            for (size_t j = 0; j < joints.size(); ++j) {
+                char *dst = base + (size_t(range.jointBase) + j) * 64;
+                if (host.transformed) {
+                    const assets::Mat4 m = multiplyRowMajor(host.root, joints[j]);
+                    std::memcpy(dst, m.data(), 64);
+                } else {
+                    std::memcpy(dst, joints[j].data(), 64);
+                }
+            }
             if (!weights.empty())
                 std::memcpy(weightsBase + size_t(range.targetBase) * 4, weights.data(), weights.size() * 4);
         }
@@ -1590,7 +1670,7 @@ struct World::Impl {
         dep.pMemoryBarriers = &barrier;
         vkCmdPipelineBarrier2(cmd, &dep);
     }
-    void drawActors(VkCommandBuffer cmd, uint32_t slot, Pipeline &p, const Camera &cam, bool visibility,
+    void drawActors(VkCommandBuffer cmd, Pipeline &p, const Camera &cam, bool visibility,
                     bool glass) {
         if (!hasActors())
             return;
@@ -1598,18 +1678,22 @@ struct World::Impl {
         if (!indexBuffer.buffer)
             return;
         VkDeviceSize offset = 0;
-        VkBuffer vertexBuffer = actorOutput[slot].buffer;
+        VkBuffer vertexBuffer = actorOutput[actorCurrent].buffer;
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &offset);
         vkCmdBindIndexBuffer(cmd, indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.h);
         const mat4 &vp = &p == &shadow ? shadowVP : cam.vp;
         const bool cull = !(config.flags & VERA_NO_CULL);
-        for (const auto &range : actorRanges) {
+        for (size_t i = 0; i < actorRanges.size(); ++i) {
+            const auto &range = actorRanges[i];
             const uint32_t first = glass ? range.glassOffset : range.indexOffset;
             const uint32_t count = glass ? range.glassCount : range.indexCount;
-            if (!count)
+            if (!count || !actorHost[i].visible)
                 continue;
-            if (cull && !sphereVisible(vp, range.center, range.radius))
+            float center[3];
+            float radius = 0;
+            actorSphere(i, center, radius);
+            if (cull && !sphereVisible(vp, center, radius))
                 continue;
             const uint32_t instance = visibility ? (0x80000000u | range.triangleBase) : 0u;
             vkCmdDrawIndexed(cmd, count, 1, first, 0, instance);
@@ -1643,7 +1727,7 @@ struct World::Impl {
             buf(31, actorInput);
             buf(32, actorMorph);
             buf(33, actorPose[slot]);
-            buf(34, actorOutput[slot]);
+            buf(34, actorOutput[actorCurrent]);
             buf(35, actorIndices);
             buf(36, actorMaterials);
             buf(37, actorTexels);
@@ -1720,7 +1804,7 @@ struct World::Impl {
         VkWriteDescriptorSetAccelerationStructureKHR wAs{
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas};
         if (rt) {
-            tlas = hasActors() && actorRays ? actorRays->tlas()
+            tlas = hasActors() && actorRays ? actorRays->tlas(slot)
                    : active->rays           ? active->rays->tlas()
                                             : VK_NULL_HANDLE;
             if (tlas)
@@ -1850,10 +1934,10 @@ struct World::Impl {
         }
         if (hasActors()) {
             if (&p == &glass)
-                drawActors(cmd, slot, p, cam, false, true);
+                drawActors(cmd, p, cam, false, true);
             else if (&p == &visibilityPipe || &p == &pre || &p == &shadow || &p == &probe ||
                      (&p == &opaque && !visibilityPipe.h))
-                drawActors(cmd, slot, p, cam, &p == &visibilityPipe, false);
+                drawActors(cmd, p, cam, &p == &visibilityPipe, false);
         }
         vkCmdEndRendering(cmd);
     }
@@ -2035,10 +2119,9 @@ struct World::Impl {
     void recordActorMotion(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, const mat4 &vp) {
         motionImage.barrier(cmd, motionReady ? sample : VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_GENERAL);
-        const uint32_t previousSlot = (slot + VERA_IN_FLIGHT - 1) % VERA_IN_FLIGHT;
-        motionVectors->record(cmd, slot, visibility.view, motionImage.view, actorOutput[slot].buffer,
-                              actorOutput[previousSlot].buffer, actorIndices.buffer, cam.vp, vp,
-                              previous, frame > 0);
+        motionVectors->record(cmd, slot, visibility.view, motionImage.view, actorOutput[actorCurrent].buffer,
+                              actorOutput[actorPrevious].buffer, actorIndices.buffer, cam.vp, vp,
+                              previous, actorHasPrevious);
         motionImage.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
         motionReady = true;
     }
@@ -2135,7 +2218,9 @@ struct World::Impl {
         else if (!lamps)
             cam.extras = vec4(1.8f, -1.f, 1.65f, 1.f);
         std::memcpy(metrics.rates, &cam.rates, 16);
-        const bool actorReset = actorMotionReset && hasActors() && config.temporal;
+        // vera_actor_reset_history requests a one-frame history drop.
+        const bool actorReset = (actorMotionReset || actorResetPending) && hasActors() && config.temporal;
+        actorResetPending = false;
         const bool internalMotionActive = filter && motionVectors && !motion && !actorReset;
         const bool reuseOk = hasActors() ? internalMotionActive : (!sparseResolve.h || !motion);
         VkImageView internalMotion = VK_NULL_HANDLE;
@@ -2220,14 +2305,21 @@ struct World::Impl {
             incidentReady = true;
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
+        if (hasActors()) {
+            actorCurrent = uint32_t(actorFrame % actorOutputCount);
+            actorPrevious = uint32_t((actorFrame + actorOutputCount - 1) % actorOutputCount);
+            actorHasPrevious = actorFrame > 0;
+        }
         updateActorPose(slot, f.seconds);
         updateSet(slot, depth, color);
         deformActors(cmd, slot);
+        if (hasActors())
+            ++actorFrame;
         if (rt && actorRays) {
             const auto staticInstances = active->rays
                                              ? active->rays->instances()
                                              : std::span<const VkAccelerationStructureInstanceKHR>{};
-            actorRays->record(cmd, actorOutput[slot].buffer, staticInstances);
+            actorRays->record(cmd, slot, actorOutput[actorCurrent].buffer, staticInstances, actorVisible);
         }
         stamp(1);
         atlas->record(cmd, slot, sets[slot], active->vb.buffer, active->ib.buffer, *active->scene, pos, dir,
@@ -2338,7 +2430,7 @@ struct World::Impl {
                                         nullptr);
                 vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
                 viewport(cmd, input);
-                drawActors(cmd, slot, motionVisibilityPipe, cam, true, false);
+                drawActors(cmd, motionVisibilityPipe, cam, true, false);
                 vkCmdEndRendering(cmd);
                 visibility.barrier(cmd, colorAttachment, sample);
             }
@@ -2408,13 +2500,14 @@ VeraActorInfo World::actorInfo(uint32_t actor) const {
 void World::playActor(uint32_t actor, uint32_t clip, float startSeconds, uint32_t loop) {
     require(actor < actorCount(), "Invalid actor index");
     const auto &a = impl->actorSet->list[actor];
-    require(clip < a.clips.size(), "Invalid actor clip");
+    require(clip == VERA_ACTOR_CLIP_NONE || clip < a.clips.size(), "Invalid actor clip");
     require(std::isfinite(startSeconds), "Invalid actor start time");
     require(loop <= 1, "Invalid actor loop flag");
     auto &host = impl->actorHost[actor];
-    host.clip = int(clip);
+    host.clip = clip == VERA_ACTOR_CLIP_NONE ? -1 : int(clip);
     host.start = startSeconds;
     host.loop = loop;
+    Impl::clipSpan(a, host);
     host.hostJoints = host.hostWeights = false;
     host.joints.clear();
     host.weights.clear();
@@ -2443,6 +2536,31 @@ void World::setActorWeights(uint32_t actor, const float *weights, uint32_t count
     if (count)
         host.weights.assign(weights, weights + count);
     host.hostWeights = true;
+}
+void World::setActorTransform(uint32_t actor, const float *matrix4x4) {
+    require(actor < actorCount(), "Invalid actor index");
+    require(matrix4x4, "Missing actor transform");
+    for (int i = 0; i < 16; ++i)
+        require(std::isfinite(matrix4x4[i]), "Non-finite actor transform");
+    require(matrix4x4[12] == 0 && matrix4x4[13] == 0 && matrix4x4[14] == 0 && matrix4x4[15] == 1,
+            "Actor transform must be affine with a last row of 0 0 0 1");
+    auto &host = impl->actorHost[actor];
+    std::memcpy(host.root.data(), matrix4x4, 64);
+    static constexpr float identity[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    host.transformed = std::memcmp(matrix4x4, identity, sizeof(identity)) != 0;
+}
+void World::setActorVisible(uint32_t actor, uint32_t visible) {
+    require(actor < actorCount(), "Invalid actor index");
+    require(visible <= 1, "Invalid actor visibility flag");
+    impl->actorHost[actor].visible = visible != 0;
+    impl->actorVisible[actor] = uint8_t(visible);
+}
+void World::resetActorHistory(uint32_t actor) {
+    require(actor < actorCount(), "Invalid actor index");
+    impl->actorResetPending = true;
+    // A teleport or pose cut also makes BLAS refits degenerate.
+    if (impl->actorRays)
+        impl->actorRays->requestRebuild();
 }
 void World::control(bool pause, bool evict) {
     impl->stream->pause(pause);
