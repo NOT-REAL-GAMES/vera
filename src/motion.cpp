@@ -57,16 +57,16 @@ MotionVectors::MotionVectors(Context &ctx, VkExtent2D input, std::span<const std
         {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr},
         {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stage, nullptr},
     }};
-    const VkDescriptorSetLayoutCreateInfo descriptorInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-        static_cast<uint32_t>(bindings.size()), bindings.data()};
+    const VkDescriptorSetLayoutCreateInfo descriptorInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                         nullptr, 0, static_cast<uint32_t>(bindings.size()),
+                                                         bindings.data()};
     verify(vkCreateDescriptorSetLayout(p.device, &descriptorInfo, nullptr, &p.setLayout), "layout");
     const VkDescriptorPoolSize counts[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3},
                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3},
                                            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3}};
-    const VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 4,
-                                              counts};
+    const VkDescriptorPoolCreateInfo poolInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 4, counts};
     verify(vkCreateDescriptorPool(p.device, &poolInfo, nullptr, &p.pool), "pool");
     std::array<VkDescriptorSetLayout, 3> layouts;
     layouts.fill(p.setLayout);
@@ -81,9 +81,11 @@ MotionVectors::MotionVectors(Context &ctx, VkExtent2D input, std::span<const std
     VkShaderModule shader{};
     verify(vkCreateShaderModule(p.device, &shaderInfo, nullptr, &shader), "module");
     VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, stage, shader, "motion"};
+    compute.stage = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, stage, shader, "motion"};
     compute.layout = p.layout;
-    const auto result = vkCreateComputePipelines(p.device, ctx.pipelineCache, 1, &compute, nullptr, &p.pipeline);
+    const auto result =
+        vkCreateComputePipelines(p.device, ctx.pipelineCache, 1, &compute, nullptr, &p.pipeline);
     vkDestroyShaderModule(p.device, shader, nullptr);
     verify(result, "compute pipeline");
     for (auto &frame : p.frames)
@@ -99,8 +101,8 @@ void MotionVectors::record(VkCommandBuffer cmd, uint32_t slot, VkImageView visib
     auto &p = *impl_;
     if (slot >= 3 || !cmd || !visibility || !output || !currentVertices || !previousVertices || !indices)
         throw std::invalid_argument("Invalid motion vector dispatch");
-    const Frame frame{currentRenderVP, currentVP, previousVP,
-                      {p.input.width, p.input.height, validPrevious ? 1u : 0u, 0u}};
+    const Frame frame{
+        currentRenderVP, currentVP, previousVP, {p.input.width, p.input.height, validPrevious ? 1u : 0u, 0u}};
     std::memcpy(p.frames[slot].mapped, &frame, sizeof(frame));
     VkDescriptorImageInfo visInfo{VK_NULL_HANDLE, visibility, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, output, VK_IMAGE_LAYOUT_GENERAL};

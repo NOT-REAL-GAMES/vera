@@ -706,6 +706,7 @@ struct World::Impl {
     std::unique_ptr<Reconstruct> filter;
     std::unique_ptr<MotionVectors> motionVectors;
     bool motionReady = false;
+    bool actorMotionReset = false;
     assets::Budgets budget;
     std::unique_ptr<assets::Stream> stream;
     std::shared_ptr<const assets::Actors> actorSet;
@@ -883,6 +884,8 @@ struct World::Impl {
         if (cfg.temporal) {
             filter = std::make_unique<Reconstruct>(c.physical, c.device, in, out, spv::reconstructCS);
             if (hasActors()) {
+                const char *reset = std::getenv("VERA_ACTOR_MOTION_RESET");
+                actorMotionReset = reset && std::strcmp(reset, "0") != 0;
                 motionImage.init(c, in, VK_FORMAT_R32G32B32A32_SFLOAT,
                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
                 motionVectors = std::make_unique<MotionVectors>(c, in, spv::motionCS);
@@ -1470,6 +1473,7 @@ struct World::Impl {
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
                                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
         barrier.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
@@ -2165,7 +2169,8 @@ struct World::Impl {
         }
         stamp(5);
         VkImageView internalMotion = VK_NULL_HANDLE;
-        if (filter && motionVectors && !motion) {
+        const bool actorReset = actorMotionReset && hasActors() && config.temporal;
+        if (filter && motionVectors && !motion && !actorReset) {
             if (!visibilityPipe.h) {
                 visibility.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
                 VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2209,7 +2214,8 @@ struct World::Impl {
             depth.barrier(cmd, depthAttachment, sample);
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
-                           config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter,
+                           config.temporal - 1,
+                           cut || changed || lastMask != f.effects || actorReset, config.jitter,
                            motion ? motion : internalMotion,
                            coherent && (denoisePass.h || sparseResolve.h));
         }

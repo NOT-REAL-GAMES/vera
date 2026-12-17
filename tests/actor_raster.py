@@ -135,6 +135,31 @@ def main():
         if len(np.unique(mat_image.reshape(-1, 3), axis=0)) < 32:
             raise AssertionError('Textured actor did not render distinct surface colours')
 
+        # Combined actor texel offsets exceed float32 exact integer range.
+        huge = import_scene(mat_path)[1]
+        for actor, color, words in zip(huge, (b'\xff\x00\x00\xff', b'\x00\xff\x00\xff'),
+                                       (17_000_000, 4)):
+            m = list(actor.materials[0])
+            m[53] = 1.0
+            m[67] = -1.0
+            m[13] = 0.0
+            m[68] = 0.0
+            m[69] = 1.0
+            m[70] = 1.0
+            actor.materials = [m]
+            pixels = bytearray(4 * words)
+            pixels[:4] = color
+            actor.texels = bytes(pixels)
+        huge_pack = tmp / 'huge_texels.vera'
+        pack(huge_pack, [], raw=False, actors=huge)
+        huge_image = tmp / 'huge_texels.ppm'
+        render(huge_pack, 'forward', 0.5, huge_image, (1.25, 0.5, 4), (1.25, 0.5, 0))
+        huge_pixels = np.asarray(Image.open(huge_image)).astype(int)
+        red = ((huge_pixels[:, :, 0] > 120) & (huge_pixels[:, :, 0] > huge_pixels[:, :, 1] + 40)).sum()
+        green = ((huge_pixels[:, :, 1] > 120) & (huge_pixels[:, :, 1] > huge_pixels[:, :, 0] + 40)).sum()
+        if red == 0 or green == 0:
+            raise AssertionError('Actors with texel offsets above 2^24 did not render')
+
     print('actor raster images match baked poses')
 
 
