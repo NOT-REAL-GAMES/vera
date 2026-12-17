@@ -1,4 +1,13 @@
 #include "world.hpp"
+#include "voxel_world.hpp"
+#include "fsVoxelPrimary.hpp"
+#include "fsDeferredVoxels.hpp"
+#include "fsDeferredRTVoxels.hpp"
+#include "csFullVoxels.hpp"
+#include "csFullVoxelsHDR.hpp"
+#include "csSparseTraceVoxels.hpp"
+#include "csSparseResolveVoxels.hpp"
+#include <iostream>
 #include "sparse_sampling.hpp"
 #include "pose.hpp"
 #include "cull.hpp"
@@ -680,6 +689,11 @@ struct World::Impl {
     SparseSampling sampling;
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
     Image rayGuide;
+    std::unique_ptr<VoxelWorldGPU> voxelWorld;
+    Image voxelSurface;
+    Pipeline voxelPrimaryPipe;
+    Buffer voxelDummyVB, voxelDummyIB, voxelDummyTexels, voxelDummyLightPages;
+    bool voxelDummyReady = false;
     bool guideReady = false;
     bool reuseDirect = false;
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
@@ -827,6 +841,10 @@ struct World::Impl {
         }
         if (cfg.flags & (VERA_DENOISE_RT | VERA_SPARSE_RT))
             guideBytes = uint64_t(guideExtent.width) * guideExtent.height * 16;
+        if (isVoxelScene(cfg.scene)) {
+            initVoxels(out, guideExtent);
+            return;
+        }
         stream = std::make_unique<assets::Stream>(cfg.scene, budget);
         actorSet = stream->actors();
         if (hasActors()) {
@@ -2124,9 +2142,454 @@ struct World::Impl {
         motionImage.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
         motionReady = true;
     }
+    void createVoxelPrimaryPipeline() {
+        Handle<VkShaderModule, vkDestroyShaderModule> mods[2];
+        const Shader sh[2] = {{spv::vsFull, "vsFull"}, {spv::fsVoxelPrimary, "fsVoxelPrimary"}};
+        VkPipelineShaderStageCreateInfo st[2]{};
+        for (int i = 0; i < 2; ++i) {
+            VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mc.codeSize = sh[i].bytes.size_bytes();
+            mc.pCode = sh[i].bytes.data();
+            VK(vkCreateShaderModule(ctx.device, &mc, nullptr, mods[i].put(ctx.device)));
+            st[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                     i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT, mods[i], sh[i].name};
+        }
+        VkFormat colorFormats[2] = {VK_FORMAT_R32_UINT, VK_FORMAT_R32G32B32A32_UINT};
+        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        ri.colorAttachmentCount = 2;
+        ri.pColorAttachmentFormats = colorFormats;
+        ri.depthAttachmentFormat = depthFormat;
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vs.viewportCount = vs.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo msaa{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo z{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        z.depthTestEnable = VK_TRUE;
+        z.depthWriteEnable = VK_TRUE;
+        z.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        VkPipelineColorBlendAttachmentState ba[2]{};
+        ba[0].colorWriteMask = 15;
+        ba[1].colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = 2;
+        blend.pAttachments = ba;
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = 2;
+        dynamic.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+        ci.stageCount = 2;
+        ci.pStages = st;
+        ci.layout = layout;
+        ci.pVertexInputState = &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vs;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &msaa;
+        ci.pDepthStencilState = &z;
+        ci.pColorBlendState = &blend;
+        ci.pDynamicState = &dynamic;
+        VK(vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &ci, nullptr,
+                                     voxelPrimaryPipe.put(ctx.device)));
+    }
+    void initVoxels(VkExtent2D out, VkExtent2D guideExtent) {
+        const uint64_t seed = parseVoxelSeed(config.scene);
+        auto data = generateProceduralVoxelWorld(seed);
+        voxelWorld = std::make_unique<VoxelWorldGPU>();
+        voxelWorld->init(ctx, std::move(data));
+        const auto &st = voxelWorld->cpu.stats;
+        std::fprintf(stderr,
+                     "voxel-world seed=%llu bricks=%u solid=%u (uniform=%u pal2=%u pal8=%u) "
+                     "levels=[%u,%u,%u,%u,%u] vram=%.2f MiB gen_ms=%.1f\n",
+                     (unsigned long long)st.seed, st.totalBricks, st.solidBricks, st.uniformBricks,
+                     st.palette2Bricks, st.palette8Bricks, st.levelBricks[0], st.levelBricks[1],
+                     st.levelBricks[2], st.levelBricks[3], st.levelBricks[4],
+                     double(voxelWorld->vramBytes) / (1024.0 * 1024.0), st.generateMs);
+
+        const bool wantCoherent = wantsCoherentRT(ctx, config);
+        visibility.init(ctx, input, VK_FORMAT_R32_UINT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        voxelSurface.init(ctx, input, VK_FORMAT_R32G32B32A32_UINT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        sunMap.init(ctx, {1, 1}, depthFormat,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        opaqueColor.init(ctx, {1, 1}, config.temporal ? hdrFormat : colorFormat,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        opaqueDepth.init(ctx, {1, 1}, depthFormat,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        incident.init(ctx, {1, 1}, VK_FORMAT_R32G32_UINT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        cube.init(ctx);
+        for (auto &b : globals)
+            b.init(ctx, sizeof(Uniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        voxelDummyVB.init(ctx, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        voxelDummyIB.init(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        voxelDummyTexels.init(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        voxelDummyLightPages.init(ctx, 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VK(vkCreateSampler(ctx.device, &sci, nullptr, nearest.put(ctx.device)));
+        sci.minFilter = sci.magFilter = VK_FILTER_LINEAR;
+        VK(vkCreateSampler(ctx.device, &sci, nullptr, linear.put(ctx.device)));
+        if (config.temporal)
+            filter = std::make_unique<Reconstruct>(ctx.physical, ctx.device, input, out, spv::reconstructCS);
+        if (wantCoherent)
+            rayGuide.init(ctx, guideExtent, VK_FORMAT_R32G32B32A32_UINT,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+
+        const VkShaderStageFlags allStages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            (wantCoherent ? VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) : VkShaderStageFlags(0));
+        std::vector<VkDescriptorSetLayoutBinding> bindings = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allStages},
+            {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, allStages},
+            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allStages},
+            {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allStages},
+            {11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, allStages},
+            {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, allStages},
+            {14, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, allStages},
+            {39, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, allStages},
+            {40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, allStages},
+        };
+        if (wantCoherent) {
+            bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            bindings.push_back({28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+        }
+        {
+            const auto &limits = ctx.props.limits;
+            uint32_t ssbo = 0;
+            for (const auto &b : bindings)
+                if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    ++ssbo;
+            require(limits.maxPerStageDescriptorStorageBuffers >= ssbo &&
+                        limits.maxDescriptorSetStorageBuffers >= ssbo,
+                    "insufficient storage descriptors for voxel traversal");
+        }
+        VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                            uint32_t(bindings.size()), bindings.data()};
+        VK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, ds.put(ctx.device)));
+        VkPushConstantRange pr{stages, 0, 128};
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ds.h, 1, &pr};
+        VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, layout.put(ctx.device)));
+        if (wantCoherent) {
+            pr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, computeLayout.put(ctx.device)));
+        }
+        VkDescriptorPoolSize sizes[] = {
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * VERA_IN_FLIGHT},
+        };
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+                                      VERA_IN_FLIGHT, uint32_t(std::size(sizes)), sizes};
+        VK(vkCreateDescriptorPool(ctx.device, &pi, nullptr, pool.put(ctx.device)));
+        VkDescriptorSetLayout layouts[VERA_IN_FLIGHT] = {ds, ds, ds};
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool,
+                                       VERA_IN_FLIGHT, layouts};
+        VK(vkAllocateDescriptorSets(ctx.device, &ai, sets));
+
+        // Write all static voxel descriptors for each in-flight slot
+        for (uint32_t s = 0; s < VERA_IN_FLIGHT; ++s) {
+            VkDescriptorBufferInfo bi0{voxelWorld->openpbrBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi1{voxelDummyVB.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi2{voxelDummyIB.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi4{voxelDummyTexels.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi6{globals[s].buffer, 0, sizeof(Uniform)};
+            VkDescriptorBufferInfo bi11{voxelDummyLightPages.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi39{voxelWorld->uniformBuf[s].buffer, 0, sizeof(VoxelUniforms)};
+            VkDescriptorBufferInfo bi40{voxelWorld->directoryBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi41{voxelWorld->brickBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi42{voxelWorld->matDataBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi43{voxelWorld->paletteBuf.buffer, 0, VK_WHOLE_SIZE};
+
+            VkDescriptorImageInfo ii5{nearest, sunMap.view, sample};
+            VkDescriptorImageInfo ii7{linear, opaqueColor.view, sample};
+            VkDescriptorImageInfo ii8{nearest, opaqueDepth.view, sample};
+            VkDescriptorImageInfo ii9{linear, cube.view, sample};
+            VkDescriptorImageInfo ii10{linear, opaqueColor.view, sample};
+            VkDescriptorImageInfo ii12{VK_NULL_HANDLE, visibility.view, sample};
+            VkDescriptorImageInfo ii14{VK_NULL_HANDLE, incident.view, sample};
+            VkDescriptorImageInfo ii44{VK_NULL_HANDLE, voxelSurface.view, sample};
+            VkDescriptorImageInfo ii28{VK_NULL_HANDLE, rayGuide.view, VK_IMAGE_LAYOUT_GENERAL};
+
+            auto wb = [&](uint32_t bind, VkDescriptorType type, const VkDescriptorBufferInfo *info) {
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = sets[s];
+                w.dstBinding = bind;
+                w.descriptorCount = 1;
+                w.descriptorType = type;
+                w.pBufferInfo = info;
+                return w;
+            };
+            auto wi = [&](uint32_t bind, VkDescriptorType type, const VkDescriptorImageInfo *info) {
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = sets[s];
+                w.dstBinding = bind;
+                w.descriptorCount = 1;
+                w.descriptorType = type;
+                w.pImageInfo = info;
+                return w;
+            };
+            std::vector<VkWriteDescriptorSet> writes = {
+                wb(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi0),
+                wb(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi1),
+                wb(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi2),
+                wb(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi4),
+                wi(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii5),
+                wb(6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi6),
+                wi(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii7),
+                wi(8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii8),
+                wi(9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii9),
+                wi(10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii10),
+                wb(11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi11),
+                wi(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii12),
+                wi(14, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii14),
+                wb(39, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi39),
+                wb(40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi40),
+                wb(41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi41),
+                wb(42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi42),
+                wb(43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi43),
+                wi(44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii44),
+            };
+            if (wantCoherent)
+                writes.push_back(wi(28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii28));
+            vkUpdateDescriptorSets(ctx.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        }
+
+        // Pipelines
+        createVoxelPrimaryPipeline();
+        const auto targetFormat = config.temporal ? hdrFormat : colorFormat;
+        std::span<const uint32_t> defFrag =
+            rt ? std::span<const uint32_t>(spv::fsDeferredRTVoxels)
+               : std::span<const uint32_t>(spv::fsDeferredVoxels);
+        graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"}, {defFrag, "fsDeferred"}, false,
+                 nullptr, false, true);
+        if (wantCoherent) {
+            if (config.flags & VERA_SPARSE_RT) {
+                createCompute(coherentPass, spv::csSparseTraceVoxels);
+                createCompute(sparseResolve, spv::csSparseResolveVoxels);
+            } else {
+                createCompute(coherentPass, config.temporal ? std::span<const uint32_t>(spv::csFullVoxelsHDR)
+                                                            : std::span<const uint32_t>(spv::csFullVoxels));
+                if (config.flags & VERA_DENOISE_RT)
+                    createCompute(denoisePass, spv::denoiseCS);
+            }
+        }
+    }
+    void renderVoxels(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
+                      Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
+                      VkImageView motion) {
+        auto stamp = [&](uint32_t id) {
+#if VERA_OPT_TIMESTAMPS
+            (void)queries;
+            (void)id;
+#else
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, queries, id);
+#endif
+        };
+        if (!voxelDummyReady) {
+            sunMap.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            opaqueColor.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            opaqueDepth.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            incident.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            cube.move(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            voxelDummyReady = true;
+        }
+        vec3 pos, target;
+        if (f.manual_camera) {
+            pos = glm::make_vec3(f.eye);
+            target = glm::make_vec3(f.target);
+        } else {
+            // Scenic flyover orbit around the central valley & arch
+            const vec3 baseEye = voxelWorld->cpu.defaultEye;
+            const vec3 baseTarget = voxelWorld->cpu.defaultTarget;
+            const float angle = f.seconds * 0.14f;
+            const float ca = std::cos(angle), sa = std::sin(angle);
+            vec3 rel = baseEye - baseTarget;
+            pos = baseTarget + vec3(rel.x * ca - rel.z * sa, rel.y + std::sin(f.seconds * 0.25f) * 2.5f,
+                                    rel.x * sa + rel.z * ca);
+            target = baseTarget;
+        }
+        const vec3 dir = glm::normalize(target - pos);
+        require(std::isfinite(dir.x + dir.y + dir.z), "invalid camera");
+        const bool cut = !frame || f.camera_cut || glm::distance(pos, lastPos) > 25.f;
+
+        constexpr float fovDeg = 68.f;
+        constexpr float farPlane = 1200.f;
+        auto projection =
+            glm::perspectiveRH_ZO(glm::radians(fovDeg), float(config.width) / config.height, 0.06f, farPlane);
+        projection[1][1] *= -1;
+        const mat4 vp =
+            projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999f ? vec3(0, 0, 1) : vec3(0, 1, 0));
+        const auto priorGrid = sampling.active();
+        if (sparseResolve.h)
+            sampling.update(f.budget_ms, gpu, traceMs, cut);
+        Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
+                   vec4(pos, f.seconds),
+                   {f.effects, frame, input.width, input.height},
+                   quality(f, gpu),
+                   vec4(1.8f, -1.f, 1.65f, 1.f)};
+        std::memcpy(metrics.rates, &cam.rates, 16);
+
+        const bool allRays = f.effects == 15 && cam.rates == vec4(1);
+        const bool coherent = coherentPass.h && (allRays || sparseResolve.h);
+        Uniform u{mat4(1), vec4(pos, 32.f), glm::inverse(cam.vp),
+                  vec4(0.f, 1.f, 1.f,
+                       coherent && denoisePass.h ? 2.f
+                       : filter                  ? 1.f
+                                                 : 0.f)};
+        if (sparseResolve.h) {
+            const auto grid = sampling.active();
+            const auto phase = grid.offset(frame);
+            const auto priorPhase = priorGrid.offset(frame - 1);
+            u.indirect.y = float(grid.step.width);
+            u.indirect.z = float(grid.step.height);
+            u.reuse = {uint32_t(!cut && !motion), rayGuide.extent.height / 2, priorGrid.step.width,
+                       priorGrid.step.height};
+            u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
+                               priorGrid.extent.height};
+            u.sparseOffsets = {phase.x, phase.y, priorPhase.x, priorPhase.y};
+            if (u.reuse.x)
+                u.previousJitteredVP =
+                    config.jitter ? Reconstruct::jitteredProjection(previous, input, frame - 1) : previous;
+        }
+        std::memcpy(globals[slot].mapped, &u, sizeof(u));
+        const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
+        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, farPlane);
+
+        if (coherent) {
+            VkDescriptorImageInfo ii17{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = sets[slot];
+            w.dstBinding = 17;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &ii17;
+            vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        }
+
+        stamp(1);
+        stamp(2);
+
+        // Primary voxel raycast pass -> visibility (R32_UINT) + voxelSurface (RGBA32UI) + depth (D32F)
+        visibility.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+        voxelSurface.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+        depth.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, depthAttachment);
+        VkRenderingAttachmentInfo ca[2]{};
+        ca[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca[0].imageView = visibility.view;
+        ca[0].imageLayout = colorAttachment;
+        ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca[0].clearValue.color.uint32[0] = ~0u;
+        ca[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca[1].imageView = voxelSurface.view;
+        ca[1].imageLayout = colorAttachment;
+        ca[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = depth.view;
+        da.imageLayout = depthAttachment;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea.extent = input;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 2;
+        ri.pColorAttachments = ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPrimaryPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
+        vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+        viewport(cmd, input);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        visibility.barrier(cmd, colorAttachment, sample);
+        voxelSurface.barrier(cmd, colorAttachment, sample);
+        stamp(3);
+
+        if (coherent) {
+            shadeCoherent(cmd, slot, cam, color,
+                          sparseResolve.h && f.budget_ms > 0 ? queries : VK_NULL_HANDLE);
+        } else {
+            depth.barrier(cmd, depthAttachment, depthAttachment);
+            color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
+            VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            a.imageView = color.view;
+            a.imageLayout = colorAttachment;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.clearValue.color = skyClear(true, bool(filter));
+            VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            z.imageView = depth.view;
+            z.imageLayout = depthAttachment;
+            z.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            z.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo dri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            dri.layerCount = 1;
+            dri.renderArea.extent = input;
+            dri.colorAttachmentCount = 1;
+            dri.pColorAttachments = &a;
+            dri.pDepthAttachment = &z;
+            vkCmdBeginRendering(cmd, &dri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0,
+                                    nullptr);
+            vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+            viewport(cmd, input);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+        }
+        stamp(4);
+        stamp(5);
+        auto colorLayout = coherent && filter ? VK_IMAGE_LAYOUT_GENERAL : colorAttachment;
+        if (filter) {
+            color.barrier(cmd, colorLayout, sample);
+            depth.barrier(cmd, depthAttachment, sample);
+            output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
+                           config.temporal - 1, cut || lastMask != f.effects, config.jitter, motion,
+                           coherent && (denoisePass.h || sparseResolve.h));
+        }
+        stamp(6);
+
+        metrics.revision = 1;
+        metrics.missing_pages = 0;
+        metrics.vram_bytes = voxelWorld->vramBytes +
+                             uint64_t(input.width) * input.height * (4 + 16) + guideBytes;
+        metrics.ray_bytes = 0;
+        lastTime = f.seconds;
+        lastPos = pos;
+        previous = vp;
+        lastMask = f.effects;
+        frame++;
+    }
     void render(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
                 Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
                 VkImageView motion) {
+        if (voxelWorld) {
+            renderVoxels(cmd, queries, slot, color, depth, output, f, metrics, gpu, traceMs, motion);
+            return;
+        }
         require(!hasActors() || f.path == VERA_INDEXED,
                 "skinned actors are currently supported only by the indexed raster path");
         auto stamp = [&](uint32_t id) {
@@ -2562,6 +3025,8 @@ void World::resetActorHistory(uint32_t actor) {
         impl->actorRays->requestRebuild();
 }
 void World::control(bool pause, bool evict) {
+    if (!impl->stream)
+        return;
     impl->stream->pause(pause);
     if (evict) {
         impl->stream->evict();

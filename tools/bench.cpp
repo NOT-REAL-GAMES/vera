@@ -59,6 +59,9 @@ struct Options {
     unsigned importTimeout = 0, settleMs = 0;
     bool streamed = false;
     unsigned videoStride = 1;
+    bool voxels = false;
+    uint64_t voxelSeed = 1337;
+    string voxelScene;
 };
 
 void usage() {
@@ -70,6 +73,7 @@ void usage() {
   --verify   check primitive IDs and depth in an untimed grid run
   --validate enable Khronos validation
   --scene FILE --rt MASK --all-effects --fixed --teleport
+  --voxels [--voxel-seed N]  procedural decimeter-scale hierarchical LOD voxel world (default seed 1337)
   --camera NAME [--scene-cache FILE.vera]   open an authored camera on a USD stage or v3 cache
   --island-route flight|cuts    60 simulated seconds of flight or 7 two-second jumps
       Override --frames for shorter sampling of the same route. Timing excludes capture.
@@ -209,6 +213,17 @@ Options parse(int argc, char **argv) {
             o.warmup = number();
         else if (k == "--scene")
             c.scene = next();
+        else if (k == "--voxels" || k == "--voxel-world")
+            o.voxels = true;
+        else if (k == "--voxel-seed") {
+            auto v = next();
+            uint64_t s = 0;
+            auto [end, ec] = from_chars(v, v + strlen(v), s);
+            if (*end || ec != errc{})
+                throw runtime_error("bad integer for --voxel-seed");
+            o.voxelSeed = s;
+            o.voxels = true;
+        }
         else if (k == "--scene-cache")
             o.sceneCache = next();
         else if (k == "--camera")
@@ -311,6 +326,15 @@ Options parse(int argc, char **argv) {
         c.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
     if (o.sparseBudget && (!(c.flags & VERA_SPARSE_RT) || o.fixed))
         throw runtime_error("--budget requires --sparse-rt without --fixed");
+    if (o.voxels) {
+        if (c.scene)
+            throw runtime_error("choose either --scene or --voxels");
+        o.voxelScene = "voxels:" + to_string(o.voxelSeed);
+        c.scene = o.voxelScene.c_str();
+        if (!pipelineSet)
+            c.flags |= VERA_DEFERRED;
+        c.flags |= VERA_DAYLIGHT | VERA_RESIDENT;
+    }
     if (c.flags & VERA_SPARSE_RT) {
         if (!c.scene || !*c.scene || (!o.fixed && !o.sparseBudget) || !c.temporal || c.temporal > 4)
             throw runtime_error("--sparse-rt requires --scene, --temporal 1..4 and --fixed or --budget MS");
@@ -772,6 +796,8 @@ int main(int argc, char **argv) try {
          << o.config.height << " frames=" << o.frames << " warmup=" << o.warmup;
     if (o.yawPeriod)
         cout << " yaw_degrees=" << o.yawDegrees << " yaw_period=" << o.yawPeriod;
+    if (o.voxels)
+        cout << " voxel_seed=" << o.voxelSeed;
     if (o.config.scene)
         cout << " pipeline="
              << (o.streamed                         ? "streamed"

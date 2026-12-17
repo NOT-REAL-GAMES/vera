@@ -1,0 +1,323 @@
+#include "voxel_world.hpp"
+#include <vera/vera.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+struct VerifyRay {
+    float originTMin[4];
+    float dirTMax[4];
+    float params[4];
+};
+static_assert(sizeof(VerifyRay) == 48);
+
+struct VerifyResult {
+    float posDist[4];
+    uint32_t meta[4];
+};
+static_assert(sizeof(VerifyResult) == 32);
+
+std::vector<uint32_t> readSpv(const char *path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in)
+        throw std::runtime_error(std::string("cannot open SPIR-V: ") + path);
+    auto len = in.tellg();
+    in.seekg(0);
+    std::vector<uint32_t> words(size_t(len) / 4);
+    in.read(reinterpret_cast<char *>(words.data()), len);
+    return words;
+}
+
+void runGpuVsCpuCheck(const char *spvPath) {
+    vera::Context ctx;
+    VeraConfig cfg = vera_default_config();
+    cfg.width = 64;
+    cfg.height = 64;
+    ctx.init(cfg);
+
+    auto worldData = vera::buildTestVoxelWorld();
+    vera::VoxelWorldGPU gpuWorld;
+    gpuWorld.init(ctx, std::move(worldData));
+    gpuWorld.updateUniforms(0, 0.0015f, 1.0f, 1200.0f);
+
+    // Build deterministic rays targeting every brick encoding & LOD level
+    std::vector<VerifyRay> rays;
+    auto addRay = [&](vera::vec3 origin, vera::vec3 dir, float tMin, float tMax, float cone, bool visOnly) {
+        dir = glm::normalize(dir);
+        VerifyRay r{};
+        r.originTMin[0] = origin.x; r.originTMin[1] = origin.y; r.originTMin[2] = origin.z; r.originTMin[3] = tMin;
+        r.dirTMax[0] = dir.x; r.dirTMax[1] = dir.y; r.dirTMax[2] = dir.z; r.dirTMax[3] = tMax;
+        r.params[0] = cone; r.params[1] = visOnly ? 1.0f : 0.0f;
+        rays.push_back(r);
+    };
+
+    // 1. Camera grid aimed at L0 bricks: (-2,0,0) 8-bit, (0,0,0) uniform, (2,0,0) 2-bit, (0,0,-3) solid
+    vera::vec3 eye(0.5f, 2.2f, 5.5f);
+    for (int py = 0; py < 16; ++py) {
+        for (int px = 0; px < 24; ++px) {
+            float u = (float(px) + 0.5f) / 24.0f * 2.0f - 1.0f;
+            float v = (float(py) + 0.5f) / 16.0f * 2.0f - 1.0f;
+            vera::vec3 target(0.5f + u * 3.8f, 0.6f + v * 1.8f, 0.0f);
+            addRay(eye, target - eye, 0.06f, 600.0f, 0.0015f, false);
+        }
+    }
+
+    // 2. Direct rays hitting L1 (40..42), L2 (80..84), and L4 (320..336) bricks
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dz = -2; dz <= 2; ++dz) {
+            // L1 solid brick at x=40..42, y=0..2, z=0..2
+            addRay({20.0f, 1.0f + dy * 0.35f, 1.0f + dz * 0.35f}, {1.0f, 0.001f * dy, 0.001f * dz},
+                   0.06f, 600.0f, 0.0015f, false);
+            // L2 sparse brick at x=80..84, y=0..4, z=0..4
+            addRay({50.0f, 2.0f + dy * 0.6f, 2.0f + dz * 0.6f}, {1.0f, 0.002f * dy, 0.002f * dz},
+                   0.06f, 600.0f, 0.0015f, false);
+            // L4 solid brick at x=320..336, y=0..16, z=0..16
+            addRay({200.0f, 8.0f + dy * 2.5f, 8.0f + dz * 2.5f}, {1.0f, 0.001f * dy, 0.001f * dz},
+                   0.06f, 600.0f, 0.0015f, false);
+        }
+    }
+
+    // 3. Shadow / visibility-only rays + sky misses
+    for (int i = 0; i < 32; ++i) {
+        float a = float(i) * 0.1963495f;
+        addRay({0.5f, 0.25f, 0.5f}, {std::cos(a), 0.15f, std::sin(a)}, 0.01f, 500.0f, 0.004f, true);
+        addRay({0.0f, 40.0f, 0.0f}, {std::cos(a), 0.6f, std::sin(a)}, 0.06f, 1200.0f, 0.0015f, false);
+    }
+
+    const uint32_t rayCount = uint32_t(rays.size());
+    vera::Buffer rayBuf, resBuf;
+    rayBuf.init(ctx, rayCount * sizeof(VerifyRay), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, rays.data());
+    resBuf.init(ctx, rayCount * sizeof(VerifyResult), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+
+    // Build compute pipeline for csVoxelVerify
+    VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {39, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+    };
+    vera::SetLayout dsLayout;
+    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                        uint32_t(std::size(bindings)), bindings};
+    VK(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, dsLayout.put(ctx.device)));
+
+    VkPushConstantRange pcRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t)};
+    vera::Layout pipeLayout;
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsLayout.h, 1,
+                                   &pcRange};
+    VK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, pipeLayout.put(ctx.device)));
+
+    auto spv = readSpv(spvPath);
+    vera::Handle<VkShaderModule, vkDestroyShaderModule> mod;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = spv.size() * sizeof(uint32_t);
+    smi.pCode = spv.data();
+    VK(vkCreateShaderModule(ctx.device, &smi, nullptr, mod.put(ctx.device)));
+
+    vera::Pipeline pipe;
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.layout = pipeLayout;
+    cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                 mod, "csVoxelVerify"};
+    VK(vkCreateComputePipelines(ctx.device, ctx.pipelineCache, 1, &cpi, nullptr, pipe.put(ctx.device)));
+
+    VkDescriptorPoolSize poolSizes[] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+    };
+    vera::Pool pool;
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, poolSizes};
+    VK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, pool.put(ctx.device)));
+
+    VkDescriptorSet set{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1,
+                                     &dsLayout.h};
+    VK(vkAllocateDescriptorSets(ctx.device, &dsai, &set));
+
+    VkDescriptorBufferInfo bi0{rayBuf.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi1{resBuf.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi39{gpuWorld.uniformBuf[0].buffer, 0, sizeof(vera::VoxelUniforms)};
+    VkDescriptorBufferInfo bi40{gpuWorld.directoryBuf.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi41{gpuWorld.brickBuf.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi42{gpuWorld.matDataBuf.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi43{gpuWorld.paletteBuf.buffer, 0, VK_WHOLE_SIZE};
+    auto wb = [&](uint32_t b, VkDescriptorType t, const VkDescriptorBufferInfo *info) {
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = b;
+        w.descriptorCount = 1;
+        w.descriptorType = t;
+        w.pBufferInfo = info;
+        return w;
+    };
+    VkWriteDescriptorSet writes[] = {
+        wb(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi0),
+        wb(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi1),
+        wb(39, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi39),
+        wb(40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi40),
+        wb(41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi41),
+        wb(42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi42),
+        wb(43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi43),
+    };
+    vkUpdateDescriptorSets(ctx.device, uint32_t(std::size(writes)), writes, 0, nullptr);
+
+    // Dispatch and wait
+    vera::Handle<VkCommandPool, vkDestroyCommandPool> cmdPool;
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                 VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.family};
+    VK(vkCreateCommandPool(ctx.device, &cpci, nullptr, cmdPool.put(ctx.device)));
+    VkCommandBuffer cmd{};
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmdPool,
+                                     VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(ctx.device, &cbai, &cmd));
+    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK(vkBeginCommandBuffer(cmd, &cbi));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t), &rayCount);
+    vkCmdDispatch(cmd, (rayCount + 63) / 64, 1, 1);
+    VK(vkEndCommandBuffer(cmd));
+
+    VkCommandBufferSubmitInfo csi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0};
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &csi, 0, nullptr};
+    vera::Handle<VkFence, vkDestroyFence> fence;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(ctx.device, &fi, nullptr, fence.put(ctx.device)));
+    VK(vkQueueSubmit2(ctx.queue, 1, &si, fence));
+    VK(vkWaitForFences(ctx.device, 1, &fence.h, VK_TRUE, UINT64_MAX));
+
+    const auto *gpuRes = static_cast<const VerifyResult *>(resBuf.mapped);
+    uint32_t hits = 0, misses = 0, mismatches = 0;
+    uint32_t lodHits[vera::VOXEL_LEVELS]{};
+    for (uint32_t i = 0; i < rayCount; ++i) {
+        const auto &r = rays[i];
+        bool visOnly = r.params[1] > 0.5f;
+        auto cpu = vera::voxelTraceCPU(gpuWorld.cpu,
+                                       {r.originTMin[0], r.originTMin[1], r.originTMin[2]},
+                                       {r.dirTMax[0], r.dirTMax[1], r.dirTMax[2]},
+                                       r.originTMin[3], r.dirTMax[3], r.params[0], visOnly);
+        const auto &g = gpuRes[i];
+        bool gpuHit = g.meta[0] != 0u;
+        if (cpu.hit != gpuHit) {
+            if (mismatches < 10)
+                std::fprintf(stderr, "Ray %u hit mismatch: cpu=%d (t=%.4f) gpu=%d (t=%.4f)\n",
+                             i, int(cpu.hit), cpu.distance, int(gpuHit), g.posDist[3]);
+            ++mismatches;
+            continue;
+        }
+        if (!cpu.hit) {
+            ++misses;
+            continue;
+        }
+        ++hits;
+        if (g.meta[3] < vera::VOXEL_LEVELS)
+            ++lodHits[g.meta[3]];
+        float distDiff = std::abs(cpu.distance - g.posDist[3]);
+        bool matMatch = visOnly || (cpu.material == g.meta[2]);
+        if (distDiff > 2e-3f || cpu.face != g.meta[1] || !matMatch || cpu.lod != g.meta[3]) {
+            if (mismatches < 10)
+                std::fprintf(stderr,
+                             "Ray %u detail mismatch: dist=(%.5f vs %.5f) face=(%u vs %u) mat=(%u vs %u) lod=(%u vs %u)\n",
+                             i, cpu.distance, g.posDist[3], cpu.face, g.meta[1], cpu.material, g.meta[2],
+                             cpu.lod, g.meta[3]);
+            ++mismatches;
+        }
+    }
+
+    std::printf("voxel-trace GPU vs CPU: rays=%u hits=%u misses=%u mismatches=%u lodHits=[%u,%u,%u,%u,%u]\n",
+                rayCount, hits, misses, mismatches,
+                lodHits[0], lodHits[1], lodHits[2], lodHits[3], lodHits[4]);
+    if (mismatches > 0)
+        throw std::runtime_error("GPU vs CPU voxel DDA mismatch");
+    if (hits < 80 || misses < 20 || lodHits[0] == 0 || lodHits[1] == 0 || lodHits[2] == 0 || lodHits[4] == 0)
+        throw std::runtime_error("Test rays did not exercise expected LOD levels and misses");
+}
+
+void runFullPipelineCheck() {
+    VeraConfig cfg = vera_default_config();
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.scene = "voxels:1337";
+    cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT | VERA_ENABLE_RT;
+    Vera *v = vera_create(&cfg);
+    if (!v)
+        throw std::runtime_error(std::string("vera_create voxels failed: ") + vera_error());
+
+    VeraFrame f = vera_default_frame();
+    f.work = VERA_WORLD;
+    f.effects = 15;
+    f.capture = 1;
+    f.camera_cut = 1;
+    VeraTicket ticket{};
+    if (!vera_render(v, &f, &ticket)) {
+        std::string err = vera_error();
+        vera_destroy(v);
+        throw std::runtime_error("vera_render voxels failed: " + err);
+    }
+    VeraMetrics m{};
+    if (!vera_wait(v, ticket.value, &m)) {
+        std::string err = vera_error();
+        vera_destroy(v);
+        throw std::runtime_error("vera_wait voxels failed: " + err);
+    }
+
+    const size_t count = size_t(cfg.width) * cfg.height;
+    std::vector<uint32_t> pixels(count);
+    std::vector<float> depth(count);
+    if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+        std::string err = vera_error();
+        vera_destroy(v);
+        throw std::runtime_error("vera_read voxels failed: " + err);
+    }
+    uint32_t valErr = vera_validation_errors(v);
+    vera_destroy(v);
+
+    uint32_t hitPixels = 0, skyPixels = 0, nanDepth = 0;
+    double lumaSum = 0.0;
+    uint32_t minR = 255, maxR = 0, minG = 255, maxG = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(depth[i]))
+            ++nanDepth;
+        else if (depth[i] < 0.9999f)
+            ++hitPixels;
+        else
+            ++skyPixels;
+        uint32_t p = pixels[i];
+        uint32_t r = p & 0xffu, g = (p >> 8) & 0xffu, b = (p >> 16) & 0xffu;
+        minR = std::min(minR, r); maxR = std::max(maxR, r);
+        minG = std::min(minG, g); maxG = std::max(maxG, g);
+        lumaSum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+    }
+    double meanLuma = lumaSum / double(count);
+    std::printf("voxel-trace full pipeline: %ux%u hits=%u sky=%u nanDepth=%u meanLuma=%.3f R=[%u,%u] G=[%u,%u] gpu=%.3fms\n",
+                cfg.width, cfg.height, hitPixels, skyPixels, nanDepth, meanLuma, minR, maxR, minG, maxG, m.gpu_ms);
+    if (valErr != 0)
+        throw std::runtime_error("Vulkan validation errors in voxel pipeline");
+    if (nanDepth != 0 || hitPixels < count / 5 || meanLuma < 0.05 || (maxG - minG) < 30)
+        throw std::runtime_error("Voxel pipeline rendered degenerate or empty frame");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        if (argc < 2)
+            throw std::runtime_error("usage: voxel-trace-test <csVoxelVerify.spv>");
+        runGpuVsCpuCheck(argv[1]);
+        runFullPipelineCheck();
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());
+        return 1;
+    }
+}

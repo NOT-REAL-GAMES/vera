@@ -1,6 +1,12 @@
 // The visibility image indexes the original, unmodified scene index buffer.
 // Cluster draws carry firstIndex / 3 as firstInstance, even after compaction.
 #include "scene.slang"
+#ifndef VERA_VOXELS
+#define VERA_VOXELS 0
+#endif
+#if VERA_VOXELS
+#include "voxel_trace.slang"
+#endif
 
 #ifndef VERA_CLUSTER_IDS
 #define VERA_CLUSTER_IDS 0
@@ -135,8 +141,27 @@ float3 weights(float3 a, float3 b, float3 c, float2 ndc, out float areaPerPixel)
     return bary;
 }
 
+#if VERA_VOXELS
+Varying reconstructVoxelSurface(float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+    uint4 rec = voxelSurface.Load(int3(int2(coord.xy), 0));
+    Varying o;
+    o.clip = coord;
+    o.world = asfloat(rec.xyz);
+    uint faceIdx = (rec.w >> 16) & 7u;
+    o.material = rec.w & 0x7fffu;
+    n = voxelFaceNormal(faceIdx);
+    o.normal = n;
+    voxelFaceBasis(faceIdx, o.world, t, bitangent, o.uv);
+    return o;
+}
+#endif
+
 #if VERA_ACTORS
 Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+#if VERA_VOXELS
+    if (primitive == VOXEL_VISIBILITY_ID)
+        return reconstructVoxelSurface(coord, n, t, bitangent);
+#endif
     float3 a, b, c, na, nb, nc;
     float2 ua, ub, uc;
     uint material;
@@ -188,6 +213,10 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
 }
 #else
 Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+#if VERA_VOXELS
+    if (primitive == VOXEL_VISIBILITY_ID)
+        return reconstructVoxelSurface(coord, n, t, bitangent);
+#endif
     uint3 offset = triangleOffsets(primitive);
     float3 a = asfloat(vertices.Load3(offset.x));
     float3 b = asfloat(vertices.Load3(offset.y));

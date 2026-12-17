@@ -1,3 +1,12 @@
+#ifndef VERA_VOXELS
+#define VERA_VOXELS 0
+#endif
+#ifndef VERA_VOXELS_ONLY
+#define VERA_VOXELS_ONLY 0
+#endif
+#if VERA_VOXELS
+#include "voxel_trace.slang"
+#endif
 #ifndef VERA_POINT_LIGHTS
 #define VERA_POINT_LIGHTS 0
 #endif
@@ -71,7 +80,9 @@ float3 environment(float3 p, float3 d) {
 }
 
 float sunVisibility(float3 p) {
-#if VERA_SHADOW_MAP
+#if VERA_VOXELS_ONLY
+    return 1.0;
+#elif VERA_SHADOW_MAP
     float4 clip = mul(scene.shadowVP,float4(p,1));
     float3 ndc = clip.xyz / max(clip.w,1e-5);
     float2 uv = ndc.xy*0.5+0.5;
@@ -110,7 +121,9 @@ uint3 triangleOffsets(uint primitive) {
     return uint3(indices[i],indices[i+1],indices[i+2]) * 36;
 }
 #if VERA_RT
+#if !VERA_VOXELS_ONLY
 [[vk::binding(3,0)]] RaytracingAccelerationStructure world;
+#endif
 
 // Cluster ID stores the first word of this cluster's source primitive map.
 // The primitive index is local to the cluster. Resolve it before any material,
@@ -293,7 +306,39 @@ bool hitPlainBaseFor(uint prim) {
 #endif
 #endif
 struct Hit { float distance; uint primitive; float2 bary; };
+#if VERA_VOXELS
+float3 shadeVoxelRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
+    uint faceIdx = (hit.primitive >> 16) & 7u;
+    uint matId = hit.primitive & 0x7fffu;
+    float3 n = voxelFaceNormal(faceIdx);
+    if (dot(n, direction) > 0.0) n = -n;
+    VoxelMaterial m = voxelPalette[matId];
+    float3 c = m.baseRough.rgb;
+    float3 emission = m.emitMetal.rgb;
+    diffuse = c * (1.0 - saturate(m.emitMetal.w));
+    normal = n;
+    float ndl = saturate(dot(n, sunDirection()));
+    float vis = 0.0;
+    if (ndl > 0.0) {
+        float3 hitPos = origin + direction * hit.distance;
+        vis = voxelTrace(hitPos + n * 0.005, sunDirection(), 0.001, 500.0, 0.004, true).distance < 0.0 ? 1.0 : 0.0;
+    }
+    return emission + c * (sky(n) + invPi * sunlight() * ndl * vis);
+}
+#endif
 Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uint seed) {
+#if VERA_VOXELS
+    float cone = visibilityOnly ? 0.003 : 0.012;
+    VoxelHit vh = voxelTrace(p, direction, 0.001, max(0.002, limit), cone, visibilityOnly);
+    Hit vhit = { vh.distance, vh.distance >= 0.0 ? packVoxelHitPrimitive(vh.face, vh.material) : 0u, float2(float(vh.lod), 0.0) };
+#if VERA_VOXELS_ONLY
+    return vhit;
+#else
+    if (visibilityOnly && vhit.distance >= 0.0) return vhit;
+    if (vhit.distance >= 0.0) limit = min(limit, vhit.distance);
+#endif
+#endif
+#if !VERA_VOXELS_ONLY
     RayDesc ray;
     ray.Origin = p;
     ray.Direction = direction;
@@ -364,7 +409,11 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
         hit.primitive = committedSource(q);
         hit.bary = q.CommittedTriangleBarycentrics();
     }
+#if VERA_VOXELS
+    if (hit.distance < 0.0) return vhit;
+#endif
     return hit;
+#endif
 }
 
 // The diffuse bounce can reuse the decoded surface without another texture fetch.
@@ -377,6 +426,10 @@ struct SecondaryMaterial { float4 base; float4 emission; };
 float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
     normal = diffuse = 0;
     if (hit.distance < 0) return sky(direction);
+#if VERA_VOXELS
+    if (voxelPrimitive(hit.primitive))
+        return shadeVoxelRay(origin, direction, hit, normal, diffuse);
+#endif
     uint id;
     float2 uv;
     float3 n;
@@ -426,6 +479,10 @@ float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out
 float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
     normal = diffuse = 0;
     if (hit.distance < 0) return sky(direction);
+#if VERA_VOXELS
+    if (voxelPrimitive(hit.primitive))
+        return shadeVoxelRay(origin, direction, hit, normal, diffuse);
+#endif
 #if VERA_COMPACT_HITS
     HitRecord rec = attributes[hit.primitive];
     uint id = rec.prefix.w & materialMask;

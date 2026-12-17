@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,9 @@ struct Options {
     std::string lights;
     const char *sceneCache{}, *camera{};
     bool initialPose = false, reuseDirect = false, sparseDefault = false;
+    bool voxels = false;
+    std::optional<uint64_t> voxelSeed;
+    std::string voxelScene;
     Options(int argc, const char *const *argv) {
         config.flags |= VERA_PRESENT;
         std::optional<bool> denoise;
@@ -94,6 +98,7 @@ struct Options {
                        "            [--eye X Y Z --target X Y Z] [--resident] [--daylight] [--compact]\n"
                        "            [--sparse-rt [2x4|2x2|5x4] | --no-sparse-rt] [--night]\n"
                        "            [--lights FILE [--restir-di]]\n"
+                       "            [--voxels [--voxel-seed N]]\n"
                        "            [--forward|--prepass|--deferred]   F6 prints a benchmark pose\n"
                        "Sparse RT is the default pipeline for --scene, including --night and --lights.\n"
                        "It is replaced by --rt, RT overrides, --restir-di, --denoise, --forward, --prepass, --patches, --preset off\n"
@@ -118,6 +123,12 @@ struct Options {
                 std::exit(0);
             } else if (arg == "--scene")
                 config.scene = value();
+            else if (arg == "--voxels" || arg == "--voxel-world")
+                voxels = true;
+            else if (arg == "--voxel-seed") {
+                voxelSeed = number<uint64_t>(value());
+                voxels = true;
+            }
             else if (arg == "--scene-cache")
                 sceneCache = value();
             else if (arg == "--camera")
@@ -238,6 +249,17 @@ struct Options {
             config.flags & (VERA_REFERENCE_RT | VERA_INDEPENDENT_AO | VERA_RESTIR_GI | VERA_RESTIR_FAST);
         if (noSparse && (config.flags & VERA_SPARSE_RT))
             throw std::invalid_argument("Choose either --sparse-rt or --no-sparse-rt");
+        if (voxels) {
+            if (config.scene)
+                throw std::invalid_argument("Choose either --scene or --voxels");
+            std::random_device rd;
+            uint64_t seed = voxelSeed.value_or((uint64_t(rd()) << 32) ^ uint64_t(rd()));
+            voxelScene = "voxels:" + std::to_string(seed);
+            config.scene = voxelScene.c_str();
+            if (!pathSet)
+                config.flags |= VERA_DEFERRED;
+            config.flags |= VERA_DAYLIGHT | VERA_RESIDENT;
+        }
         // Sparse RT is the default for scenes unless another pipeline is requested.
         sparseDefault = config.scene && *config.scene && !(config.flags & VERA_SPARSE_RT) && !noSparse &&
                         !rtSet && !rtOverride && !(config.flags & VERA_RESTIR_DI) &&

@@ -39,7 +39,7 @@ float3 refractedView(float3 p, float3 d, out float travel) {
     return environment(p,d);
 }
 
-#if VERA_RT
+#if VERA_RT && !VERA_VOXELS_ONLY
 // Ordinary visibility rays stochastically skip clear materials. An exit
 // query instead needs the next boundary of the same material. Disable
 // automatic opaque commits so unrelated solid objects cannot end the ray.
@@ -95,7 +95,7 @@ float3 transmission(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
     d = safeNormal(d+blur,d);
     float path = 0;
     float3 exitNormal = 0;
-#if VERA_RT
+#if VERA_RT && !VERA_VOXELS_ONLY
     if (!s.geometry_thin_walled && !s.inside && schedule(pixel,1,2)) {
         path = glassBoundary(s.materialId,p,d,exitNormal);
         if (path>0) {

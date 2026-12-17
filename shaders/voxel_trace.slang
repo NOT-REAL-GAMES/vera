@@ -1,0 +1,441 @@
+// Hierarchical LOD voxel traversal (12.5 cm base scale, 8^3 leaf bricks, 5-level toroidal clipmap).
+// Gated by VERA_VOXELS so non-voxel shader variants remain untouched.
+#ifndef VERA_VOXELS_INCLUDED
+#define VERA_VOXELS_INCLUDED
+
+static const uint VOXEL_LEVELS = 5u;
+static const uint VOXEL_GRID_X = 64u;
+static const uint VOXEL_GRID_Y = 32u;
+static const uint VOXEL_GRID_Z = 64u;
+static const uint VOXEL_MACRO_X = 16u;
+static const uint VOXEL_MACRO_Y = 8u;
+static const uint VOXEL_MACRO_Z = 16u;
+static const uint VOXEL_MACRO_WORDS = 64u;
+static const float VOXEL_BASE_SIZE = 0.125;
+static const uint VOXEL_VISIBILITY_ID = 0x40000000u;
+static const uint VOXEL_SOLID_BIT = 0x80000000u;
+
+struct VoxelBrick {
+    uint occ[16];
+    uint mip4[2];
+    uint flags;
+    uint matOffset;
+};
+
+struct VoxelLevelInfo {
+    int3 originBrick;
+    float brickSize;
+    float voxelSize;
+    float invBrickSize;
+    uint dirOffset;
+    uint pad;
+};
+
+struct VoxelUniforms {
+    VoxelLevelInfo levels[5];
+    float pixelAngle;
+    float lodScale;
+    float farPlane;
+    uint numLevels;
+    uint4 macroOcc[80]; // 5 levels * 64 uints = 320 uints packed as 80 uint4s (std140-safe)
+};
+
+struct VoxelMaterial {
+    float4 baseRough; // rgb = linear base color, a = roughness
+    float4 emitMetal; // rgb = linear emission * luminance, a = metalness
+};
+
+[[vk::binding(39,0)]] ConstantBuffer<VoxelUniforms> voxelUniforms;
+[[vk::binding(40,0)]] StructuredBuffer<uint> voxelDirectory;
+[[vk::binding(41,0)]] StructuredBuffer<VoxelBrick> voxelBricks;
+[[vk::binding(42,0)]] StructuredBuffer<uint> voxelMatData;
+[[vk::binding(43,0)]] StructuredBuffer<VoxelMaterial> voxelPalette;
+#ifndef VERA_VOXEL_PRIMARY_PASS
+[[vk::binding(44,0)]] Texture2D<uint4> voxelSurface;
+#endif
+
+struct VoxelHit {
+    float distance;
+    uint face;
+    uint material;
+    uint lod;
+};
+
+bool voxelPrimitive(uint primitive) {
+    return (primitive & 0xC0000000u) == VOXEL_VISIBILITY_ID;
+}
+
+uint packVoxelHitPrimitive(uint face, uint material) {
+    return VOXEL_VISIBILITY_ID | ((face & 7u) << 16) | (material & 0x7fffu);
+}
+
+uint4 packVoxelSurface(float3 worldPos, uint face, uint material, uint lod) {
+    return uint4(asuint(worldPos.x), asuint(worldPos.y), asuint(worldPos.z),
+                 ((lod & 15u) << 20) | ((face & 7u) << 16) | (material & 0x7fffu));
+}
+
+float3 voxelFaceNormal(uint face) {
+    static const float3 normals[6] = {
+        float3( 1, 0, 0), float3(-1, 0, 0),
+        float3( 0, 1, 0), float3( 0,-1, 0),
+        float3( 0, 0, 1), float3( 0, 0,-1)
+    };
+    return normals[min(face, 5u)];
+}
+
+void voxelFaceBasis(uint face, float3 worldPos, out float3 t, out float3 b, out float2 uv) {
+    if (face == 0u)      { t = float3(0,0,-1); b = float3(0,1,0); uv = worldPos.zy; }
+    else if (face == 1u) { t = float3(0,0, 1); b = float3(0,1,0); uv = worldPos.zy; }
+    else if (face == 2u) { t = float3(1,0, 0); b = float3(0,0,1); uv = worldPos.xz; }
+    else if (face == 3u) { t = float3(1,0, 0); b = float3(0,0,-1); uv = worldPos.xz; }
+    else if (face == 4u) { t = float3(1,0, 0); b = float3(0,1,0); uv = worldPos.xy; }
+    else                 { t = float3(-1,0,0); b = float3(0,1,0); uv = worldPos.xy; }
+}
+
+float3 voxelSafeInvDir(float3 d) {
+    return float3(
+        abs(d.x) < 1e-7 ? 0.0 : (1.0 / d.x),
+        abs(d.y) < 1e-7 ? 0.0 : (1.0 / d.y),
+        abs(d.z) < 1e-7 ? 0.0 : (1.0 / d.z)
+    );
+}
+float3 voxelBoundaryT(float3 origin, float3 target, float3 d, float3 invDir) {
+    return float3(
+        abs(d.x) < 1e-7 ? 1e30 : (target.x - origin.x) * invDir.x,
+        abs(d.y) < 1e-7 ? 1e30 : (target.y - origin.y) * invDir.y,
+        abs(d.z) < 1e-7 ? 1e30 : (target.z - origin.z) * invDir.z
+    );
+}
+float3 voxelDeltaT(float size, float3 d, float3 invDir) {
+    return float3(
+        abs(d.x) < 1e-7 ? 1e30 : abs(size * invDir.x),
+        abs(d.y) < 1e-7 ? 1e30 : abs(size * invDir.y),
+        abs(d.z) < 1e-7 ? 1e30 : abs(size * invDir.z)
+    );
+}
+
+uint voxelToroidalDirIndex(int3 w) {
+    uint3 tc = uint3(w) & uint3(VOXEL_GRID_X - 1u, VOXEL_GRID_Y - 1u, VOXEL_GRID_Z - 1u);
+    return (tc.y << 12) | (tc.z << 6) | tc.x;
+}
+
+bool voxelMacroOccupied(uint lod, int3 w) {
+    uint3 mc = uint3(w >> 2) & uint3(VOXEL_MACRO_X - 1u, VOXEL_MACRO_Y - 1u, VOXEL_MACRO_Z - 1u);
+    uint midx = (mc.y << 8) | (mc.z << 4) | mc.x;
+    uint wordIdx = lod * VOXEL_MACRO_WORDS + (midx >> 5);
+    uint4 vec = voxelUniforms.macroOcc[wordIdx >> 2];
+    uint word = vec[wordIdx & 3u];
+    return (word & (1u << (midx & 31u))) != 0u;
+}
+
+uint voxelDesiredLod(float t, float coneSpread) {
+    if (coneSpread <= 0.0) return 0u;
+    float target = t * coneSpread;
+    if (target <= VOXEL_BASE_SIZE) return 0u;
+    int l = int(floor(log2(target / VOXEL_BASE_SIZE)));
+    return uint(clamp(l, 0, int(voxelUniforms.numLevels) - 1));
+}
+
+uint voxelFindContainingLod(float3 p, uint minLod) {
+    for (uint l = minLod; l < voxelUniforms.numLevels; ++l) {
+        VoxelLevelInfo lv = voxelUniforms.levels[l];
+        float3 bmin = float3(lv.originBrick) * lv.brickSize;
+        float3 bmax = bmin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
+        if (all(p >= bmin) && all(p < bmax)) return l;
+    }
+    return voxelUniforms.numLevels;
+}
+
+bool voxelIntersectAABB(float3 origin, float3 dir, float3 invDir, float3 bmin, float3 bmax,
+                        out float t0, out float t1, out uint entryFace) {
+    float3 tSmall, tBig;
+    [unroll] for (uint a = 0u; a < 3u; ++a) {
+        float da = a == 0u ? dir.x : (a == 1u ? dir.y : dir.z);
+        float oa = a == 0u ? origin.x : (a == 1u ? origin.y : origin.z);
+        float lo = a == 0u ? bmin.x : (a == 1u ? bmin.y : bmin.z);
+        float hi = a == 0u ? bmax.x : (a == 1u ? bmax.y : bmax.z);
+        float invA = a == 0u ? invDir.x : (a == 1u ? invDir.y : invDir.z);
+        float s, b;
+        if (abs(da) < 1e-7) {
+            if (oa < lo || oa >= hi) { t0 = 1.0; t1 = -1.0; entryFace = 0u; return false; }
+            s = -1e30; b = 1e30;
+        } else {
+            float ta = (lo - oa) * invA;
+            float tb = (hi - oa) * invA;
+            s = min(ta, tb); b = max(ta, tb);
+        }
+        if (a == 0u) { tSmall.x = s; tBig.x = b; }
+        else if (a == 1u) { tSmall.y = s; tBig.y = b; }
+        else { tSmall.z = s; tBig.z = b; }
+    }
+    t0 = max(tSmall.x, max(tSmall.y, tSmall.z));
+    t1 = min(tBig.x, min(tBig.y, tBig.z));
+    uint axis = (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) ? 0u : (tSmall.y >= tSmall.z ? 1u : 2u);
+    float dAxis = axis == 0u ? dir.x : (axis == 1u ? dir.y : dir.z);
+    entryFace = axis * 2u + (dAxis >= 0.0 ? 1u : 0u);
+    return t1 >= max(t0, 0.0);
+}
+
+uint voxelSampleBrickMaterial(uint brickIndex, uint flags, uint3 cell) {
+    uint mode = (flags >> 8) & 3u;
+    if (mode == 0u) return (flags >> 16) & 0x7fffu;
+    uint matOffset = voxelBricks[brickIndex].matOffset;
+    uint idx = (cell.y << 6) | (cell.z << 3) | cell.x;
+    if (mode == 1u) {
+        uint word = voxelMatData[matOffset + 2u + (idx >> 4)];
+        uint code = (word >> ((idx & 15u) * 2u)) & 3u;
+        uint palWord = voxelMatData[matOffset + (code >> 1)];
+        return (palWord >> ((code & 1u) * 16u)) & 0x7fffu;
+    }
+    uint word = voxelMatData[matOffset + (idx >> 2)];
+    return (word >> ((idx & 3u) * 8u)) & 0xffu;
+}
+
+bool voxelTraceBrick(uint brickIndex, float3 brickOrigin, float voxelSize,
+                     float3 origin, float3 dir, float3 invDir, int3 step,
+                     float tEnter, float tExit, uint entryFace, bool visibilityOnly,
+                     out float hitT, out uint hitFace, out uint hitMat) {
+    hitT = -1.0;
+    hitFace = entryFace;
+    hitMat = 0u;
+
+    uint bFlags = voxelBricks[brickIndex].flags;
+    float invVoxel = 1.0 / voxelSize;
+    float3 pEnter = (origin + dir * tEnter - brickOrigin) * invVoxel;
+    int3 cell = clamp(int3(floor(pEnter)), int3(0), int3(7));
+    int3 stepPos = max(step, int3(0));
+    float3 tMax = voxelBoundaryT(origin, brickOrigin + float3(cell + stepPos) * voxelSize, dir, invDir);
+    float3 tDelta = voxelDeltaT(voxelSize, dir, invDir);
+
+    float tCur = tEnter;
+    uint face = entryFace;
+    uint mip2 = bFlags & 0xffu;
+
+    for (int iter = 0; iter < 32; ++iter) {
+        // 1. Check 2x2x2 mip2 octant
+        uint m2Bit = ((uint(cell.y) >> 2) << 2) | ((uint(cell.z) >> 2) << 1) | (uint(cell.x) >> 2);
+        if ((mip2 & (1u << m2Bit)) == 0u) {
+            int3 bound = int3(
+                step.x > 0 ? ((cell.x | 3) + 1) : (cell.x & ~3),
+                step.y > 0 ? ((cell.y | 3) + 1) : (cell.y & ~3),
+                step.z > 0 ? ((cell.z | 3) + 1) : (cell.z & ~3)
+            );
+            float3 tb = voxelBoundaryT(origin, brickOrigin + float3(bound) * voxelSize, dir, invDir);
+            uint a = (tb.x <= tb.y && tb.x <= tb.z) ? 0u : (tb.y <= tb.z ? 1u : 2u);
+            float tJump = a == 0u ? tb.x : (a == 1u ? tb.y : tb.z);
+            if (tJump >= tExit) return false;
+            tCur = tJump;
+            int sa = a == 0u ? step.x : (a == 1u ? step.y : step.z);
+            face = a * 2u + (sa > 0 ? 1u : 0u);
+            float3 np = (origin + dir * tJump - brickOrigin) * invVoxel;
+            cell = clamp(int3(floor(np)), int3(0), int3(7));
+            int nextC = sa > 0 ? (a == 0u ? bound.x : (a == 1u ? bound.y : bound.z))
+                               : ((a == 0u ? bound.x : (a == 1u ? bound.y : bound.z)) - 1);
+            if (nextC < 0 || nextC > 7) return false;
+            if (a == 0u) cell.x = nextC; else if (a == 1u) cell.y = nextC; else cell.z = nextC;
+            tMax = voxelBoundaryT(origin, brickOrigin + float3(cell + stepPos) * voxelSize, dir, invDir);
+            continue;
+        }
+
+        // 2. Check 4x4x4 mip4 sub-block
+        uint m4Bit = ((uint(cell.y) >> 1) << 4) | ((uint(cell.z) >> 1) << 2) | (uint(cell.x) >> 1);
+        if ((voxelBricks[brickIndex].mip4[m4Bit >> 5] & (1u << (m4Bit & 31u))) == 0u) {
+            int3 bound = int3(
+                step.x > 0 ? ((cell.x | 1) + 1) : (cell.x & ~1),
+                step.y > 0 ? ((cell.y | 1) + 1) : (cell.y & ~1),
+                step.z > 0 ? ((cell.z | 1) + 1) : (cell.z & ~1)
+            );
+            float3 tb = voxelBoundaryT(origin, brickOrigin + float3(bound) * voxelSize, dir, invDir);
+            uint a = (tb.x <= tb.y && tb.x <= tb.z) ? 0u : (tb.y <= tb.z ? 1u : 2u);
+            float tJump = a == 0u ? tb.x : (a == 1u ? tb.y : tb.z);
+            if (tJump >= tExit) return false;
+            tCur = tJump;
+            int sa = a == 0u ? step.x : (a == 1u ? step.y : step.z);
+            face = a * 2u + (sa > 0 ? 1u : 0u);
+            float3 np = (origin + dir * tJump - brickOrigin) * invVoxel;
+            cell = clamp(int3(floor(np)), int3(0), int3(7));
+            int nextC = sa > 0 ? (a == 0u ? bound.x : (a == 1u ? bound.y : bound.z))
+                               : ((a == 0u ? bound.x : (a == 1u ? bound.y : bound.z)) - 1);
+            if (nextC < 0 || nextC > 7) return false;
+            if (a == 0u) cell.x = nextC; else if (a == 1u) cell.y = nextC; else cell.z = nextC;
+            tMax = voxelBoundaryT(origin, brickOrigin + float3(cell + stepPos) * voxelSize, dir, invDir);
+            continue;
+        }
+
+        // 3. Check 8x8x8 leaf occupancy bit
+        uint bit = (uint(cell.y) << 6) | (uint(cell.z) << 3) | uint(cell.x);
+        if ((voxelBricks[brickIndex].occ[bit >> 5] & (1u << (bit & 31u))) != 0u) {
+            hitT = tCur;
+            hitFace = face;
+            hitMat = visibilityOnly ? 0u : voxelSampleBrickMaterial(brickIndex, bFlags, uint3(cell));
+            return true;
+        }
+
+        // 4. Advance one voxel
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            tCur = tMax.x;
+            if (tCur >= tExit) return false;
+            tMax.x += tDelta.x;
+            cell.x += step.x;
+            face = step.x > 0 ? 1u : 0u;
+            if (cell.x < 0 || cell.x > 7) return false;
+        } else if (tMax.y <= tMax.z) {
+            tCur = tMax.y;
+            if (tCur >= tExit) return false;
+            tMax.y += tDelta.y;
+            cell.y += step.y;
+            face = 2u + (step.y > 0 ? 1u : 0u);
+            if (cell.y < 0 || cell.y > 7) return false;
+        } else {
+            tCur = tMax.z;
+            if (tCur >= tExit) return false;
+            tMax.z += tDelta.z;
+            cell.z += step.z;
+            face = 4u + (step.z > 0 ? 1u : 0u);
+            if (cell.z < 0 || cell.z > 7) return false;
+        }
+    }
+    return false;
+}
+
+VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float coneSpread, bool visibilityOnly) {
+    VoxelHit res;
+    res.distance = -1.0;
+    res.face = 0u;
+    res.material = 0u;
+    res.lod = 0u;
+
+    float3 invDir = voxelSafeInvDir(dir);
+    int3 step = int3(dir.x >= 0.0 ? 1 : -1, dir.y >= 0.0 ? 1 : -1, dir.z >= 0.0 ? 1 : -1);
+    int3 stepPos = max(step, int3(0));
+
+    VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
+    float3 outerMin = float3(outer.originBrick) * outer.brickSize;
+    float3 outerMax = outerMin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * outer.brickSize;
+    float tOuter0, tOuter1;
+    uint outerFace;
+    if (!voxelIntersectAABB(origin, dir, invDir, outerMin, outerMax, tOuter0, tOuter1, outerFace))
+        return res;
+
+    float t = max(tMin, tOuter0);
+    float tEnd = min(tMax, tOuter1);
+    if (t >= tEnd) return res;
+
+    uint face = (tOuter0 > tMin) ? outerFace : 0u;
+    uint lod = voxelFindContainingLod(origin + dir * (t + 1e-4), voxelDesiredLod(t, coneSpread));
+
+    for (int lodIter = 0; lodIter < 8 && lod < voxelUniforms.numLevels && t < tEnd; ++lodIter) {
+        bool promoted = false;
+        VoxelLevelInfo lv = voxelUniforms.levels[lod];
+        float3 lvMin = float3(lv.originBrick) * lv.brickSize;
+        float3 tDelta = voxelDeltaT(lv.brickSize, dir, invDir);
+        float lodPromoteT = (coneSpread > 0.0 && lod + 1u < voxelUniforms.numLevels)
+                            ? (lv.voxelSize * 2.0 / coneSpread) : 1e30;
+
+        float3 pLocal = (origin + dir * (t + 1e-4) - lvMin) * lv.invBrickSize;
+        int3 bc = clamp(int3(floor(pLocal)), int3(0), int3(VOXEL_GRID_X - 1u, VOXEL_GRID_Y - 1u, VOXEL_GRID_Z - 1u));
+        float3 tMaxB = voxelBoundaryT(origin, lvMin + float3(bc + stepPos) * lv.brickSize, dir, invDir);
+
+        for (int iter = 0; iter < 160; ++iter) {
+            int3 wb = lv.originBrick + bc;
+
+            // 1. Macro 4x4x4 brick skip
+            if (!voxelMacroOccupied(lod, wb)) {
+                int3 bound = int3(
+                    step.x > 0 ? ((bc.x | 3) + 1) : (bc.x & ~3),
+                    step.y > 0 ? ((bc.y | 3) + 1) : (bc.y & ~3),
+                    step.z > 0 ? ((bc.z | 3) + 1) : (bc.z & ~3)
+                );
+                float3 tb = voxelBoundaryT(origin, lvMin + float3(bound) * lv.brickSize, dir, invDir);
+                uint a = (tb.x <= tb.y && tb.x <= tb.z) ? 0u : (tb.y <= tb.z ? 1u : 2u);
+                float tJump = a == 0u ? tb.x : (a == 1u ? tb.y : tb.z);
+                if (tJump >= tEnd) return res;
+                t = tJump;
+                int sa = a == 0u ? step.x : (a == 1u ? step.y : step.z);
+                face = a * 2u + (sa > 0 ? 1u : 0u);
+                if (t >= lodPromoteT) {
+                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), voxelDesiredLod(t, coneSpread));
+                    promoted = true;
+                    break;
+                }
+                float3 np = (origin + dir * t - lvMin) * lv.invBrickSize;
+                bc = clamp(int3(floor(np)), int3(0), int3(VOXEL_GRID_X - 1u, VOXEL_GRID_Y - 1u, VOXEL_GRID_Z - 1u));
+                int nextB = sa > 0 ? (a == 0u ? bound.x : (a == 1u ? bound.y : bound.z))
+                                   : ((a == 0u ? bound.x : (a == 1u ? bound.y : bound.z)) - 1);
+                if (a == 0u) bc.x = nextB; else if (a == 1u) bc.y = nextB; else bc.z = nextB;
+                if (bc.x < 0 || bc.x >= int(VOXEL_GRID_X) ||
+                    bc.y < 0 || bc.y >= int(VOXEL_GRID_Y) ||
+                    bc.z < 0 || bc.z >= int(VOXEL_GRID_Z)) {
+                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), lod + 1u);
+                    promoted = true;
+                    break;
+                }
+                tMaxB = voxelBoundaryT(origin, lvMin + float3(bc + stepPos) * lv.brickSize, dir, invDir);
+                continue;
+            }
+
+            // 2. Determine brick exit axis & time
+            uint nextAxis = (tMaxB.x <= tMaxB.y && tMaxB.x <= tMaxB.z) ? 0u : (tMaxB.y <= tMaxB.z ? 1u : 2u);
+            float tNext = nextAxis == 0u ? tMaxB.x : (nextAxis == 1u ? tMaxB.y : tMaxB.z);
+            float tBrickExit = min(tNext, tEnd);
+
+            uint entry = voxelDirectory[lv.dirOffset + voxelToroidalDirIndex(wb)];
+            if (entry != 0u) {
+                if ((entry & VOXEL_SOLID_BIT) != 0u) {
+                    res.distance = t;
+                    res.face = face;
+                    res.material = entry & 0x7fffu;
+                    res.lod = lod;
+                    return res;
+                }
+                float3 brickOrigin = lvMin + float3(bc) * lv.brickSize;
+                float hitT;
+                uint hitFace, hitMat;
+                if (voxelTraceBrick(entry - 1u, brickOrigin, lv.voxelSize,
+                                    origin, dir, invDir, step, t, tBrickExit, face, visibilityOnly,
+                                    hitT, hitFace, hitMat)) {
+                    res.distance = hitT;
+                    res.face = hitFace;
+                    res.material = hitMat;
+                    res.lod = lod;
+                    return res;
+                }
+            }
+
+            // 3. Step to next brick
+            t = tNext;
+            if (t >= tEnd) return res;
+            if (nextAxis == 0u) {
+                tMaxB.x += tDelta.x;
+                bc.x += step.x;
+                face = step.x > 0 ? 1u : 0u;
+            } else if (nextAxis == 1u) {
+                tMaxB.y += tDelta.y;
+                bc.y += step.y;
+                face = 2u + (step.y > 0 ? 1u : 0u);
+            } else {
+                tMaxB.z += tDelta.z;
+                bc.z += step.z;
+                face = 4u + (step.z > 0 ? 1u : 0u);
+            }
+
+            if (t >= lodPromoteT ||
+                bc.x < 0 || bc.x >= int(VOXEL_GRID_X) ||
+                bc.y < 0 || bc.y >= int(VOXEL_GRID_Y) ||
+                bc.z < 0 || bc.z >= int(VOXEL_GRID_Z)) {
+                uint nextLod = t >= lodPromoteT ? max(lod + 1u, voxelDesiredLod(t, coneSpread)) : (lod + 1u);
+                lod = voxelFindContainingLod(origin + dir * (t + 1e-4), nextLod);
+                promoted = true;
+                break;
+            }
+        }
+        if (!promoted) break;
+    }
+    return res;
+}
+
+VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax) {
+    return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false);
+}
+
+#endif // VERA_VOXELS_INCLUDED

@@ -1,0 +1,136 @@
+#pragma once
+#include "core.hpp"
+#include <glm/glm.hpp>
+#include <vera/material.hpp>
+#include <array>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+
+namespace vera {
+using glm::vec3;
+
+static constexpr uint32_t VOXEL_LEVELS = 5;
+static constexpr uint32_t VOXEL_GRID_X = 64;
+static constexpr uint32_t VOXEL_GRID_Y = 32;
+static constexpr uint32_t VOXEL_GRID_Z = 64;
+static constexpr uint32_t VOXEL_LEVEL_CELLS = VOXEL_GRID_X * VOXEL_GRID_Y * VOXEL_GRID_Z;
+static constexpr uint32_t VOXEL_MACRO_X = VOXEL_GRID_X / 4; // 16
+static constexpr uint32_t VOXEL_MACRO_Y = VOXEL_GRID_Y / 4; // 8
+static constexpr uint32_t VOXEL_MACRO_Z = VOXEL_GRID_Z / 4; // 16
+static constexpr uint32_t VOXEL_MACRO_WORDS = (VOXEL_MACRO_X * VOXEL_MACRO_Y * VOXEL_MACRO_Z) / 32; // 64
+static constexpr float VOXEL_BASE_SIZE = 0.125f; // 12.5 cm (8x8x8 = 512 voxels/m^3)
+static constexpr uint32_t VOXEL_VISIBILITY_ID = 0x40000000u;
+static constexpr uint32_t VOXEL_SOLID_BIT = 0x80000000u;
+
+struct VoxelBrick {
+    uint32_t occ[16]{};   // 512-bit 8x8x8 occupancy: bit = (y<<6)|(z<<3)|x
+    uint32_t mip4[2]{};   //  64-bit 4x4x4 occupancy: bit = ((y>>1)<<4)|((z>>1)<<2)|(x>>1)
+    uint32_t flags = 0;   // bits 0..7: mip2, bits 8..9: matMode (0=uniform,1=2bit,2=8bit), bits 16..31: uniformMat
+    uint32_t matOffset = 0;
+};
+static_assert(sizeof(VoxelBrick) == 80);
+
+struct VoxelLevelInfo {
+    int32_t originBrick[3]{};
+    float brickSize = 1.0f;
+    float voxelSize = 0.125f;
+    float invBrickSize = 1.0f;
+    uint32_t dirOffset = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(VoxelLevelInfo) == 32);
+
+struct VoxelUniforms {
+    VoxelLevelInfo levels[VOXEL_LEVELS]{};
+    float pixelAngle = 0.001f;
+    float lodScale = 1.0f;
+    float farPlane = 1200.0f;
+    uint32_t numLevels = VOXEL_LEVELS;
+    uint32_t macroOcc[VOXEL_LEVELS * VOXEL_MACRO_WORDS]{};
+};
+static_assert(sizeof(VoxelUniforms) == 1456);
+
+struct VoxelMaterial {
+    float baseRough[4]{}; // rgb = linear base color, a = roughness
+    float emitMetal[4]{}; // rgb = linear emission * luminance, a = metalness
+};
+static_assert(sizeof(VoxelMaterial) == 32);
+
+struct VoxelHitCPU {
+    bool hit = false;
+    float distance = -1.0f;
+    uint32_t face = 0;     // 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+    uint32_t material = 0; // < 0x8000
+    uint32_t lod = 0;
+    vec3 position{};
+};
+
+struct VoxelStats {
+    uint64_t seed = 0;
+    uint32_t totalBricks = 0;
+    uint32_t solidBricks = 0;
+    uint32_t uniformBricks = 0;
+    uint32_t palette2Bricks = 0;
+    uint32_t palette8Bricks = 0;
+    uint32_t levelBricks[VOXEL_LEVELS]{};
+    uint64_t vramBytes = 0;
+    double generateMs = 0.0;
+};
+
+struct VoxelWorldData {
+    VoxelUniforms uniforms{};
+    std::vector<uint32_t> directory;      // VOXEL_LEVELS * VOXEL_LEVEL_CELLS
+    std::vector<VoxelBrick> bricks;       // 0-indexed, dir entry stores (index + 1)
+    std::vector<uint32_t> matData;        // 2-bit / 8-bit brick material payloads
+    std::vector<VoxelMaterial> palette;   // compact secondary shading palette
+    std::vector<assets::Material> openpbr; // full OpenPBR materials for binding 0
+    vec3 defaultEye{0.0f, 14.0f, 26.0f};
+    vec3 defaultTarget{0.0f, 6.0f, -8.0f};
+    VoxelStats stats{};
+};
+
+// Returns true if scene string selects the procedural voxel world ("voxels" or "voxels:<seed>").
+bool isVoxelScene(const char *scene) noexcept;
+uint64_t parseVoxelSeed(const char *scene) noexcept;
+
+// Build standard 24-material biome OpenPBR + compact palette.
+void buildVoxelPalette(std::vector<assets::Material> &openpbr, std::vector<VoxelMaterial> &palette);
+
+// Pack an 8x8x8 brick (occMask[512] and matIds[512]) into VoxelBrick + matData.
+// Returns directory entry (0 if empty, VOXEL_SOLID_BIT|mat if solid uniform, else brickIdx+1).
+uint32_t packVoxelBrick(const uint8_t occ[512], const uint16_t mats[512],
+                        std::vector<VoxelBrick> &bricks, std::vector<uint32_t> &matData,
+                        VoxelStats *stats = nullptr);
+
+// Recompute macro occupancy bits in data.uniforms.macroOcc from data.directory.
+void rebuildVoxelMacroOccupancy(VoxelWorldData &data);
+
+// Generate a randomized decimeter-scale procedural voxel terrain across 5 LOD levels.
+VoxelWorldData generateProceduralVoxelWorld(uint64_t seed);
+
+// Generate a deterministic multi-brick, multi-LOD test scene covering all brick encodings.
+VoxelWorldData buildTestVoxelWorld();
+
+// CPU reference DDA matching shaders/voxel_trace.slang exactly.
+VoxelHitCPU voxelTraceCPU(const VoxelWorldData &world, vec3 origin, vec3 dir,
+                          float tMin, float tMax, float coneSpread, bool visibilityOnly = false);
+
+vec3 voxelFaceNormalCPU(uint32_t face) noexcept;
+
+// GPU-resident voxel world buffers.
+struct VoxelWorldGPU {
+    VoxelWorldData cpu;
+    Buffer directoryBuf;
+    Buffer brickBuf;
+    Buffer matDataBuf;
+    Buffer paletteBuf;
+    Buffer openpbrBuf;
+    Buffer uniformBuf[VERA_IN_FLIGHT];
+    uint64_t vramBytes = 0;
+
+    void init(Context &ctx, VoxelWorldData &&data);
+    void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane);
+};
+
+} // namespace vera
