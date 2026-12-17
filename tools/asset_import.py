@@ -663,7 +663,7 @@ class Gltf:
             nodes[i].pop('matrix', None)
             nodes[i].update(updates)
 
-    def clips_for_nodes(self, node_set):
+    def clips_for_nodes(self, node_set, mesh_node):
         clips = []
         for anim in self.doc.get('animations',[]):
             samplers, channels, sampler_map = [], [], {}
@@ -674,6 +674,11 @@ class Gltf:
                 if node_index not in node_set:
                     continue
                 check(key in ('translation','rotation','scale','weights'), f'Unsupported animation target {key}')
+                # A weights channel drives the morph weights of its target node.
+                # Ancestors/joints included for skeleton playback may carry their
+                # own meshes and weights channels, which belong to other actors.
+                if key == 'weights' and node_index != mesh_node:
+                    continue
                 s = anim['samplers'][channel['sampler']]
                 times = self.accessor(s['input']).ravel().astype('<f4')
                 data = self.accessor(s['output'])
@@ -686,8 +691,9 @@ class Gltf:
                     target_count = max((len(p.get('targets',[])) for p in mesh['primitives']), default=0)
                     check(target_count > 0, 'Weights animation target mesh has no morph targets')
                     width = target_count
+                    check(data.shape[1] == 1, 'Invalid weights animation output')
                     expected = len(times) * width * (3 if kind=='CUBICSPLINE' else 1)
-                    check(data.size == expected, 'Invalid animation output count')
+                    check(data.size == expected, 'Invalid weights animation output count')
                     values = data.reshape(-1, target_count)
                 else:
                     width = 4 if key == 'rotation' else 3
@@ -980,7 +986,7 @@ class Gltf:
             materials=materials, texels=texels, joints=joints, weights=weights, targets=targets,
             default_weights=dw.astype('<f4'), nodes=actor_nodes,
             joint_nodes=[node_map[g] for g in joints_gltf], inverse_bind=ibm,
-            mesh_node=node_map[node_index], clips=self.clips_for_nodes(needed),
+            mesh_node=node_map[node_index], clips=self.clips_for_nodes(needed, node_index),
             gltf_joint_nodes=joints_gltf)
         rest = actor.global_matrices(actor.rest_trs())
         actor.bind_center, actor.bind_radius = actor.bounds_for(rest, actor.default_weights)

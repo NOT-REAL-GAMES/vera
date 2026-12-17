@@ -388,6 +388,125 @@ class ImportTests(unittest.TestCase):
         np.testing.assert_allclose(a.sample_clip(1, .5)[0][0][:3, 3], [0, 0, 0], atol=1e-6)
         np.testing.assert_allclose(a.sample_clip(1, 1.0)[0][0][:3, 3], [0, 5, 0], atol=1e-6)
 
+    def test_gltf_morph_weights_interpolation(self):
+        b, doc = self.morph_scene()
+        t = b.accessor([0., 1.], 5126, 'SCALAR')
+        step_out = b.accessor([0., 0., 1., .75], 5126, 'SCALAR')
+        doc['animations'] = [{'name': 'step_weights',
+                              'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'weights'}}],
+                              'samplers': [{'input': t, 'output': step_out, 'interpolation': 'STEP'}]}]
+        a = import_scene(b.write(self.d / 'step_weights.gltf', doc))[1][0]
+        self.assertEqual(a.clips[0].samplers[0].width, 2)
+        np.testing.assert_allclose(a.sample_clip(0, .5)[1], [0, 0])
+        np.testing.assert_allclose(a.sample_clip(0, 1.0)[1], [1, .75])
+
+        # CUBICSPLINE weights: each key stores in-tangent, value, out-tangent
+        # for every target, flattened as scalar accessor elements.
+        b, doc = self.morph_scene()
+        t = b.accessor([0., 1.], 5126, 'SCALAR')
+        cubic = [0, 0, 0, 0, 2, 0, 0, 4, 1, 2, 0, 0]
+        cubic_out = b.accessor(cubic, 5126, 'SCALAR')
+        doc['animations'] = [{'name': 'cubic_weights',
+                              'channels': [{'sampler': 0, 'target': {'node': 0, 'path': 'weights'}}],
+                              'samplers': [{'input': t, 'output': cubic_out,
+                                            'interpolation': 'CUBICSPLINE'}]}]
+        a = import_scene(b.write(self.d / 'cubic_weights.gltf', doc))[1][0]
+        g, w = a.sample_clip(0, .25)
+        np.testing.assert_allclose(w, [.4375, .125], atol=1e-6)
+        pos, _ = a.deform(g, w)
+        np.testing.assert_allclose(pos[0], [10.875, 0, 0], atol=1e-5)
+        np.testing.assert_allclose(pos[1], [12, .875, .5], atol=1e-5)
+
+        # Weights animation must use a SCALAR accessor; a VEC2 carrying the
+        # same total element count is rejected.
+        doc['animations'][0]['samplers'][0]['interpolation'] = 'LINEAR'
+        doc['animations'][0]['samplers'][0]['output'] = b.accessor([[0, 0], [1, 1]], 5126, 'VEC2')
+        with self.assertRaisesRegex(ValueError, 'Invalid weights animation output'):
+            import_scene(b.write(self.d / 'bad_weights_shape.gltf', doc))
+
+        # Weights channels must target a node carrying a morphing mesh.
+        b, doc = self.morph_scene()
+        t = b.accessor([0., 1.], 5126, 'SCALAR')
+        out = b.accessor([0., 1.], 5126, 'SCALAR')
+        doc['nodes'].append({'name': 'empty'})
+        doc['scenes'][0]['nodes'].append(1)
+        doc['animations'] = [{'name': 'bad_weights_node',
+                              'channels': [{'sampler': 0, 'target': {'node': 1, 'path': 'weights'}}],
+                              'samplers': [{'input': t, 'output': out, 'interpolation': 'LINEAR'}]}]
+        with self.assertRaisesRegex(ValueError, 'Weights animation target has no mesh'):
+            import_scene(b.write(self.d / 'weights_no_mesh.gltf', doc))
+
+    def test_gltf_skinned_morph_actor(self):
+        b, doc = self.skinned_scene()
+        prim = doc['meshes'][0]['primitives'][0]
+        prim['targets'] = [
+            {'POSITION': b.accessor([[0,0,0],[0,0,0],[0,1,0],[0,1,0]], 5126, 'VEC3'),
+             'NORMAL': b.accessor([[0,0,0],[0,0,0],[1,0,0],[1,0,0]], 5126, 'VEC3')},
+            {'POSITION': b.accessor([[0,0,0],[0,0,0],[0,0,1],[0,0,1]], 5126, 'VEC3')},
+        ]
+        doc['meshes'][0]['weights'] = [.5, .5]
+        # A skinned mesh ignores its own node transform; animation drives the
+        # node's weights. Combine both in one clip.
+        doc['nodes'][2]['translation'] = [10, 0, 0]
+        wtimes = b.accessor([0., 1.], 5126, 'SCALAR')
+        wout = b.accessor([0., 0., 1., 1.], 5126, 'SCALAR')
+        doc['animations'][0]['samplers'].append(
+            {'input': wtimes, 'output': wout, 'interpolation': 'LINEAR'})
+        doc['animations'][0]['channels'].append(
+            {'sampler': 1, 'target': {'node': 2, 'path': 'weights'}})
+        path = b.write(self.d / 'skinned_morph.gltf', doc)
+        a = import_scene(path)[1][0]
+        self.assertEqual(len(a.targets), 2)
+        np.testing.assert_allclose(a.default_weights, [.5, .5])
+        self.assertEqual([c.path for c in a.clips[0].channels], ['rotation', 'weights'])
+
+        rest, w = a.sample_clip(-1, 0)
+        np.testing.assert_allclose(w, [.5, .5])
+        pos, nrm = a.deform(rest, w)
+        np.testing.assert_allclose(pos[2:], [[1, .5, .5], [1.5, .5, .5]], atol=1e-5)
+        np.testing.assert_allclose(nrm[2:], [[.4472136, 0, .8944272]] * 2, atol=1e-5)
+
+        bent, w = a.sample_clip(0, 1.0)
+        np.testing.assert_allclose(w, [1, 1])
+        pos, nrm = a.deform(bent, w)
+        # Vertex 2 is at (1,0,0) and does not move around the x=1 joint origin;
+        # vertex 3 at x=1.5 lands at y=0.5 after the 90 degree bend.
+        np.testing.assert_allclose(pos[2], [0, 0, 1], atol=1e-5)
+        np.testing.assert_allclose(pos[3], [0, .5, 1], atol=1e-5)
+        np.testing.assert_allclose(nrm[2:], [[0, .70710678, .70710678]] * 2, atol=1e-5)
+
+        baked, baked_actors = import_scene(path, 1.0, True)
+        self.assertEqual(baked_actors, [])
+        verts, _, _ = self.read_tile(baked, 2)
+        np.testing.assert_allclose(verts[2:4, :3], [[0, 0, 1], [0, .5, 1]], atol=1e-5)
+
+    def test_gltf_weights_channel_scoped_to_mesh_node(self):
+        # A joint/ancestor node may carry its own morphing mesh. Its weights
+        # channel must stay on that actor, not leak into the skinned child's clip.
+        b, doc = self.skinned_scene()
+        pos = np.array([[0,0,0],[1,0,0],[0,1,0]], dtype='<f4')
+        nrm = np.tile([0,0,1], (3,1)).astype('<f4')
+        uv = np.zeros((3,2), dtype='<f4')
+        doc['meshes'].append({'weights': [0.], 'primitives': [{
+            'attributes': {'POSITION': b.accessor(pos, 5126, 'VEC3'),
+                           'NORMAL': b.accessor(nrm, 5126, 'VEC3'),
+                           'TEXCOORD_0': b.accessor(uv, 5126, 'VEC2')},
+            'indices': b.accessor([0,1,2], 5123, 'SCALAR'), 'material': 0,
+            'targets': [{'POSITION': b.accessor([[0,0,0],[0,0,0],[0,0,1]], 5126, 'VEC3')}]}]})
+        doc['nodes'][1]['mesh'] = 1
+        t = b.accessor([0., 1.], 5126, 'SCALAR')
+        out = b.accessor([0., 1.], 5126, 'SCALAR')
+        doc['animations'][0]['samplers'].append(
+            {'input': t, 'output': out, 'interpolation': 'LINEAR'})
+        doc['animations'][0]['channels'].append(
+            {'sampler': 1, 'target': {'node': 1, 'path': 'weights'}})
+        actors = import_scene(b.write(self.d / 'joint_morph.gltf', doc))[1]
+        by_name = {a.name: a for a in actors}
+        self.assertEqual(set(by_name), {'joint', 'mesh'})
+        self.assertEqual([c.path for c in by_name['mesh'].clips[0].channels], ['rotation'])
+        self.assertEqual([c.path for c in by_name['joint'].clips[0].channels],
+                         ['rotation', 'weights'])
+
     def test_gltf_actor_limits(self):
         b, doc = self.skinned_scene()
         del doc['meshes'][0]['primitives'][0]['attributes']['JOINTS_0']
