@@ -19,12 +19,17 @@
 #ifndef VERA_NIGHT_MOON_RAY
 #define VERA_NIGHT_MOON_RAY 0     // 1 traces moon visibility instead of using the shadow map
 #endif
+// resolve adds both slots, so the two reservoirs store half weights. A third
+// record accumulates the site's shadowed lamp irradiance over frames.
 #define VERA_NIGHT_COMPUTE 0
 #define VERA_SER_MODE 0
 #define VERA_DI_PASS 0
 #define VERA_RAYGEN 0
 #include "direct_lights.slang"
 uint2 lampRecord(uint2 site) { return site+uint2(0,2u*scene.reuse.y); }
+// A third record per site keeps the shadowed lamp irradiance at the site,
+// accumulated over frames (RGB, then the fresh frame's RGB).
+uint2 lampHistoryRecord(uint2 site) { return site+uint2(0,4u*scene.reuse.y); }
 float3 nightTint() { return float3(.45,.69,1.0); }
 #if VERA_TRACE_FIELD
 // Choose the lamp for one slot without testing it. The packed word and the
@@ -121,6 +126,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         field[start+cell] = 0;
 #if VERA_POINT_LIGHTS
         field[lampRecord(start+cell)] = 0;
+        field[lampHistoryRecord(start+cell)] = 0;
 #endif
         return;
     }
@@ -175,6 +181,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float3 diffuseBase = ambient*gain(camera.extras.w)*visibility;
     float3 reflectionBase = lerp(.42*sky(r),diffuseBase,s.specular_roughness);
     float support = 0;
+#if VERA_POINT_LIGHTS
+    float3 lampHistory = 0;
+#endif
     // Reproject the fresh ray origin into the preceding sparse lattice.
     // Keep the shadow test current. Limit history for view-dependent lobes.
     if (scene.reuse.x!=0) {
@@ -199,6 +208,10 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                 float2 pair = unpackPair(data.y);
                 light += float3(unpackPair(data.x),pair.x)*weight;
                 gloss += float3(pair.y,unpackPair(data.z))*weight;
+#if VERA_POINT_LIGHTS
+                uint4 lit = field[lampHistoryRecord(prior)];
+                lampHistory += float3(unpackPair(lit.x),unpackPair(lit.y).x)*weight;
+#endif
                 total += weight;
             }
             // Low coverage reduces trust instead of amplifying one weak tap.
@@ -207,6 +220,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             diffuseBase = lerp(diffuseBase,light*norm,support);
             reflectionBase = lerp(reflectionBase,gloss*norm,support);
 #if VERA_POINT_LIGHTS
+            lampHistory *= norm;
             // The nearest earlier site offers its lamps to the new reservoirs.
             if (lampList.y>0) {
                 uint2 prior = uint2(clamp(int2(floor(q+.5)),0,int2(scene.sparseExtents.zw)-1));
@@ -252,6 +266,29 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         if (k==0) lampOut.xy = slot; else lampOut.zw = slot;
     }
     field[lampRecord(start+cell)] = lampOut;
+    uint4 lamps = uint4(
+        traceLamp(a.world,origin,n,lampList,0,lampSeed,priorLamps.xy,reuseLamps),
+        traceLamp(a.world,origin,n,lampList,1,lampSeed^0x5bd1e995u,priorLamps.zw,reuseLamps));
+    field[lampRecord(start+cell)] = lamps;
+    // Lamp selection and visibility vary from frame to frame. Accumulate
+    // the site's lamp irradiance like its indirect light, reprojected with
+    // the same depth and normal weights. The resolve keeps each pixel's own
+    // falloff and BRDF and takes the level from this history. Without it,
+    // camera motion cuts KRU history short and the interpolated sites show
+    // as grid-sized blotches that KRU's 3x3 clamp cannot reject.
+    float3 fresh = 0;
+    [unroll] for (int k=0;k<2;k++) {
+        float W = asfloat(k==0 ? lamps.y : lamps.w);
+        if (W>0) {
+            float target;
+            Light lamp = evaluateLamp(a.world,n,(k==0 ? lamps.x : lamps.z)&65535u,target);
+            if (target>0) fresh += lamp.radiance*(W*saturate(dot(n,lamp.direction)));
+        }
+    }
+    fresh = min(fresh,65504);
+    float3 accumulated = lerp(fresh,lampHistory,.85*support);
+    field[lampHistoryRecord(start+cell)] = uint4(packPair(accumulated.rg),packPair(float2(accumulated.b,fresh.r)),
+                                                 packPair(fresh.gb),0);
 #endif
 }
 #else
@@ -310,7 +347,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     float weight = 0, sun = 0, enclosure = 0;
     float3 irradiance = 0, specular = 0;
 #if VERA_POINT_LIGHTS
-    float3 local = 0, loose = 0;
+    float3 local = 0, loose = 0, lampLevel = 0, lampFresh = 0;
 #endif
     [unroll] for (int i=0;i<4;i++) {
         int2 offset = int2(i&1,i>>1);
@@ -346,6 +383,10 @@ void csFull(uint3 id : SV_DispatchThreadID) {
                 }
             }
         }
+        uint4 level = field[lampHistoryRecord(site)];
+        float2 mixed = unpackPair(level.y);
+        lampLevel += float3(unpackPair(level.x),mixed.x)*w;
+        lampFresh += float3(mixed.y,unpackPair(level.z))*w;
 #endif
     }
     float shadow = 0;
@@ -383,6 +424,13 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     // A thin or grazing surface can miss every matching site. Borrow the
     // neighbors' lamps there, still shaded with this pixel's own normal.
     local = lerp(loose,local/max(.001,weight),saturate(4*weight));
+    // Scale this frame's per-pixel lamp shading to the sites' accumulated
+    // irradiance. Where every fresh lamp was blocked, light the remainder
+    // as diffuse irradiance.
+    float3 ratio = min(4,lampLevel/max(lampFresh,1e-5));
+    float3 missing = max(0,lampLevel-lampFresh*ratio)/max(.001,weight);
+    float trust = saturate(4*weight);
+    local = lerp(local,local*ratio,trust);
     result += local;
     noise = min(1,noise+.3*kruLuma(local)/(.01+kruLuma(result)));
 #endif
