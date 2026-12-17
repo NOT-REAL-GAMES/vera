@@ -7,14 +7,14 @@
 // Night keeps two lamp slots per ray site in a second 16-byte record. Each
 // holds a light ID, proposal count and age, then its visible weight. The
 // resolve adds both slots, so the two reservoirs store half weights.
-// A site shadow-tests one slot per frame and carries the other from the
-// reprojected site, so lamps cost one ray per site in steady state.
-// Cost switches, measured on the Raphael iGPU. See results/night/sparse.
+// A site can instead shadow-test one slot per frame and carry the other
+// from the reprojected site (VERA_NIGHT_LAMP_RAYS 1).
+// Cost switches, measured on the Raphael iGPU. The moon ray was the costly one.
 #ifndef VERA_NIGHT_BOUNCE_EVERY
 #define VERA_NIGHT_BOUNCE_EVERY 1 // test the bounce connection at every Nth diffuse hit
 #endif
 #ifndef VERA_NIGHT_LAMP_RAYS
-#define VERA_NIGHT_LAMP_RAYS 1    // 2 tests both lamp slots every frame
+#define VERA_NIGHT_LAMP_RAYS 2    // 1 tests one lamp slot per frame and carries the other
 #endif
 #ifndef VERA_NIGHT_MOON_RAY
 #define VERA_NIGHT_MOON_RAY 0     // 1 traces moon visibility instead of using the shadow map
