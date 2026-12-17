@@ -104,7 +104,7 @@ int main() {
                "--restir-di", "--eye",    "-12",  "3.7",          "5",          "--target",
                "-2.2",        "3.5",      "-1.3", "--restir-fast"});
     for (const auto &night : {parse({"vera-viewer", "--scene", scene, "--rt", "--night"}),
-                              parse({"vera-viewer", "--night", "--scene", scene})}) {
+                              parse({"vera-viewer", "--night", "--scene", scene, "--no-sparse-rt"})}) {
         const auto &cfg = night.config;
         check(cfg.flags == (full.config.flags | VERA_DENOISE_RT) && night.reuseDirect,
               "night pipeline differs from launcher");
@@ -132,12 +132,12 @@ int main() {
               !other.config.jitter && !(other.config.flags & VERA_DENOISE_RT) &&
               std::filesystem::path(other.lights) == "another/night.lights",
           "night applied the Bistro camera to another pack or ignored --preset off");
-    const auto scaled = parse({"vera-viewer", "--scene", scene, "--scale", "75", "--night"});
+    const auto scaled = parse({"vera-viewer", "--scene", scene, "--scale", "75", "--night", "--no-sparse-rt"});
     check(scaled.config.scale_percent == 75 && scaled.config.temporal == 2 && scaled.config.jitter,
           "night forced native filtering on a scaled launch");
     for (auto [name, scale] :
          {std::pair{"quality", 75u}, {"balanced", 50u}, {"performance", 33u}, {"native", 100u}}) {
-        const auto mode = parse({"viewer", "--night", "--preset", name, "--scene", scene});
+        const auto mode = parse({"viewer", "--night", "--preset", name, "--scene", scene, "--no-sparse-rt"});
         check(mode.config.scale_percent == scale && mode.config.jitter, "wrong KRU scale or sampling");
         check(mode.config.flags & VERA_DENOISE_RT, "expected night denoising with KRU");
         for (auto customScale :
@@ -218,7 +218,8 @@ int main() {
     // Night on the sparse grid: the light list without the full-rate reservoirs,
     // the denoiser or the ultrawide default, and with the adaptive budget.
     for (const auto &dusk : {parse({"viewer", "--scene", scene, "--sparse-rt", "2x4", "--night"}),
-                             parse({"viewer", "--night", "--scene", scene, "--sparse-rt"})}) {
+                             parse({"viewer", "--night", "--scene", scene, "--sparse-rt"}),
+                             parse({"viewer", "--night", "--scene", scene})}) {
         const auto &cfg = dusk.config;
         check(cfg.flags == (baseline.config.flags | VERA_POINT_LIGHTS) && !dusk.reuseDirect &&
                   cfg.width == 1280 && cfg.height == 800 && cfg.temporal == 1 && cfg.jitter,
@@ -250,7 +251,13 @@ int main() {
         reject({"viewer", "--scene", scene, option, "--sparse-rt"});
     reject({"vera-viewer", "--night"});
     reject({"vera-viewer", "--scene", scene, "--night", "--rt", "0"});
-    reject({"vera-viewer", "--scene", scene, "--budget", "8", "--night"});
+    // Night is sparse by default, so a budget is valid until full rate is requested.
+    check(parse({"vera-viewer", "--scene", scene, "--budget", "8", "--night"}).frame.budget_ms == 8,
+          "sparse night should accept a budget");
+    check((parse({"viewer", "--scene", scene, "--lights", "other.lights"}).config.flags &
+           (VERA_SPARSE_RT | VERA_POINT_LIGHTS)) == (VERA_SPARSE_RT | VERA_POINT_LIGHTS),
+          "a light list should use the sparse default");
+    reject({"vera-viewer", "--scene", scene, "--budget", "8", "--night", "--no-sparse-rt"});
     reject({"vera-viewer", "--scene", scene, "--forward", "--night"});
     reject({"vera-viewer", "--scene", scene, "--night", "--restir-gi"});
     reject({"vera-viewer", "--scene", scene, "--night", "--eye", "1", "2", "3"});
