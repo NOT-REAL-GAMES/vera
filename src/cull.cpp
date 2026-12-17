@@ -55,7 +55,9 @@ std::vector<Bounds> clusterBounds(std::span<const assets::Vertex> vertices, std:
             require(indices[first] < vertices.size(), "Cluster references a missing vertex");
             const auto material = vertices[indices[first]].material;
             require(material < materials.size(), "Cluster references a missing material");
-            if (materials[material].values[assets::Material::alpha_cutoff] != 0)
+            // A material proven solid needs no finer ordering, whatever its cutoff.
+            const bool solid = material < solidMaterials.size() && solidMaterials[material];
+            if (materials[material].values[assets::Material::alpha_cutoff] != 0 && !solid)
                 step = 32 * 3;
         }
         const auto count = std::min(step, uint32_t(indices.size() - first));
@@ -187,7 +189,7 @@ Culler::Culler(VkPhysicalDevice physical, VkDevice device, std::span<const uint3
     vkGetPhysicalDeviceProperties(physical, &props);
     const auto &limits = props.limits;
     p.maxDraws = limits.maxDrawIndirectCount;
-    p.ordered = useIndirectCount && primitiveBase && !materials.empty();
+    p.ordered = useIndirectCount && !materials.empty();
     p.split = !solidMaterials.empty();
     auto boxes = clusterBounds(vertices, indices, p.ordered ? materials : std::span<const assets::Material>{},
                                solidMaterials, p.solid);
@@ -315,6 +317,7 @@ Culler::~Culler() = default;
 uint32_t Culler::clusters() const noexcept { return impl_->count; }
 VkDeviceSize Culler::allocatedBytes() const noexcept { return impl_->total; }
 bool Culler::compact() const noexcept { return impl_->compact; }
+bool Culler::nearFirst() const noexcept { return impl_->ordered; }
 bool Culler::split() const noexcept { return impl_->split; }
 uint32_t Culler::solidClusters() const noexcept { return impl_->split ? impl_->solid : 0; }
 bool Culler::hierarchical() const noexcept { return impl_->pyramid != nullptr; }

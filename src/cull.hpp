@@ -18,7 +18,8 @@ class Culler {
     // With primitiveBase, firstInstance encodes firstIndex / 3 so fragments
     // can recover a scene-global triangle ID. Requires drawIndirectFirstInstance.
     // Passing materials requests smaller cutout groups and near-first ordering
-    // for compact visibility draws. Source triangle indices stay unchanged.
+    // for compact draws, with or without primitiveBase. Source triangle
+    // indices stay unchanged.
     // solidMaterials holds one flag per material that is nonzero when no
     // fragment of it can be rejected. Clusters using only such materials then
     // form the solid part and all others the masked part, so a caller can
@@ -49,6 +50,8 @@ class Culler {
     [[nodiscard]] uint32_t clusters() const noexcept;
     [[nodiscard]] VkDeviceSize allocatedBytes() const noexcept;
     [[nodiscard]] bool compact() const noexcept;
+    // True when compact draws are ranked near to far.
+    [[nodiscard]] bool nearFirst() const noexcept;
 
     // Optional untimed readback. Target needs TRANSFER_DST and 4 + 20*clusters()
     // bytes. Compact mode writes a count followed by that many indirect commands.
