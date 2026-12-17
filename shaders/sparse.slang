@@ -6,6 +6,19 @@
 #if VERA_POINT_LIGHTS
 // Night keeps two lamp slots per ray site in a second 16-byte record. Each
 // holds a light ID, proposal count and age, then its visible weight. The
+// resolve adds both slots, so the two reservoirs store half weights.
+// A site can instead shadow-test one slot per frame and carry the other
+// from the reprojected site (VERA_NIGHT_LAMP_RAYS 1).
+// Cost switches, measured on the Raphael iGPU. The moon ray was the costly one.
+#ifndef VERA_NIGHT_BOUNCE_EVERY
+#define VERA_NIGHT_BOUNCE_EVERY 1 // test the bounce connection at every Nth diffuse hit
+#endif
+#ifndef VERA_NIGHT_LAMP_RAYS
+#define VERA_NIGHT_LAMP_RAYS 2    // 1 tests one lamp slot per frame and carries the other
+#endif
+#ifndef VERA_NIGHT_MOON_RAY
+#define VERA_NIGHT_MOON_RAY 0     // 1 traces moon visibility instead of using the shadow map
+#endif
 // resolve adds both slots, so the two reservoirs store half weights. A third
 // record accumulates the site's shadowed lamp irradiance over frames.
 #define VERA_NIGHT_COMPUTE 0
@@ -19,14 +32,21 @@ uint2 lampRecord(uint2 site) { return site+uint2(0,2u*scene.reuse.y); }
 uint2 lampHistoryRecord(uint2 site) { return site+uint2(0,4u*scene.reuse.y); }
 float3 nightTint() { return float3(.45,.69,1.0); }
 #if VERA_TRACE_FIELD
-uint2 traceLamp(float3 p,float3 origin,float3 n,uint2 list,uint slot,uint rng,uint2 prior,bool reuse) {
-    // One or two lamps need no selection: test each one every frame.
+// Choose the lamp for one slot without testing it. The packed word and the
+// unshadowed weight are returned for the caller's single shadow query.
+Light chooseLamp(float3 p,float3 n,uint2 list,uint slot,uint rng,uint2 prior,bool reuse,
+                 out uint packed,out float weight) {
+    Light none = {float3(0,1,0),1.0,float3(0),0};
+    packed = 0;
+    weight = 0;
+    // One or two lamps need no selection. Age 1 marks a tested lamp.
     if (list.y<=2) {
-        if (slot>=list.y) return 0;
+        if (slot>=list.y) return none;
         float target;
         Light lamp = evaluateLamp(p,n,lampAt(list,slot),target);
-        bool lit = target>0 && lampVisible(p,origin,lamp);
-        return uint2(lamp.slot,asuint(lit ? 1.0 : 0.0));
+        packed = lamp.slot | (1u<<24);
+        weight = target>0 ? 1.0 : 0.0;
+        return lamp;
     }
     // Propose four lamps from the receiver's world cell. A short list is
     // enumerated, each lamp standing for one stratum of a uniform PDF.
@@ -56,9 +76,16 @@ uint2 traceLamp(float3 p,float3 origin,float3 n,uint2 list,uint slot,uint rng,ui
         addLamp(r,lamp,target,2*asfloat(prior.y),count,age+1,rng+33);
     }
     // A blocked winner keeps its proposal count with zero weight.
-    float W = r.selected>0 ? r.sum/(r.selected*float(r.count)) : 0;
-    if (W>0 && !lampVisible(p,origin,finishLamp(r.lamp))) W = 0;
-    return uint2(r.lamp.slot | (min(r.count,255u)<<16) | (min(r.age,255u)<<24),asuint(.5*W));
+    packed = r.lamp.slot | (min(r.count,255u)<<16) | (min(r.age,255u)<<24);
+    weight = r.selected>0 ? .5*r.sum/(r.selected*float(r.count)) : 0;
+    return finishLamp(r.lamp);
+}
+// An untested slot may keep the earlier site's result for a few frames.
+bool carriesLamp(uint2 list,uint slot,uint2 prior) {
+    uint count = (prior.x>>16)&255u, age = prior.x>>24;
+    if (list.y<=2)
+        return slot<list.y && count==0 && age>=1 && age<4 && (prior.x&65535u)==lampAt(list,slot);
+    return count!=0 && age<12;
 }
 #endif
 #else
@@ -114,9 +141,14 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float3 r = reflect(-v,n);
     float3 reflDir = safeNormal(lerp(r,packetCosine(n,t,base,pixel,stratum,1),sq(s.specular_roughness)),r);
     float3 giDir = packetCosine(n,t,base,pixel,stratum,3);
+#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
+    // Faint moonlight takes its visibility from the shadow map in the resolve.
+    bool blocked = false;
+#else
     bool blocked = true;
     if (dot(n,sunDirection())>0)
         blocked = occludedGI(origin,sunDirection(),500);
+#endif
     Hit refl = traceScene(origin,reflDir,250,false,seed);
     Hit gi = traceScene(origin,giDir,250,false,seed);
     float3 specular = shadeRay(origin,reflDir,refl);
@@ -125,10 +157,13 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     // Connect a finite diffuse hit to one lamp, as the full-rate kernel does.
     float3 hitNormal, hitDiffuse;
     float3 irradiance = shadeRay(origin,giDir,gi,hitNormal,hitDiffuse);
-    if (gi.distance>=0 && any(hitDiffuse>0)) {
+    // Optionally test the connection at every Nth hit. The history clamp then loses some light.
+    const uint every = VERA_NIGHT_BOUNCE_EVERY;
+    if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
         float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
         if (dot(geometric,giDir)>0) geometric = -geometric;
-        irradiance += hitDiffuse*bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
+        irradiance += float(every)*hitDiffuse*
+                      bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
     }
     irradiance *= ao;
     uint2 lampList = lightCell(a.world);
@@ -187,7 +222,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_POINT_LIGHTS
             lampHistory *= norm;
             // The nearest earlier site offers its lamps to the new reservoirs.
-            if (lampList.y>2) {
+            if (lampList.y>0) {
                 uint2 prior = uint2(clamp(int2(floor(q+.5)),0,int2(scene.sparseExtents.zw)-1));
                 prior.y += scene.reuse.y-start.y;
                 uint4 surface = field[prior];
@@ -213,6 +248,24 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
                         (packPair(float2(blocked ? -z : z,0)) & 65535u) | (packDI(n,0)<<16));
 #if VERA_POINT_LIGHTS
     uint lampSeed = hash32(seed ^ (camera.controls.y*0x9e3779b9u) ^ 0x92a25fd9u);
+    // Alternate the tested slot in a checkerboard that flips every frame.
+    uint tested = (camera.controls.y+cell.x+cell.y)&1u;
+    uint4 lampOut = 0;
+    [loop] for (uint k=0;k<2;++k) {
+        uint2 prior = k==0 ? priorLamps.xy : priorLamps.zw;
+        uint2 slot;
+        if (VERA_NIGHT_LAMP_RAYS<2 && k!=tested && reuseLamps && carriesLamp(lampList,k,prior)) {
+            slot = uint2(prior.x+(1u<<24),prior.y);
+        } else {
+            float weight;
+            Light lamp = chooseLamp(a.world,n,lampList,k,lampSeed^(k*0x5bd1e995u),prior,reuseLamps,
+                                    slot.x,weight);
+            if (weight>0 && !lampVisible(a.world,origin,lamp)) weight = 0;
+            slot.y = asuint(weight);
+        }
+        if (k==0) lampOut.xy = slot; else lampOut.zw = slot;
+    }
+    field[lampRecord(start+cell)] = lampOut;
     uint4 lamps = uint4(
         traceLamp(a.world,origin,n,lampList,0,lampSeed,priorLamps.xy,reuseLamps),
         traceLamp(a.world,origin,n,lampList,1,lampSeed^0x5bd1e995u,priorLamps.zw,reuseLamps));
@@ -342,9 +395,13 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         // A quarter of a cell's support is sufficient for direct visibility.
         // Preserve thin blockers in the map. Trust a consistent ray shadow
         // when the map misses a caster or lies outside its coverage.
+#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
+        shadow = mapSun;
+#else
         float raySun = (sun+mapSun*max(0,.25-weight))/max(.25,weight);
         float disagreement = 4*raySun*(1-raySun);
         shadow = lerp(raySun,mapSun,mapSun<raySun ? 1 : .95*disagreement);
+#endif
     }
     // Below half coverage, fill only the missing indirect light. The
     // rasterized normal picks a ground/sky gradient, nearby occluders
