@@ -196,7 +196,8 @@ struct VoxelWorldGPU {
     // Returns true if any GPU copies were recorded.
     bool updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, vec3 eye, bool cameraCut);
     void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
-                        bool prepassEnabled = false, bool horizonEnabled = true);
+                        bool prepassEnabled = false, bool horizonEnabled = true,
+                        uint32_t lodFadeFlags = 1u);
     VoxelStreamStats streamStats() const;
 };
 

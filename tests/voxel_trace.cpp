@@ -324,6 +324,7 @@ void runPrepassParityCheck() {
         {"grazing_trees_640x360", 640, 360, true, {-18.f, 7.5f, -22.f}, {4.f, 6.0f, 8.f}},
         {"high_outside_L0_640x360", 640, 360, true, {0.f, 44.f, -52.f}, {0.f, 2.f, 0.f}},
         {"non_mult4_422x264", 422, 264, false, {0, 0, 0}, {0, 0, 0}},
+        {"l4_horizon_boundary_640x360", 640, 360, true, {350.f, 95.f, 0.f}, {1200.f, 50.f, 0.f}},
     };
 
     auto renderOnce = [](uint32_t w, uint32_t h, bool manual, const float eye[3], const float target[3],
@@ -758,6 +759,81 @@ void runRecenterCheck() {
         throw std::runtime_error("Expected distant horizon hits beyond recentered L4 at farEye(800,120,-600)");
 }
 
+void runLodFadeCheck() {
+    auto renderOnce = [](bool disableFade, std::vector<uint32_t> &pixels, std::vector<float> &depth) {
+        if (disableFade)
+            setenv("VERA_VOXEL_NO_LOD_FADE", "1", 1);
+        else
+            unsetenv("VERA_VOXEL_NO_LOD_FADE");
+
+        VeraConfig cfg = vera_default_config();
+        cfg.width = 640;
+        cfg.height = 360;
+        cfg.scene = "voxels:1337";
+        cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+        Vera *v = vera_create(&cfg);
+        if (!v)
+            throw std::runtime_error(std::string("vera_create lod-fade failed: ") + vera_error());
+
+        VeraFrame f = vera_default_frame();
+        f.work = VERA_WORLD;
+        f.effects = 0;
+        f.capture = 1;
+        f.camera_cut = 1;
+        f.manual_camera = 1;
+        f.eye[0] = 350.f; f.eye[1] = 95.f; f.eye[2] = 0.f;
+        f.target[0] = 1200.f; f.target[1] = 50.f; f.target[2] = 0.f;
+
+        VeraTicket ticket{};
+        if (!vera_render(v, &f, &ticket)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_render lod-fade failed: " + err);
+        }
+        VeraMetrics m{};
+        if (!vera_wait(v, ticket.value, &m)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_wait lod-fade failed: " + err);
+        }
+        const size_t count = size_t(cfg.width) * cfg.height;
+        pixels.resize(count);
+        depth.resize(count);
+        if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_read lod-fade failed: " + err);
+        }
+        uint32_t valErr = vera_validation_errors(v);
+        vera_destroy(v);
+        if (valErr != 0)
+            throw std::runtime_error("Vulkan validation errors in LOD fade check");
+    };
+
+    std::vector<uint32_t> pixOff, pixOn;
+    std::vector<float> depOff, depOn;
+    renderOnce(true, pixOff, depOff);
+    renderOnce(false, pixOn, depOn);
+    unsetenv("VERA_VOXEL_NO_LOD_FADE");
+
+    uint32_t nanDepth = 0, rgbChanged = 0, skyOff = 0, skyOn = 0;
+    for (size_t i = 0; i < depOn.size(); ++i) {
+        if (!std::isfinite(depOn[i])) ++nanDepth;
+        if (depOff[i] >= 0.9999995f) ++skyOff;
+        if (depOn[i] >= 0.9999995f) ++skyOn;
+        if (pixOff[i] != pixOn[i]) ++rgbChanged;
+    }
+    const int skyDelta = std::abs(int(skyOn) - int(skyOff));
+    std::printf("voxel-lod-fade: 640x360 changed=%u sky_off=%u sky_on=%u sky_delta=%d nanDepth=%u\n",
+                rgbChanged, skyOff, skyOn, skyDelta, nanDepth);
+    if (nanDepth != 0)
+        throw std::runtime_error("NaN depth in LOD fade render");
+    if (rgbChanged < 5000)
+        throw std::runtime_error("VERA_VOXEL_NO_LOD_FADE toggle did not affect LOD/horizon transition pixels");
+    if (skyDelta > 500)
+        throw std::runtime_error("Unexpected sky leak delta with LOD fade enabled");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -769,6 +845,7 @@ int main(int argc, char **argv) {
         runPrepassParityCheck();
         runHorizonCheck();
         runRecenterCheck();
+        runLodFadeCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());

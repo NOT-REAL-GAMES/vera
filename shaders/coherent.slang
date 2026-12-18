@@ -274,6 +274,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+0.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
     Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+#if VERA_VOXELS
+    voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
     n = s.geometry_normal;
     t = s.geometry_tangent;
     float3 origin = a.world+s.offsetNormal*0.003;
@@ -553,9 +556,18 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #endif
 #if VERA_KRU
     float3 result = diffuse*gi+reflection*f+lit;
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        result = voxelApplyHorizonHaze(a.world, result);
+#endif
     float giNoise = .8*kruLuma(diffuse*gi)/(.01+kruLuma(result));
 #else
-    targetColor[pixel] = float4(displayColor(diffuse*gi+reflection*f+lit),1);
+    float3 coherentOut = diffuse*gi+reflection*f+lit;
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        coherentOut = voxelApplyHorizonHaze(a.world, coherentOut);
+#endif
+    targetColor[pixel] = float4(displayColor(coherentOut),1);
 #endif
 #endif
 #if VERA_KRU

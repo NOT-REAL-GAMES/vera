@@ -2159,11 +2159,12 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
 }
 
 void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
-                                   bool prepassEnabled, bool horizonEnabled) {
+                                   bool prepassEnabled, bool horizonEnabled, uint32_t lodFadeFlags) {
     cpu.uniforms.pixelAngle = pixelAngle;
     cpu.uniforms.lodScale = lodScale;
     cpu.uniforms.farPlane = farPlane;
     cpu.uniforms.levels[0].pad = prepassEnabled ? 1u : 0u;
+    cpu.uniforms.levels[1].pad = lodFadeFlags;
     cpu.uniforms.horizonEnabled = (horizonEnabled && cpu.horizonBase.size() >= VOXEL_HORIZON_TEXELS) ? 1u : 0u;
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
 }

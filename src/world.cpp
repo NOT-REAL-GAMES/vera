@@ -697,6 +697,7 @@ struct World::Impl {
     bool voxelDummyReady = false;
     bool voxelPrepassEnabled = true;
     bool voxelHorizonEnabled = true;
+    bool voxelLodFadeEnabled = true;
     bool guideReady = false;
     bool reuseDirect = false;
     uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
@@ -2232,6 +2233,8 @@ struct World::Impl {
             voxelPrepassEnabled = !(noPre && noPre[0] && noPre[0] != '0');
             const char *noHor = std::getenv("VERA_VOXEL_NO_HORIZON");
             voxelHorizonEnabled = !(noHor && noHor[0] && noHor[0] != '0');
+            const char *noFade = std::getenv("VERA_VOXEL_NO_LOD_FADE");
+            voxelLodFadeEnabled = !(noFade && noFade[0] && noFade[0] != '0');
         }
         voxelSurface.init(ctx, input, VK_FORMAT_R32G32B32A32_UINT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -2510,7 +2513,8 @@ struct World::Impl {
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
         voxelWorld->updateStreaming(ctx, cmd, slot, pos, cut);
-        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled);
+        const uint32_t lodFadeFlags = voxelLodFadeEnabled ? (1u | (config.temporal ? 2u : 0u)) : 0u;
+        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled, lodFadeFlags);
 
         if (coherent) {
             VkDescriptorImageInfo ii17{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};

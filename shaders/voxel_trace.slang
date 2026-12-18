@@ -18,6 +18,11 @@ static const uint VOXEL_SOLID_BIT = 0x80000000u;
 static const uint VOXEL_HORIZON_RINGS = 6u;
 static const uint VOXEL_HORIZON_SIZE = 256u;
 static const uint VOXEL_HORIZON_MIPS = 6u;
+static const float VOXEL_LOD_CONE_BAND = 0.22;    // 22% inward dither band on cone/distance LOD promotion
+static const float VOXEL_BOX_SKIRT_XZ = 4.0;      // 4 bricks inward XZ dither skirt on L0..L3 boundaries
+static const float VOXEL_BOX_SKIRT_Y = 2.0;       // 2 bricks inward Y dither skirt on L0..L3 boundaries
+static const float VOXEL_L4_HORIZON_SKIRT = 48.0; // 48 m inward XZ dither skirt for L4 -> Ring 0 handoff
+static const float VOXEL_L4_SHADE_SKIRT = 56.0;   // 56 m inward XZ smooth normal/albedo blend skirt on L4
 
 struct VoxelBrick {
     uint occ[16];
@@ -151,9 +156,34 @@ bool voxelMacroOccupied(uint lod, int3 w) {
     return (word & (1u << (midx & 31u))) != 0u;
 }
 
+bool voxelLodFadeEnabled() {
+    return (voxelUniforms.levels[1].pad & 1u) != 0u;
+}
+
+bool voxelLodFadeTemporal() {
+    return (voxelUniforms.levels[1].pad & 2u) != 0u;
+}
+
+// High-frequency Interleaved Gradient Noise (IGN) in [0, 1).
+// Deterministic per pixel when temporalJitter == false; golden-ratio frame-jittered when true.
+float voxelIGN(float2 pixel, uint frame, bool temporalJitter) {
+    float2 p = pixel;
+    if (temporalJitter)
+        p += float(frame & 63u) * 5.588238;
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
 uint voxelDesiredLod(float t, float coneSpread) {
     if (coneSpread <= 0.0) return 0u;
     float target = t * coneSpread;
+    if (target <= VOXEL_BASE_SIZE) return 0u;
+    int l = int(floor(log2(target / VOXEL_BASE_SIZE)));
+    return uint(clamp(l, 0, int(voxelUniforms.numLevels) - 1));
+}
+
+uint voxelDesiredLodDithered(float t, float coneSpread, float coneFactor) {
+    if (coneSpread <= 0.0) return 0u;
+    float target = (t * coneSpread) / coneFactor;
     if (target <= VOXEL_BASE_SIZE) return 0u;
     int l = int(floor(log2(target / VOXEL_BASE_SIZE)));
     return uint(clamp(l, 0, int(voxelUniforms.numLevels) - 1));
@@ -164,6 +194,21 @@ uint voxelFindContainingLod(float3 p, uint minLod) {
         VoxelLevelInfo lv = voxelUniforms.levels[l];
         float3 bmin = float3(lv.originBrick) * lv.brickSize;
         float3 bmax = bmin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
+        if (all(p >= bmin) && all(p < bmax)) return l;
+    }
+    return voxelUniforms.numLevels;
+}
+
+uint voxelFindContainingLodDithered(float3 p, uint minLod, float uBox) {
+    for (uint l = minLod; l < voxelUniforms.numLevels; ++l) {
+        VoxelLevelInfo lv = voxelUniforms.levels[l];
+        float3 bmin = float3(lv.originBrick) * lv.brickSize;
+        float3 bmax = bmin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
+        if (l + 1u < voxelUniforms.numLevels && uBox > 0.0) {
+            float3 margin = float3(VOXEL_BOX_SKIRT_XZ, VOXEL_BOX_SKIRT_Y, VOXEL_BOX_SKIRT_XZ) * (uBox * lv.brickSize);
+            bmin += margin;
+            bmax -= margin;
+        }
         if (all(p >= bmin) && all(p < bmax)) return l;
     }
     return voxelUniforms.numLevels;
@@ -321,7 +366,8 @@ bool voxelTraceBrick(uint brickIndex, float3 brickOrigin, float voxelSize,
     return false;
 }
 
-VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float coneSpread, bool visibilityOnly, uint minLod = 0u) {
+VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float coneSpread, bool visibilityOnly,
+                    uint minLod = 0u, float lodDither = -1.0) {
     VoxelHit res;
     res.distance = -1.0;
     res.face = 0u;
@@ -344,8 +390,15 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     float tEnd = min(tMax, tOuter1);
     if (t >= tEnd) return res;
 
+    const bool useDither = lodDither >= 0.0;
+    const float uCone = useDither ? lodDither : 0.0;
+    const float uBox = useDither ? frac(lodDither + 0.38196601) : 0.0;
+    const float coneFactor = useDither ? (1.0 - VOXEL_LOD_CONE_BAND * uCone) : 1.0;
+
     uint face = (tOuter0 > tMin) ? outerFace : 0u;
-    uint lod = voxelFindContainingLod(origin + dir * (t + 1e-4), max(minLod, voxelDesiredLod(t, coneSpread)));
+    uint wantLod = useDither ? voxelDesiredLodDithered(t, coneSpread, coneFactor) : voxelDesiredLod(t, coneSpread);
+    uint lod = useDither ? voxelFindContainingLodDithered(origin + dir * (t + 1e-4), max(minLod, wantLod), uBox)
+                         : voxelFindContainingLod(origin + dir * (t + 1e-4), max(minLod, wantLod));
 
     for (int lodIter = 0; lodIter < 8 && lod < voxelUniforms.numLevels && t < tEnd; ++lodIter) {
         bool promoted = false;
@@ -353,7 +406,24 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
         float3 lvMin = float3(lv.originBrick) * lv.brickSize;
         float3 tDelta = voxelDeltaT(lv.brickSize, dir, invDir);
         float lodPromoteT = (coneSpread > 0.0 && lod + 1u < voxelUniforms.numLevels)
-                            ? (lv.voxelSize * 2.0 / coneSpread) : 1e30;
+                            ? (lv.voxelSize * 2.0 * coneFactor / coneSpread) : 1e30;
+        if (useDither && lod + 1u < voxelUniforms.numLevels) {
+            float3 lvMax = lvMin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
+            float3 margin = float3(VOXEL_BOX_SKIRT_XZ, VOXEL_BOX_SKIRT_Y, VOXEL_BOX_SKIRT_XZ) * (uBox * lv.brickSize);
+            float3 dMin = lvMin + margin;
+            float3 dMax = lvMax - margin;
+            float3 exitPlane = float3(dir.x >= 0.0 ? dMax.x : dMin.x,
+                                      dir.y >= 0.0 ? dMax.y : dMin.y,
+                                      dir.z >= 0.0 ? dMax.z : dMin.z);
+            float3 tExit3 = voxelBoundaryT(origin, exitPlane, dir, invDir);
+            float tBoxExit = min(tExit3.x, min(tExit3.y, tExit3.z));
+            lodPromoteT = min(lodPromoteT, tBoxExit);
+            if (t >= lodPromoteT) {
+                uint nextLod = max(lod + 1u, voxelDesiredLodDithered(t, coneSpread, coneFactor));
+                lod = voxelFindContainingLodDithered(origin + dir * (t + 1e-4), nextLod, uBox);
+                continue;
+            }
+        }
 
         float3 pLocal = (origin + dir * (t + 1e-4) - lvMin) * lv.invBrickSize;
         int3 bc = clamp(int3(floor(pLocal)), int3(0), int3(VOXEL_GRID_X - 1u, VOXEL_GRID_Y - 1u, VOXEL_GRID_Z - 1u));
@@ -379,7 +449,11 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
                 int sa = a == 0u ? step.x : (a == 1u ? step.y : step.z);
                 face = a * 2u + (sa > 0 ? 1u : 0u);
                 if (t >= lodPromoteT) {
-                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), max(lod + 1u, voxelDesiredLod(t, coneSpread)));
+                    if (useDither && t > lodPromoteT) t = lodPromoteT;
+                    uint nextLod = max(lod + 1u, useDither ? voxelDesiredLodDithered(t, coneSpread, coneFactor)
+                                                           : voxelDesiredLod(t, coneSpread));
+                    lod = useDither ? voxelFindContainingLodDithered(origin + dir * (t + 1e-4), nextLod, uBox)
+                                    : voxelFindContainingLod(origin + dir * (t + 1e-4), nextLod);
                     promoted = true;
                     break;
                 }
@@ -391,7 +465,8 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
                 if (bc.x < 0 || bc.x >= int(VOXEL_GRID_X) ||
                     bc.y < 0 || bc.y >= int(VOXEL_GRID_Y) ||
                     bc.z < 0 || bc.z >= int(VOXEL_GRID_Z)) {
-                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), lod + 1u);
+                    lod = useDither ? voxelFindContainingLodDithered(origin + dir * (t + 1e-4), lod + 1u, uBox)
+                                    : voxelFindContainingLod(origin + dir * (t + 1e-4), lod + 1u);
                     promoted = true;
                     break;
                 }
@@ -418,7 +493,7 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
                 uint hitFace, hitMat;
                 if (voxelTraceBrick(entry - 1u, brickOrigin, lv.voxelSize,
                                     origin, dir, invDir, step, t, tBrickExit, face, visibilityOnly,
-                                    hitT, hitFace, hitMat)) {
+                                    hitT, hitFace, hitMat) && hitT < lodPromoteT) {
                     res.distance = hitT;
                     res.face = hitFace;
                     res.material = hitMat;
@@ -448,8 +523,12 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
                 bc.x < 0 || bc.x >= int(VOXEL_GRID_X) ||
                 bc.y < 0 || bc.y >= int(VOXEL_GRID_Y) ||
                 bc.z < 0 || bc.z >= int(VOXEL_GRID_Z)) {
-                uint nextLod = t >= lodPromoteT ? max(lod + 1u, voxelDesiredLod(t, coneSpread)) : (lod + 1u);
-                lod = voxelFindContainingLod(origin + dir * (t + 1e-4), nextLod);
+                if (useDither && t > lodPromoteT) t = lodPromoteT;
+                uint nextLod = t >= lodPromoteT ? max(lod + 1u, useDither ? voxelDesiredLodDithered(t, coneSpread, coneFactor)
+                                                                          : voxelDesiredLod(t, coneSpread))
+                                                : (lod + 1u);
+                lod = useDither ? voxelFindContainingLodDithered(origin + dir * (t + 1e-4), nextLod, uBox)
+                                : voxelFindContainingLod(origin + dir * (t + 1e-4), nextLod);
                 promoted = true;
                 break;
             }
@@ -459,8 +538,8 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     return res;
 }
 
-VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax, uint minLod = 0u) {
-    return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false, minLod);
+VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax, uint minLod = 0u, float lodDither = -1.0) {
+    return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false, minLod, lodDither);
 }
 
 
@@ -728,6 +807,42 @@ float voxelHorizonSunShadow(float3 hitPos, float3 sunDir, uint startRing) {
         t *= 1.65;
     }
     return vis;
+}
+
+float voxelL4SkirtBlend(float3 worldPos) {
+    if (!voxelLodFadeEnabled() || voxelUniforms.horizonEnabled == 0u)
+        return 0.0;
+    VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
+    float2 outerMinXZ = float2(outer.originBrick.xz) * outer.brickSize;
+    float2 outerMaxXZ = outerMinXZ + float2(VOXEL_GRID_X, VOXEL_GRID_Z) * outer.brickSize;
+    float2 dEdge = min(worldPos.xz - outerMinXZ, outerMaxXZ - worldPos.xz);
+    float edgeDist = min(dEdge.x, dEdge.y);
+    return smoothstep(VOXEL_L4_SHADE_SKIRT, 0.0, edgeDist);
+}
+
+float3 voxelHorizonSampleColor(uint ring, float2 xz, float3 n, uint mat) {
+    VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
+    float2 f = xz * rg.invCellSize - float2(rg.originCell);
+    f = clamp(f, float2(0.0), float2(float(VOXEL_HORIZON_SIZE - 2) + 0.999));
+    int2 c = int2(floor(f));
+    float2 uv = f - float2(c);
+    int2 wc = rg.originCell + c;
+    uint m00 = min((voxelHorizonFetchWord(ring, wc) >> 16) & 255u, 23u);
+    uint m10 = min((voxelHorizonFetchWord(ring, wc + int2(1, 0)) >> 16) & 255u, 23u);
+    uint m01 = min((voxelHorizonFetchWord(ring, wc + int2(0, 1)) >> 16) & 255u, 23u);
+    uint m11 = min((voxelHorizonFetchWord(ring, wc + int2(1, 1)) >> 16) & 255u, 23u);
+
+    float3 c00 = voxelPalette[m00].baseRough.rgb;
+    float3 c10 = voxelPalette[m10].baseRough.rgb;
+    float3 c01 = voxelPalette[m01].baseRough.rgb;
+    float3 c11 = voxelPalette[m11].baseRough.rgb;
+    float3 baseColor = lerp(lerp(c00, c10, uv.x), lerp(c01, c11, uv.x), uv.y);
+
+    if (mat != 20u) {
+        float cliff = smoothstep(0.55, 0.85, 1.0 - n.y);
+        baseColor = lerp(baseColor, voxelPalette[4].baseRough.rgb, cliff * 0.65);
+    }
+    return baseColor;
 }
 #endif
 

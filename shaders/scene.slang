@@ -216,8 +216,15 @@ float4 shadeSurface(Varying a, float3 n, float3 t, float3 b, bool glassPass, boo
     float4 tex = baseTexture(a.material,a.uv);
     if (!deferred && !covered(a.material,parameter(a.material,53)*tex.a,random(seed))) { discard; return 0; }
     Surface s = shadedMaterial(a,tex,n,t,b,v);
+#if VERA_VOXELS && !defined(VERA_VOXEL_PRIMARY_PASS)
+    voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
     if (deferred || probePass || (VERA_REFRACTION != 0 && !glassPass)) s.transmission_weight = 0.0;
     float3 radiance = illuminate(s,a.world,v,pixel,seed);
+#if VERA_VOXELS && !defined(VERA_VOXEL_PRIMARY_PASS)
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        radiance = voxelApplyHorizonHaze(a.world, radiance);
+#endif
 #if VERA_SHADOW_MAP || VERA_PROBE
     if (!probePass && scene.indirect.w != 0) {
         float3 f = indirectFresnel(s,saturate(dot(s.geometry_normal,v)));

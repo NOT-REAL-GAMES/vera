@@ -148,10 +148,21 @@ Varying reconstructVoxelSurface(float4 coord, out float3 n, out float3 t, out fl
     o.clip = coord;
     o.world = asfloat(rec.xyz);
     uint faceIdx = (rec.w >> 16) & 7u;
+    uint lod = (rec.w >> 20) & 15u;
     o.material = rec.w & 0x7fffu;
     n = voxelFaceNormal(faceIdx);
-    o.normal = n;
     voxelFaceBasis(faceIdx, o.world, t, bitangent, o.uv);
+    if (lod == voxelUniforms.numLevels - 1u) {
+        float skirt = voxelL4SkirtBlend(o.world);
+        if (skirt > 0.0) {
+            float3 horN = voxelHorizonComputeNormal(0u, o.world.xz, o.material);
+            n = normalize(lerp(n, horN, skirt * 0.85));
+            float3 up = abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+            t = normalize(cross(up, n));
+            bitangent = cross(n, t);
+        }
+    }
+    o.normal = n;
     return o;
 }
 #endif

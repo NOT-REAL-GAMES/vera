@@ -452,6 +452,9 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
     Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+#if VERA_VOXELS
+    voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
     n = s.geometry_normal;
 
     uint2 extent = scene.sparseExtents.xy;
@@ -558,6 +561,10 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     local = lerp(local,local*ratio,trust) + diffuse*missing*(invPi*trust);
     result += local;
     noise = min(1,noise+.3*kruLuma(local)/(.01+kruLuma(result)));
+#endif
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        result = voxelApplyHorizonHaze(a.world, result);
 #endif
     targetColor[pixel] = kruSource(result,kruReactivity(s,f),noise);
 }
