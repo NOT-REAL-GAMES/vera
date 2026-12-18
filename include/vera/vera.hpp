@@ -93,6 +93,14 @@ class Renderer {
         vera_rt_quality(get(), q.data());
         return q;
     }
+    void setVoxelGenerator(const VeraVoxelGenerator *gen) {
+        if (!vera_set_voxel_generator(get(), gen))
+            throw std::runtime_error(vera_error());
+    }
+    void rebuildVoxelWorld() {
+        if (!vera_rebuild_voxel_world(get()))
+            throw std::runtime_error(vera_error());
+    }
     VeraTicket render(const VeraFrame &frame) {
         VeraTicket t{};
         if (!vera_render(get(), &frame, &t))

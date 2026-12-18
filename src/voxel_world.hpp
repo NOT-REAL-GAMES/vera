@@ -198,6 +198,8 @@ struct VoxelWorldGPU {
     void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
                         bool prepassEnabled = false, bool horizonEnabled = true,
                         uint32_t lodFadeFlags = 1u);
+    bool setGenerator(const VeraVoxelGenerator *gen);
+    void requestRebuild();
     VoxelStreamStats streamStats() const;
 };
 

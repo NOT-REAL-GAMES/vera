@@ -698,6 +698,7 @@ struct World::Impl {
     bool voxelPrepassEnabled = true;
     bool voxelHorizonEnabled = true;
     bool voxelLodFadeEnabled = true;
+    bool voxelGeneratorDirty = false;
     bool guideReady = false;
     bool reuseDirect = false;
     uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
@@ -2468,7 +2469,8 @@ struct World::Impl {
         }
         const vec3 dir = glm::normalize(target - pos);
         require(std::isfinite(dir.x + dir.y + dir.z), "invalid camera");
-        const bool cut = !frame || f.camera_cut || glm::distance(pos, lastPos) > 25.f;
+        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || glm::distance(pos, lastPos) > 25.f;
+        voxelGeneratorDirty = false;
 
         constexpr float fovDeg = 68.f;
         constexpr float voxelFarPlane = 1200.f;
@@ -3007,6 +3009,18 @@ void World::getRTQuality(uint32_t quality[4]) const noexcept {
         quality[i] = impl->rtQuality[i];
 }
 void World::setPointLights(std::span<const VeraPointLight> lights) { impl->setLights(lights); }
+void World::setVoxelGenerator(const VeraVoxelGenerator *gen) {
+    require(impl->voxelWorld != nullptr, "voxel scene required");
+    if (gen)
+        require(gen->eval_column != nullptr, "VeraVoxelGenerator.eval_column must not be NULL");
+    require(impl->voxelWorld->setGenerator(gen), "voxel streaming is not enabled on this scene");
+    impl->voxelGeneratorDirty = true;
+}
+void World::rebuildVoxelWorld() {
+    require(impl->voxelWorld != nullptr, "voxel scene required");
+    impl->voxelWorld->requestRebuild();
+    impl->voxelGeneratorDirty = true;
+}
 uint32_t World::actorCount() const noexcept { return impl->hasActors() ? uint32_t(impl->actorSet->list.size()) : 0; }
 VeraActorInfo World::actorInfo(uint32_t actor) const {
     require(actor < actorCount(), "Invalid actor index");

@@ -551,6 +551,29 @@ int vera_read(Vera *v, uint64_t value, uint32_t *pixels, float *depth, uint64_t 
     return 1;
 }
 CATCH(0)
+int vera_set_voxel_generator(Vera *v, const VeraVoxelGenerator *gen) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->setVoxelGenerator(gen);
+    return 1;
+#else
+    (void)v;
+    (void)gen;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
+int vera_rebuild_voxel_world(Vera *v) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->rebuildVoxelWorld();
+    return 1;
+#else
+    (void)v;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
 int vera_stream_control(Vera *v, uint32_t paused, uint32_t evict) try {
 #ifdef VERA_HAS_WORLD
     require(v && (v->world || v->stageScene), "scene required");

@@ -225,6 +225,46 @@ VERA_API int vera_wait(Vera *, uint64_t value, VeraMetrics *);
 // Reads the captured frame into width*height 32-bit words. Call before its slot is reused.
 VERA_API int vera_read(Vera *, uint64_t value, uint32_t *pixels, float *depth, uint64_t count);
 VERA_API int vera_stream_control(Vera *, uint32_t paused, uint32_t evict);
+
+// Custom procedural voxel generator for "voxels" scenes.
+// Callbacks may be invoked concurrently from multiple Vera worker threads and
+// must be thread-safe for the lifetime of the installed generator.
+typedef struct VeraVoxelColumn {
+    float height;          // terrain surface elevation in meters
+    float water_level;     // water surface elevation in meters (e.g. -2.25f, or -1e6f for dry)
+    float slope;           // approximate terrain slope (rise/run)
+    float tree_density;    // 0..1 optional foliage density hint
+    uint16_t surface_mat;  // Vera voxel palette index (0..23) for top layer
+    uint16_t sub_mat;      // Vera voxel palette index for shallow subsurface
+    uint16_t rock_mat;     // Vera voxel palette index for deep bedrock
+    uint16_t water_mat;    // Vera voxel palette index for water (0 defaults to 20)
+} VeraVoxelColumn;
+
+typedef void (*VeraVoxelEvalColumn)(void *user_data, float x, float z, VeraVoxelColumn *out);
+
+// Optional 3D voxel evaluator for caves, overhangs, arches, and procedural foliage.
+// Returns 0 for air, or (palette_index + 1) for a solid voxel (e.g. 1 => material 0, 21 => water).
+// If NULL, Vera synthesizes solid terrain + water layering directly from VeraVoxelColumn.
+typedef uint8_t (*VeraVoxelEvalVoxel)(void *user_data, float x, float y, float z,
+                                      const VeraVoxelColumn *col, float voxel_size, uint32_t lod);
+
+typedef struct VeraVoxelGenerator {
+    void *user_data;
+    VeraVoxelEvalColumn eval_column; // required when non-NULL generator is installed
+    VeraVoxelEvalVoxel eval_voxel;   // optional (NULL = column height + water layering)
+    float default_water_level;       // global water plane for horizon/min-height hints
+    uint64_t generation;             // optional caller-supplied version tag
+} VeraVoxelGenerator;
+
+// Install or clear (gen == NULL) a custom procedural voxel generator on a "voxels" scene.
+// Drains any in-flight voxel worker threads before swapping so previous user_data can be
+// safely released immediately after this call returns. Rebuilds the clipmap & 32.5 km
+// horizon around the camera on the next rendered frame.
+VERA_API int vera_set_voxel_generator(Vera *, const VeraVoxelGenerator *gen);
+
+// Request an immediate full rebuild of the voxel clipmap and 32.5 km horizon around the
+// current camera on the next rendered frame.
+VERA_API int vera_rebuild_voxel_world(Vera *);
 #ifdef __cplusplus
 }
 #endif

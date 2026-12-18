@@ -834,6 +834,131 @@ void runLodFadeCheck() {
         throw std::runtime_error("Unexpected sky leak delta with LOD fade enabled");
 }
 
+void runCustomGeneratorCheck() {
+    struct FlatMesaState {
+        float baseHeight;
+        uint16_t surfaceMat;
+        bool addFloatingBar;
+    };
+    auto evalCol = [](void *user, float x, float z, VeraVoxelColumn *out) {
+        const auto *st = static_cast<const FlatMesaState *>(user);
+        float wave = std::sin(x * 0.04f) * std::cos(z * 0.04f) * 3.0f;
+        out->height = st->baseHeight + wave;
+        out->water_level = -10.0f;
+        out->slope = 0.1f;
+        out->tree_density = 0.0f;
+        out->surface_mat = st->surfaceMat;
+        out->sub_mat = 6;
+        out->rock_mat = 5;
+        out->water_mat = 20;
+    };
+    auto evalVox = [](void *user, float x, float y, float z,
+                      const VeraVoxelColumn *col, float voxelSize, uint32_t) -> uint8_t {
+        const auto *st = static_cast<const FlatMesaState *>(user);
+        if (st->addFloatingBar && std::abs(x) < 10.0f && std::abs(z) < 6.0f &&
+            y >= col->height + 4.0f && y <= col->height + 7.0f) {
+            return 19u; // palette 18 (glowing amber crystal) + 1
+        }
+        float depth = col->height - y;
+        if (depth >= 0.0f) {
+            uint16_t m = (depth < std::max(0.5f, voxelSize)) ? col->surface_mat : col->rock_mat;
+            return uint8_t(m + 1u);
+        }
+        return 0u;
+    };
+
+    VeraConfig cfg = vera_default_config();
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.scene = "voxels:1337";
+    cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+    Vera *v = vera_create(&cfg);
+    if (!v)
+        throw std::runtime_error(std::string("vera_create custom-gen failed: ") + vera_error());
+
+    auto captureFrame = [&](std::vector<uint32_t> &pix, std::vector<float> &dep) {
+        VeraFrame f = vera_default_frame();
+        f.work = VERA_WORLD;
+        f.effects = 0;
+        f.capture = 1;
+        f.camera_cut = 1;
+        f.manual_camera = 1;
+        f.eye[0] = 0.f; f.eye[1] = 20.f; f.eye[2] = 28.f;
+        f.target[0] = 0.f; f.target[1] = 6.f; f.target[2] = 0.f;
+        VeraTicket t{};
+        if (!vera_render(v, &f, &t))
+            throw std::runtime_error(std::string("vera_render custom-gen failed: ") + vera_error());
+        VeraMetrics m{};
+        if (!vera_wait(v, t.value, &m))
+            throw std::runtime_error(std::string("vera_wait custom-gen failed: ") + vera_error());
+        size_t n = size_t(cfg.width) * cfg.height;
+        pix.resize(n);
+        dep.resize(n);
+        if (!vera_read(v, t.value, pix.data(), dep.data(), n))
+            throw std::runtime_error(std::string("vera_read custom-gen failed: ") + vera_error());
+    };
+
+    std::vector<uint32_t> pixDefault, pixCustom1, pixCustom2, pixReset;
+    std::vector<float> depDefault, depCustom1, depCustom2, depReset;
+
+    captureFrame(pixDefault, depDefault);
+
+    FlatMesaState st1{2.0f, 6, false}; // warm sandstone
+    VeraVoxelGenerator gen1{};
+    gen1.user_data = &st1;
+    gen1.eval_column = evalCol;
+    gen1.eval_voxel = nullptr;
+    gen1.default_water_level = -10.0f;
+    gen1.generation = 1;
+    if (!vera_set_voxel_generator(v, &gen1))
+        throw std::runtime_error(std::string("vera_set_voxel_generator(1) failed: ") + vera_error());
+    captureFrame(pixCustom1, depCustom1);
+
+    FlatMesaState st2{2.0f, 9, true}; // alpine snow + 3D floating bar
+    VeraVoxelGenerator gen2 = gen1;
+    gen2.user_data = &st2;
+    gen2.eval_voxel = evalVox;
+    gen2.generation = 2;
+    if (!vera_set_voxel_generator(v, &gen2))
+        throw std::runtime_error(std::string("vera_set_voxel_generator(2) failed: ") + vera_error());
+    if (!vera_rebuild_voxel_world(v))
+        throw std::runtime_error(std::string("vera_rebuild_voxel_world failed: ") + vera_error());
+    captureFrame(pixCustom2, depCustom2);
+
+    // Reset back to default procedural world
+    if (!vera_set_voxel_generator(v, nullptr))
+        throw std::runtime_error(std::string("vera_set_voxel_generator(NULL) failed: ") + vera_error());
+    captureFrame(pixReset, depReset);
+
+    uint32_t valErr = vera_validation_errors(v);
+    vera_destroy(v);
+
+    auto countDiff = [](const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
+        uint32_t d = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) ++d;
+        return d;
+    };
+    uint32_t nanD = 0;
+    for (float d : depCustom1) if (!std::isfinite(d)) ++nanD;
+    for (float d : depCustom2) if (!std::isfinite(d)) ++nanD;
+    uint32_t diffDefC1 = countDiff(pixDefault, pixCustom1);
+    uint32_t diffC1C2 = countDiff(pixCustom1, pixCustom2);
+    uint32_t diffDefReset = countDiff(pixDefault, pixReset);
+    std::printf("voxel-custom-gen: diff(def,c1)=%u diff(c1,c2)=%u diff(def,reset)=%u nanDepth=%u valErr=%u\n",
+                diffDefC1, diffC1C2, diffDefReset, nanD, valErr);
+    if (valErr != 0)
+        throw std::runtime_error("Vulkan validation errors in custom generator check");
+    if (nanD != 0)
+        throw std::runtime_error("NaN depth in custom generator check");
+    if (diffDefC1 < 5000)
+        throw std::runtime_error("Custom generator 1 did not significantly change rendered frame");
+    if (diffC1C2 < 3000)
+        throw std::runtime_error("Custom generator 2 (3D eval_voxel) did not significantly change rendered frame");
+    if (diffDefReset > 500)
+        throw std::runtime_error("Resetting generator to NULL did not restore default procedural world");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -846,6 +971,7 @@ int main(int argc, char **argv) {
         runHorizonCheck();
         runRecenterCheck();
         runLodFadeCheck();
+        runCustomGeneratorCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());

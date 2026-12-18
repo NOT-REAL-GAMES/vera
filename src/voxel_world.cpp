@@ -127,14 +127,22 @@ TerrainParams makeTerrainParams(uint64_t seed) noexcept {
     return p;
 }
 
+struct CustomGeneratorState {
+    bool active = false;
+    VeraVoxelGenerator gen{};
+};
+
 struct ColumnInfo {
     float height;
     float temp;
     float moisture;
     float slope;
+    float waterLevel;
+    float treeDensity;
     uint16_t surfaceMat;
     uint16_t subMat;
     uint16_t rockMat;
+    uint16_t waterMat;
 };
 
 inline float sampleBaseHeight(const TerrainParams &p, float x, float z) noexcept {
@@ -152,8 +160,29 @@ inline float sampleBaseHeight(const TerrainParams &p, float x, float z) noexcept
     return hills + micro + mountains + cliffBoost;
 }
 
-inline ColumnInfo sampleColumn(const TerrainParams &p, float x, float z) noexcept {
+inline ColumnInfo sampleColumn(const TerrainParams &p, float x, float z,
+                               const CustomGeneratorState *custom = nullptr) noexcept {
     ColumnInfo c{};
+    if (custom && custom->active && custom->gen.eval_column) {
+        VeraVoxelColumn vc{};
+        vc.water_level = custom->gen.default_water_level;
+        vc.surface_mat = 0;
+        vc.sub_mat = 3;
+        vc.rock_mat = 4;
+        vc.water_mat = 20;
+        custom->gen.eval_column(custom->gen.user_data, x, z, &vc);
+        c.height = std::isfinite(vc.height) ? std::clamp(vc.height, -512.0f, 512.0f) : 0.0f;
+        c.waterLevel = std::isfinite(vc.water_level) ? vc.water_level : -1e6f;
+        c.slope = std::isfinite(vc.slope) ? std::max(0.0f, vc.slope) : 0.0f;
+        c.treeDensity = std::isfinite(vc.tree_density) ? std::clamp(vc.tree_density, 0.0f, 1.0f) : 0.0f;
+        c.surfaceMat = uint16_t(vc.surface_mat % 24u);
+        c.subMat = uint16_t(vc.sub_mat % 24u);
+        c.rockMat = uint16_t(vc.rock_mat % 24u);
+        c.waterMat = vc.water_mat ? uint16_t(vc.water_mat % 24u) : 20u;
+        return c;
+    }
+    c.waterLevel = p.waterLevel;
+    c.waterMat = 20u;
     c.height = sampleBaseHeight(p, x, z);
     float hx = sampleBaseHeight(p, x + 0.75f, z);
     float hz = sampleBaseHeight(p, x, z + 0.75f);
@@ -188,7 +217,41 @@ inline ColumnInfo sampleColumn(const TerrainParams &p, float x, float z) noexcep
 // Evaluate a single voxel at world coordinate (wx, wy, wz) for level lod.
 // Returns true if occupied and sets mat.
 inline bool evalVoxel(const TerrainParams &p, const ColumnInfo &col, float wx, float wy, float wz,
-                      uint32_t lod, uint16_t &mat) noexcept {
+                      uint32_t lod, uint16_t &mat, float voxelSize = 0.125f,
+                      const CustomGeneratorState *custom = nullptr) noexcept {
+    if (custom && custom->active && custom->gen.eval_column) {
+        if (custom->gen.eval_voxel) {
+            VeraVoxelColumn vc{};
+            vc.height = col.height;
+            vc.water_level = col.waterLevel;
+            vc.slope = col.slope;
+            vc.tree_density = col.treeDensity;
+            vc.surface_mat = col.surfaceMat;
+            vc.sub_mat = col.subMat;
+            vc.rock_mat = col.rockMat;
+            vc.water_mat = col.waterMat;
+            uint8_t r = custom->gen.eval_voxel(custom->gen.user_data, wx, wy, wz, &vc, voxelSize, lod);
+            if (r == 0u)
+                return false;
+            mat = uint16_t((r - 1u) % 24u);
+            return true;
+        }
+        float depth = col.height - wy;
+        if (depth >= 0.0f) {
+            if (depth < std::max(0.45f, voxelSize * 1.1f))
+                mat = col.surfaceMat;
+            else if (depth < 2.6f)
+                mat = col.subMat;
+            else
+                mat = col.rockMat;
+            return true;
+        }
+        if (wy <= col.waterLevel) {
+            mat = col.waterMat;
+            return true;
+        }
+        return false;
+    }
     // 1. Natural stone arch near L0/L1 center (always 3D)
     if (lod <= 2) {
         float dx = wx - p.archCx;
@@ -355,21 +418,26 @@ inline void computeIdealHorizonOrigin(vec3 eye, float invCellSize, int32_t out[2
 }
 
 inline uint32_t sampleHorizonCell(const TerrainParams &tp, uint32_t r, float cellSize,
-                                  int32_t wcx, int32_t wcz, float &outHeight) noexcept {
+                                  int32_t wcx, int32_t wcz, float &outHeight,
+                                  const CustomGeneratorState *custom = nullptr) noexcept {
     float wx = float(wcx) * cellSize;
     float wz = float(wcz) * cellSize;
     float h = 0.0f;
+    float wLevel = tp.waterLevel;
     uint16_t mat = 0;
+    uint16_t wMat = 20;
     if (r <= 1u) {
-        ColumnInfo col = sampleColumn(tp, wx, wz);
+        ColumnInfo col = sampleColumn(tp, wx, wz, custom);
         h = col.height;
+        wLevel = col.waterLevel;
         mat = col.surfaceMat;
+        wMat = col.waterMat;
     } else {
         float q = 0.25f * cellSize;
-        ColumnInfo c0 = sampleColumn(tp, wx - q, wz - q);
-        ColumnInfo c1 = sampleColumn(tp, wx + q, wz - q);
-        ColumnInfo c2 = sampleColumn(tp, wx - q, wz + q);
-        ColumnInfo c3 = sampleColumn(tp, wx + q, wz + q);
+        ColumnInfo c0 = sampleColumn(tp, wx - q, wz - q, custom);
+        ColumnInfo c1 = sampleColumn(tp, wx + q, wz - q, custom);
+        ColumnInfo c2 = sampleColumn(tp, wx - q, wz + q, custom);
+        ColumnInfo c3 = sampleColumn(tp, wx + q, wz + q, custom);
         float hAvg = 0.25f * (c0.height + c1.height + c2.height + c3.height);
         float hMax = std::max({c0.height, c1.height, c2.height, c3.height});
         h = 0.70f * hAvg + 0.30f * hMax;
@@ -378,11 +446,13 @@ inline uint32_t sampleHorizonCell(const TerrainParams &tp, uint32_t r, float cel
         if (c2.height > best->height) best = &c2;
         if (c3.height > best->height) best = &c3;
         mat = best->surfaceMat;
+        wLevel = best->waterLevel;
+        wMat = best->waterMat;
     }
-    bool isWater = (h < tp.waterLevel);
+    bool isWater = (h < wLevel);
     if (isWater) {
-        h = tp.waterLevel;
-        mat = 20;
+        h = wLevel;
+        mat = wMat;
     }
     outHeight = h;
     return packHorizonTexel(h, mat, isWater);
@@ -592,10 +662,13 @@ struct SlabOut {
 
 void generateSlabRange(const TerrainParams &tp, uint32_t lvl, float bs, float vs, uint32_t dirOffset,
                        const int32_t oldOrigin[3], const int32_t newOrigin[3],
-                       uint32_t zStart, uint32_t zEnd, bool fullLevel, SlabOut &out) {
+                       uint32_t zStart, uint32_t zEnd, bool fullLevel, SlabOut &out,
+                       const CustomGeneratorState *custom = nullptr) {
     uint8_t occ[512];
     uint16_t mats[512];
     ColumnInfo cols[64];
+    const bool hasCustom = custom && custom->active && custom->gen.eval_column;
+    const bool hasCustom3D = hasCustom && custom->gen.eval_voxel != nullptr;
 
     for (uint32_t bz = zStart; bz < zEnd; ++bz) {
         int32_t wbz = newOrigin[2] + int32_t(bz);
@@ -607,19 +680,26 @@ void generateSlabRange(const TerrainParams &tp, uint32_t lvl, float bs, float vs
                 continue;
 
             float minH = 1e9f, maxH = -1e9f;
+            float maxWater = -1e6f;
             for (uint32_t lz = 0; lz < 8; ++lz) {
                 float wz = float(wbz) * bs + (float(lz) + 0.5f) * vs;
                 for (uint32_t lx = 0; lx < 8; ++lx) {
                     float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
-                    auto c = sampleColumn(tp, wx, wz);
+                    auto c = sampleColumn(tp, wx, wz, custom);
                     cols[lz * 8 + lx] = c;
                     minH = std::min(minH, c.height);
                     maxH = std::max(maxH, c.height);
+                    if (c.waterLevel > -1e5f)
+                        maxWater = std::max(maxWater, c.waterLevel);
                 }
             }
-            float minSurfaceY = std::min(minH - (lvl <= 2 ? 9.0f : 1.0f), tp.waterLevel - 1.0f);
-            float maxSurfaceY = std::max(maxH + (lvl <= 2 ? 12.0f : 1.0f), tp.waterLevel + 1.0f);
-            if (lvl <= 2) {
+            float minSurfaceY = minH - (hasCustom3D ? (lvl <= 2 ? 18.0f : 4.0f) : (lvl <= 2 ? 9.0f : 1.0f));
+            float maxSurfaceY = maxH + (lvl <= 2 ? 14.0f : 2.0f);
+            if (maxWater > -1e5f) {
+                minSurfaceY = std::min(minSurfaceY, maxWater - 1.0f);
+                maxSurfaceY = std::max(maxSurfaceY, maxWater + 1.0f);
+            }
+            if (!hasCustom && lvl <= 2) {
                 float adx = float(wbx) * bs - tp.archCx;
                 float adz = float(wbz) * bs - tp.archCz;
                 if (adx * adx + adz * adz < (tp.archRadius + tp.archThick + bs + 4.0f) *
@@ -653,7 +733,7 @@ void generateSlabRange(const TerrainParams &tp, uint32_t lvl, float bs, float vs
                         for (uint32_t lx = 0; lx < 8; ++lx) {
                             float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
                             uint16_t mat = 0;
-                            if (evalVoxel(tp, cols[lz * 8 + lx], wx, wy, wz, lvl, mat)) {
+                            if (evalVoxel(tp, cols[lz * 8 + lx], wx, wy, wz, lvl, mat, vs, custom)) {
                                 uint32_t idx = (ly << 6) | (lz << 3) | lx;
                                 occ[idx] = 1;
                                 mats[idx] = mat;
@@ -1456,6 +1536,9 @@ struct VoxelStreamState {
         float maxH = -1024.0f;
     };
 
+    CustomGeneratorState customGen{};
+    bool forceRebuild = false;
+
     std::vector<std::thread> workers;
     std::mutex mtx;
     std::condition_variable cvWork;
@@ -1556,7 +1639,8 @@ struct VoxelStreamState {
                 std::memcpy(res.oldOrigin, job.oldOrigin, sizeof(res.oldOrigin));
                 std::memcpy(res.newOrigin, job.newOrigin, sizeof(res.newOrigin));
                 generateSlabRange(tp, job.index, job.size, job.voxelSize, job.dirOffset,
-                                  job.oldOrigin, job.newOrigin, 0, VOXEL_GRID_Z, false, res.out);
+                                  job.oldOrigin, job.newOrigin, 0, VOXEL_GRID_Z, false, res.out,
+                                  customGen.active ? &customGen : nullptr);
                 std::lock_guard<std::mutex> lk(mtx);
                 if (res.gen == generation)
                     completedSlabs.push_back(std::move(res));
@@ -1579,7 +1663,8 @@ struct VoxelStreamState {
                         if (!zNew && wcx >= res.oldOrigin[0] && wcx < res.oldOrigin[0] + int32_t(VOXEL_HORIZON_SIZE))
                             continue;
                         float h = 0.0f;
-                        uint32_t word = sampleHorizonCell(tp, res.ring, job.size, wcx, wcz, h);
+                        uint32_t word = sampleHorizonCell(tp, res.ring, job.size, wcx, wcz, h,
+                                                          customGen.active ? &customGen : nullptr);
                         res.maxH = std::max(res.maxH, h);
                         res.writes.push_back({horizonToroidalIndex(wcx, wcz), word});
                     }
@@ -1672,10 +1757,10 @@ struct VoxelStreamState {
     }
 
     void evictSlab(VoxelWorldData &cpu, uint32_t lvl, const int32_t oldOrigin[3],
-                   const int32_t newOrigin[3], uint32_t slot) {
+                   const int32_t newOrigin[3], uint32_t slot, bool evictAll = false) {
         for (uint32_t by = 0; by < VOXEL_GRID_Y; ++by) {
             int32_t wy = oldOrigin[1] + int32_t(by);
-            bool yKeep = (wy >= newOrigin[1] && wy < newOrigin[1] + int32_t(VOXEL_GRID_Y));
+            bool yKeep = !evictAll && (wy >= newOrigin[1] && wy < newOrigin[1] + int32_t(VOXEL_GRID_Y));
             for (uint32_t bz = 0; bz < VOXEL_GRID_Z; ++bz) {
                 int32_t wz = oldOrigin[2] + int32_t(bz);
                 bool yzKeep = yKeep && (wz >= newOrigin[2] && wz < newOrigin[2] + int32_t(VOXEL_GRID_Z));
@@ -1690,8 +1775,9 @@ struct VoxelStreamState {
     }
 
     void installSlab(VoxelWorldData &cpu, uint32_t lvl, const int32_t oldOrigin[3],
-                     const int32_t newOrigin[3], const SlabOut &slab, uint32_t slot, FrameStager &stager) {
-        evictSlab(cpu, lvl, oldOrigin, newOrigin, slot);
+                     const int32_t newOrigin[3], const SlabOut &slab, uint32_t slot, FrameStager &stager,
+                     bool evictAll = false) {
+        evictSlab(cpu, lvl, oldOrigin, newOrigin, slot, evictAll);
 
         for (const auto &w : slab.writes) {
             uint32_t entry = w.entry;
@@ -1858,9 +1944,12 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
     constexpr int32_t TELEPORT_BRICKS = 16;
     constexpr int32_t TELEPORT_CELLS = 16;
 
+    const bool forceRebuild = st.forceRebuild;
+    st.forceRebuild = false;
+
     int32_t idealBrick[VOXEL_LEVELS][3]{};
     int32_t idealHorizon[VOXEL_HORIZON_RINGS][2]{};
-    bool isTeleport = false;
+    bool isTeleport = forceRebuild;
     for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
         const auto &lv = cpu.uniforms.levels[lvl];
         computeIdealOriginBrick(eye, lv.invBrickSize, idealBrick[lvl]);
@@ -1900,9 +1989,10 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
         SyncLevelWork lvlWork[VOXEL_LEVELS]{};
         VkDeviceSize neededBytes = 0;
 
+        const CustomGeneratorState *customPtr = st.customGen.active ? &st.customGen : nullptr;
         for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
             const auto &lv = cpu.uniforms.levels[lvl];
-            bool shift = false;
+            bool shift = forceRebuild;
             for (int a = 0; a < 3; ++a) {
                 if (std::abs(idealBrick[lvl][a] - lv.originBrick[a]) >= LEVEL_HYST)
                     shift = true;
@@ -1913,7 +2003,7 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
             std::memcpy(lvlWork[lvl].oldOrigin, lv.originBrick, sizeof(lv.originBrick));
             std::memcpy(lvlWork[lvl].newOrigin, idealBrick[lvl], sizeof(idealBrick[lvl]));
 
-            bool fullLevel = false;
+            bool fullLevel = forceRebuild;
             for (int a = 0; a < 3; ++a) {
                 int32_t dim = (a == 1) ? int32_t(VOXEL_GRID_Y) : int32_t(VOXEL_GRID_X);
                 if (std::abs(lvlWork[lvl].newOrigin[a] - lvlWork[lvl].oldOrigin[a]) >= dim)
@@ -1928,7 +2018,8 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
                     uint32_t z0 = (VOXEL_GRID_Z * tid) / numThreads;
                     uint32_t z1 = (VOXEL_GRID_Z * (tid + 1)) / numThreads;
                     generateSlabRange(st.tp, lvl, lv.brickSize, lv.voxelSize, lv.dirOffset,
-                                      lvlWork[lvl].oldOrigin, lvlWork[lvl].newOrigin, z0, z1, fullLevel, outs[tid]);
+                                      lvlWork[lvl].oldOrigin, lvlWork[lvl].newOrigin, z0, z1, fullLevel, outs[tid],
+                                      customPtr);
                 });
             }
             for (auto &t : ths)
@@ -1965,7 +2056,8 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
         SyncHorizonWork hWork[VOXEL_HORIZON_RINGS]{};
         for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
             const auto &rg = cpu.uniforms.horizonRings[r];
-            if (std::abs(idealHorizon[r][0] - rg.originCell[0]) < HORIZON_HYST &&
+            if (!forceRebuild &&
+                std::abs(idealHorizon[r][0] - rg.originCell[0]) < HORIZON_HYST &&
                 std::abs(idealHorizon[r][1] - rg.originCell[1]) < HORIZON_HYST)
                 continue;
             hWork[r].active = true;
@@ -1974,18 +2066,47 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
             hWork[r].newOrigin[0] = idealHorizon[r][0];
             hWork[r].newOrigin[1] = idealHorizon[r][1];
             hWork[r].maxH = st.tp.waterLevel;
-            for (uint32_t iz = 0; iz < VOXEL_HORIZON_SIZE; ++iz) {
-                int32_t wcz = hWork[r].newOrigin[1] + int32_t(iz);
-                bool zNew = (wcz < hWork[r].oldOrigin[1] || wcz >= hWork[r].oldOrigin[1] + int32_t(VOXEL_HORIZON_SIZE));
-                for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
-                    int32_t wcx = hWork[r].newOrigin[0] + int32_t(ix);
-                    if (!zNew && wcx >= hWork[r].oldOrigin[0] &&
-                        wcx < hWork[r].oldOrigin[0] + int32_t(VOXEL_HORIZON_SIZE))
-                        continue;
-                    float h = 0.0f;
-                    uint32_t word = sampleHorizonCell(st.tp, r, rg.cellSize, wcx, wcz, h);
-                    hWork[r].maxH = std::max(hWork[r].maxH, h);
-                    hWork[r].writes.push_back({horizonToroidalIndex(wcx, wcz), word});
+            if (forceRebuild) {
+                hWork[r].writes.resize(VOXEL_HORIZON_TEXELS);
+                std::vector<float> tMax(numThreads, st.tp.waterLevel);
+                std::vector<std::thread> hths;
+                hths.reserve(numThreads);
+                for (uint32_t tid = 0; tid < numThreads; ++tid) {
+                    hths.emplace_back([&, tid]() {
+                        uint32_t z0 = (VOXEL_HORIZON_SIZE * tid) / numThreads;
+                        uint32_t z1 = (VOXEL_HORIZON_SIZE * (tid + 1)) / numThreads;
+                        float lm = st.tp.waterLevel;
+                        for (uint32_t iz = z0; iz < z1; ++iz) {
+                            int32_t wcz = hWork[r].newOrigin[1] + int32_t(iz);
+                            for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
+                                int32_t wcx = hWork[r].newOrigin[0] + int32_t(ix);
+                                float h = 0.0f;
+                                uint32_t word = sampleHorizonCell(st.tp, r, rg.cellSize, wcx, wcz, h, customPtr);
+                                lm = std::max(lm, h);
+                                hWork[r].writes[iz * VOXEL_HORIZON_SIZE + ix] = {horizonToroidalIndex(wcx, wcz), word};
+                            }
+                        }
+                        tMax[tid] = lm;
+                    });
+                }
+                for (auto &t : hths)
+                    t.join();
+                for (float m : tMax)
+                    hWork[r].maxH = std::max(hWork[r].maxH, m);
+            } else {
+                for (uint32_t iz = 0; iz < VOXEL_HORIZON_SIZE; ++iz) {
+                    int32_t wcz = hWork[r].newOrigin[1] + int32_t(iz);
+                    bool zNew = (wcz < hWork[r].oldOrigin[1] || wcz >= hWork[r].oldOrigin[1] + int32_t(VOXEL_HORIZON_SIZE));
+                    for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
+                        int32_t wcx = hWork[r].newOrigin[0] + int32_t(ix);
+                        if (!zNew && wcx >= hWork[r].oldOrigin[0] &&
+                            wcx < hWork[r].oldOrigin[0] + int32_t(VOXEL_HORIZON_SIZE))
+                            continue;
+                        float h = 0.0f;
+                        uint32_t word = sampleHorizonCell(st.tp, r, rg.cellSize, wcx, wcz, h, customPtr);
+                        hWork[r].maxH = std::max(hWork[r].maxH, h);
+                        hWork[r].writes.push_back({horizonToroidalIndex(wcx, wcz), word});
+                    }
                 }
             }
             neededBytes += VkDeviceSize(VOXEL_HORIZON_TEXELS) * sizeof(uint32_t) +
@@ -2002,7 +2123,11 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
         for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
             if (lvlWork[lvl].active)
                 st.installSlab(cpu, lvl, lvlWork[lvl].oldOrigin, lvlWork[lvl].newOrigin,
-                               lvlWork[lvl].combined, slot, stager);
+                               lvlWork[lvl].combined, slot, stager, forceRebuild);
+        }
+        if (forceRebuild) {
+            cpu.uniforms.horizonWaterLevel = st.tp.waterLevel;
+            cpu.uniforms.horizonMaxHeight = st.tp.waterLevel + 4.0f;
         }
         for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
             if (hWork[r].active)
@@ -2167,6 +2292,31 @@ void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodSca
     cpu.uniforms.levels[1].pad = lodFadeFlags;
     cpu.uniforms.horizonEnabled = (horizonEnabled && cpu.horizonBase.size() >= VOXEL_HORIZON_TEXELS) ? 1u : 0u;
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
+}
+
+bool VoxelWorldGPU::setGenerator(const VeraVoxelGenerator *gen) {
+    if (!stream || !stream->enabled)
+        return false;
+    stream->cancelAndDrainWorkers();
+    if (gen && gen->eval_column) {
+        stream->customGen.active = true;
+        stream->customGen.gen = *gen;
+        stream->tp.waterLevel = std::isfinite(gen->default_water_level) ? gen->default_water_level : -2.25f;
+    } else {
+        stream->customGen.active = false;
+        stream->customGen.gen = {};
+        stream->tp = makeTerrainParams(cpu.stats.seed);
+    }
+    cpu.uniforms.horizonWaterLevel = stream->tp.waterLevel;
+    stream->forceRebuild = true;
+    return true;
+}
+
+void VoxelWorldGPU::requestRebuild() {
+    if (!stream || !stream->enabled)
+        return;
+    stream->cancelAndDrainWorkers();
+    stream->forceRebuild = true;
 }
 
 VoxelStreamStats VoxelWorldGPU::streamStats() const {

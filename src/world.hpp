@@ -14,6 +14,8 @@ class World {
     void setRTQuality(const uint32_t quality[4]);
     void getRTQuality(uint32_t quality[4]) const noexcept;
     void setPointLights(std::span<const VeraPointLight> lights);
+    void setVoxelGenerator(const VeraVoxelGenerator *gen);
+    void rebuildVoxelWorld();
     uint32_t actorCount() const noexcept;
     VeraActorInfo actorInfo(uint32_t actor) const;
     void playActor(uint32_t actor, uint32_t clip, float startSeconds, uint32_t loop);
