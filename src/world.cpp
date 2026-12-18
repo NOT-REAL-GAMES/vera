@@ -1,5 +1,6 @@
 #include "world.hpp"
 #include "voxel_world.hpp"
+#include "csVoxelPrepass.hpp"
 #include "fsVoxelPrimary.hpp"
 #include "fsDeferredVoxels.hpp"
 #include "fsDeferredRTVoxels.hpp"
@@ -690,10 +691,11 @@ struct World::Impl {
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
     Image rayGuide;
     std::unique_ptr<VoxelWorldGPU> voxelWorld;
-    Image voxelSurface;
-    Pipeline voxelPrimaryPipe;
+    Image voxelSurface, voxelPrepass;
+    Pipeline voxelPrimaryPipe, voxelPrepassPipe;
     Buffer voxelDummyVB, voxelDummyIB, voxelDummyTexels, voxelDummyLightPages;
     bool voxelDummyReady = false;
+    bool voxelPrepassEnabled = true;
     bool guideReady = false;
     bool reuseDirect = false;
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
@@ -2214,8 +2216,15 @@ struct World::Impl {
         const bool wantCoherent = wantsCoherentRT(ctx, config);
         visibility.init(ctx, input, VK_FORMAT_R32_UINT,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        {
+            const char *noPre = std::getenv("VERA_VOXEL_NO_PREPASS");
+            voxelPrepassEnabled = !(noPre && noPre[0] && noPre[0] != '0');
+        }
         voxelSurface.init(ctx, input, VK_FORMAT_R32G32B32A32_UINT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        const VkExtent2D prepassExtent{(input.width + 3u) / 4u, (input.height + 3u) / 4u};
+        voxelPrepass.init(ctx, prepassExtent, VK_FORMAT_R32_SFLOAT,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         sunMap.init(ctx, {1, 1}, depthFormat,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         opaqueColor.init(ctx, {1, 1}, config.temporal ? hdrFormat : colorFormat,
@@ -2243,8 +2252,7 @@ struct World::Impl {
                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 
         const VkShaderStageFlags allStages =
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-            (wantCoherent ? VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT) : VkShaderStageFlags(0));
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
         std::vector<VkDescriptorSetLayoutBinding> bindings = {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
@@ -2265,6 +2273,8 @@ struct World::Impl {
             {42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
             {43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
             {44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, allStages},
+            {45, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+            {46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
         };
         if (wantCoherent) {
             bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
@@ -2286,7 +2296,7 @@ struct World::Impl {
         VkPushConstantRange pr{stages, 0, 128};
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ds.h, 1, &pr};
         VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, layout.put(ctx.device)));
-        if (wantCoherent) {
+        {
             pr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, computeLayout.put(ctx.device)));
         }
@@ -2294,8 +2304,8 @@ struct World::Impl {
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * VERA_IN_FLIGHT},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 * VERA_IN_FLIGHT},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 * VERA_IN_FLIGHT},
         };
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                       VERA_IN_FLIGHT, uint32_t(std::size(sizes)), sizes};
@@ -2327,6 +2337,8 @@ struct World::Impl {
             VkDescriptorImageInfo ii12{VK_NULL_HANDLE, visibility.view, sample};
             VkDescriptorImageInfo ii14{VK_NULL_HANDLE, incident.view, sample};
             VkDescriptorImageInfo ii44{VK_NULL_HANDLE, voxelSurface.view, sample};
+            VkDescriptorImageInfo ii45{VK_NULL_HANDLE, voxelPrepass.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo ii46{VK_NULL_HANDLE, voxelPrepass.view, sample};
             VkDescriptorImageInfo ii28{VK_NULL_HANDLE, rayGuide.view, VK_IMAGE_LAYOUT_GENERAL};
 
             auto wb = [&](uint32_t bind, VkDescriptorType type, const VkDescriptorBufferInfo *info) {
@@ -2367,6 +2379,8 @@ struct World::Impl {
                 wb(42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi42),
                 wb(43, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi43),
                 wi(44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii44),
+                wi(45, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii45),
+                wi(46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii46),
             };
             if (wantCoherent)
                 writes.push_back(wi(28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii28));
@@ -2374,6 +2388,7 @@ struct World::Impl {
         }
 
         // Pipelines
+        createCompute(voxelPrepassPipe, spv::csVoxelPrepass);
         createVoxelPrimaryPipeline();
         const auto targetFormat = config.temporal ? hdrFormat : colorFormat;
         std::span<const uint32_t> defFrag =
@@ -2410,6 +2425,8 @@ struct World::Impl {
             opaqueDepth.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
             incident.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
             cube.move(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
+            if (!voxelPrepassEnabled)
+                voxelPrepass.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
             voxelDummyReady = true;
         }
         vec3 pos, target;
@@ -2472,7 +2489,7 @@ struct World::Impl {
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
-        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, farPlane);
+        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, farPlane, voxelPrepassEnabled);
 
         if (coherent) {
             VkDescriptorImageInfo ii17{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2486,6 +2503,16 @@ struct World::Impl {
         }
 
         stamp(1);
+        // 1/4-res conservative depth (beam) prepass
+        if (voxelPrepassEnabled) {
+            voxelPrepass.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, voxelPrepassPipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
+                                    nullptr);
+            vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
+            vkCmdDispatch(cmd, (voxelPrepass.extent.width + 7u) / 8u, (voxelPrepass.extent.height + 7u) / 8u, 1);
+            voxelPrepass.barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, sample);
+        }
         stamp(2);
 
         // Primary voxel raycast pass -> visibility (R32_UINT) + voxelSurface (RGBA32UI) + depth (D32F)
@@ -2575,7 +2602,8 @@ struct World::Impl {
         metrics.revision = 1;
         metrics.missing_pages = 0;
         metrics.vram_bytes = voxelWorld->vramBytes +
-                             uint64_t(input.width) * input.height * (4 + 16) + guideBytes;
+                             uint64_t(input.width) * input.height * (4 + 16) +
+                             uint64_t(voxelPrepass.extent.width) * voxelPrepass.extent.height * 4 + guideBytes;
         metrics.ray_bytes = 0;
         lastTime = f.seconds;
         lastPos = pos;

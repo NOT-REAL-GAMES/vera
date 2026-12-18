@@ -1166,10 +1166,12 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
     cpu.stats.vramBytes = vramBytes;
 }
 
-void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane) {
+void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
+                                   bool prepassEnabled) {
     cpu.uniforms.pixelAngle = pixelAngle;
     cpu.uniforms.lodScale = lodScale;
     cpu.uniforms.farPlane = farPlane;
+    cpu.uniforms.levels[0].pad = prepassEnabled ? 1u : 0u;
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
 }
 

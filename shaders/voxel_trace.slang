@@ -298,7 +298,7 @@ bool voxelTraceBrick(uint brickIndex, float3 brickOrigin, float voxelSize,
     return false;
 }
 
-VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float coneSpread, bool visibilityOnly) {
+VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float coneSpread, bool visibilityOnly, uint minLod = 0u) {
     VoxelHit res;
     res.distance = -1.0;
     res.face = 0u;
@@ -322,7 +322,7 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     if (t >= tEnd) return res;
 
     uint face = (tOuter0 > tMin) ? outerFace : 0u;
-    uint lod = voxelFindContainingLod(origin + dir * (t + 1e-4), voxelDesiredLod(t, coneSpread));
+    uint lod = voxelFindContainingLod(origin + dir * (t + 1e-4), max(minLod, voxelDesiredLod(t, coneSpread)));
 
     for (int lodIter = 0; lodIter < 8 && lod < voxelUniforms.numLevels && t < tEnd; ++lodIter) {
         bool promoted = false;
@@ -354,11 +354,11 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
                 int sa = a == 0u ? step.x : (a == 1u ? step.y : step.z);
                 face = a * 2u + (sa > 0 ? 1u : 0u);
                 if (t >= lodPromoteT) {
-                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), voxelDesiredLod(t, coneSpread));
+                    lod = voxelFindContainingLod(origin + dir * (t + 1e-4), max(lod + 1u, voxelDesiredLod(t, coneSpread)));
                     promoted = true;
                     break;
                 }
-                float3 np = (origin + dir * t - lvMin) * lv.invBrickSize;
+                float3 np = (origin + dir * (t + 1e-5) - lvMin) * lv.invBrickSize;
                 bc = clamp(int3(floor(np)), int3(0), int3(VOXEL_GRID_X - 1u, VOXEL_GRID_Y - 1u, VOXEL_GRID_Z - 1u));
                 int nextB = sa > 0 ? (a == 0u ? bound.x : (a == 1u ? bound.y : bound.z))
                                    : ((a == 0u ? bound.x : (a == 1u ? bound.y : bound.z)) - 1);
@@ -434,8 +434,8 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     return res;
 }
 
-VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax) {
-    return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false);
+VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax, uint minLod = 0u) {
+    return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false, minLod);
 }
 
 #endif // VERA_VOXELS_INCLUDED

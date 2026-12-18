@@ -130,7 +130,7 @@ struct VoxelWorldGPU {
     uint64_t vramBytes = 0;
 
     void init(Context &ctx, VoxelWorldData &&data);
-    void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane);
+    void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane, bool prepassEnabled = false);
 };
 
 } // namespace vera

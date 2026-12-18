@@ -2,6 +2,7 @@
 #include <vera/vera.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -307,6 +308,125 @@ void runFullPipelineCheck() {
         throw std::runtime_error("Voxel pipeline rendered degenerate or empty frame");
 }
 
+
+void runPrepassParityCheck() {
+    struct ViewCase {
+        const char *name;
+        uint32_t width, height;
+        bool manual;
+        float eye[3];
+        float target[3];
+    };
+    const ViewCase cases[] = {
+        {"default_640x360", 640, 360, false, {0, 0, 0}, {0, 0, 0}},
+        {"grazing_trees_640x360", 640, 360, true, {-18.f, 7.5f, -22.f}, {4.f, 6.0f, 8.f}},
+        {"high_outside_L0_640x360", 640, 360, true, {0.f, 44.f, -52.f}, {0.f, 2.f, 0.f}},
+        {"non_mult4_422x264", 422, 264, false, {0, 0, 0}, {0, 0, 0}},
+    };
+
+    auto renderOnce = [](uint32_t w, uint32_t h, bool manual, const float eye[3], const float target[3],
+                         bool disablePrepass, std::vector<uint32_t> &pixels, std::vector<float> &depth) {
+        if (disablePrepass)
+            setenv("VERA_VOXEL_NO_PREPASS", "1", 1);
+        else
+            unsetenv("VERA_VOXEL_NO_PREPASS");
+
+        VeraConfig cfg = vera_default_config();
+        cfg.width = w;
+        cfg.height = h;
+        cfg.scene = "voxels:1337";
+        cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+        Vera *v = vera_create(&cfg);
+        if (!v)
+            throw std::runtime_error(std::string("vera_create parity failed: ") + vera_error());
+
+        VeraFrame f = vera_default_frame();
+        f.work = VERA_WORLD;
+        f.effects = 0;
+        f.capture = 1;
+        f.camera_cut = 1;
+        if (manual) {
+            f.manual_camera = 1;
+            for (int i = 0; i < 3; ++i) {
+                f.eye[i] = eye[i];
+                f.target[i] = target[i];
+            }
+        }
+        VeraTicket ticket{};
+        if (!vera_render(v, &f, &ticket)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_render parity failed: " + err);
+        }
+        VeraMetrics m{};
+        if (!vera_wait(v, ticket.value, &m)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_wait parity failed: " + err);
+        }
+        const size_t count = size_t(w) * h;
+        pixels.resize(count);
+        depth.resize(count);
+        if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_read parity failed: " + err);
+        }
+        uint32_t valErr = vera_validation_errors(v);
+        vera_destroy(v);
+        if (valErr != 0)
+            throw std::runtime_error("Vulkan validation errors in voxel prepass parity check");
+    };
+
+    for (const auto &c : cases) {
+        std::vector<uint32_t> pixRef, pixPre;
+        std::vector<float> depRef, depPre;
+        renderOnce(c.width, c.height, c.manual, c.eye, c.target, true, pixRef, depRef);
+        renderOnce(c.width, c.height, c.manual, c.eye, c.target, false, pixPre, depPre);
+
+        const size_t count = size_t(c.width) * c.height;
+        uint32_t depthMismatches = 0, rgbMismatches = 0, silhouetteMismatches = 0;
+        float maxDepthDiff = 0.0f;
+        uint32_t maxRgbDiff = 0;
+        for (size_t i = 0; i < count; ++i) {
+            bool hitRef = depRef[i] < 0.9999f;
+            bool hitPre = depPre[i] < 0.9999f;
+            if (hitRef != hitPre) {
+                ++silhouetteMismatches;
+                if (silhouetteMismatches <= 5) {
+                    size_t x = i % c.width, y = i / c.width;
+                    std::fprintf(stderr, "  [%s] silhouette mismatch at (%zu,%zu): ref=%.6f pre=%.6f (above=%.6f/%.6f below=%.6f/%.6f)\n",
+                                 c.name, x, y, depRef[i], depPre[i],
+                                 y > 0 ? depRef[(y-1)*c.width+x] : -1.f, y > 0 ? depPre[(y-1)*c.width+x] : -1.f,
+                                 y+1 < c.height ? depRef[(y+1)*c.width+x] : -1.f, y+1 < c.height ? depPre[(y+1)*c.width+x] : -1.f);
+                }
+            }
+            float dd = std::abs(depRef[i] - depPre[i]);
+            maxDepthDiff = std::max(maxDepthDiff, dd);
+            if (dd > 1e-5f) {
+                ++depthMismatches;
+                if (depthMismatches <= 5)
+                    std::fprintf(stderr, "  [%s] depth mismatch at (%zu,%zu): ref=%.6f pre=%.6f diff=%.6f\n",
+                                 c.name, i % c.width, i / c.width, depRef[i], depPre[i], dd);
+            }
+            uint32_t p0 = pixRef[i], p1 = pixPre[i];
+            uint32_t dr = std::abs(int(p0 & 0xffu) - int(p1 & 0xffu));
+            uint32_t dg = std::abs(int((p0 >> 8) & 0xffu) - int((p1 >> 8) & 0xffu));
+            uint32_t db = std::abs(int((p0 >> 16) & 0xffu) - int((p1 >> 16) & 0xffu));
+            uint32_t dm = std::max({dr, dg, db});
+            maxRgbDiff = std::max(maxRgbDiff, dm);
+            if (dm > 0u)
+                ++rgbMismatches;
+        }
+        std::printf("voxel-prepass parity [%s]: %ux%u silhouette_diff=%u depth_diff=%u (max=%.6g) rgb_diff=%u (max=%u)\n",
+                    c.name, c.width, c.height, silhouetteMismatches, depthMismatches, maxDepthDiff,
+                    rgbMismatches, maxRgbDiff);
+        if (silhouetteMismatches > 0 || depthMismatches > 0 || rgbMismatches > 0)
+            throw std::runtime_error(std::string("Prepass parity mismatch on ") + c.name);
+    }
+    unsetenv("VERA_VOXEL_NO_PREPASS");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -315,6 +435,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("usage: voxel-trace-test <csVoxelVerify.spv>");
         runGpuVsCpuCheck(argv[1]);
         runFullPipelineCheck();
+        runPrepassParityCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());
