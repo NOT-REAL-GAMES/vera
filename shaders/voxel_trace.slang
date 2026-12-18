@@ -362,13 +362,15 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
         for (int iter = 0; iter < 160; ++iter) {
             int3 wb = lv.originBrick + bc;
 
-            // 1. Macro 4x4x4 brick skip
+            // 1. Macro 4x4x4 brick skip (align to world brick wb so non-multiple-of-4 originBrick is exact)
             if (!voxelMacroOccupied(lod, wb)) {
-                int3 bound = int3(
-                    step.x > 0 ? ((bc.x | 3) + 1) : (bc.x & ~3),
-                    step.y > 0 ? ((bc.y | 3) + 1) : (bc.y & ~3),
-                    step.z > 0 ? ((bc.z | 3) + 1) : (bc.z & ~3)
+                int3 wbBound = int3(
+                    step.x > 0 ? ((wb.x | 3) + 1) : (wb.x & ~3),
+                    step.y > 0 ? ((wb.y | 3) + 1) : (wb.y & ~3),
+                    step.z > 0 ? ((wb.z | 3) + 1) : (wb.z & ~3)
                 );
+                int3 bound = clamp(wbBound - lv.originBrick, int3(0),
+                                   int3(int(VOXEL_GRID_X), int(VOXEL_GRID_Y), int(VOXEL_GRID_Z)));
                 float3 tb = voxelBoundaryT(origin, lvMin + float3(bound) * lv.brickSize, dir, invDir);
                 uint a = (tb.x <= tb.y && tb.x <= tb.z) ? 0u : (tb.y <= tb.z ? 1u : 2u);
                 float tJump = a == 0u ? tb.x : (a == 1u ? tb.y : tb.z);
@@ -520,9 +522,11 @@ uint voxelHorizonMipOffset(uint mip) {
 }
 
 uint voxelHorizonSelectRing(float2 xz) {
-    float m = max(abs(xz.x), abs(xz.y));
     [unroll] for (uint r = 0u; r < VOXEL_HORIZON_RINGS; ++r) {
-        if (m < voxelUniforms.horizonRings[r].halfExtent)
+        VoxelHorizonRing rg = voxelUniforms.horizonRings[r];
+        float2 center = (float2(rg.originCell) + float(VOXEL_HORIZON_SIZE / 2u)) * rg.cellSize;
+        float2 d = abs(xz - center);
+        if (max(d.x, d.y) < rg.halfExtent)
             return r;
     }
     return VOXEL_HORIZON_RINGS;

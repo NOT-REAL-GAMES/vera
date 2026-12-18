@@ -3,8 +3,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <thread>
 
 namespace vera {
@@ -339,7 +342,92 @@ inline uint32_t horizonToroidalIndex(int32_t cx, int32_t cz) noexcept {
     return (tz << 8) | tx;
 }
 
-void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
+inline void computeIdealOriginBrick(vec3 eye, float invBrickSize, int32_t out[3]) noexcept {
+    // Snap to 4-brick macro-cell boundaries so toroidal 4x4x4 macroOcc cells never alias across clipmap edges
+    out[0] = (int32_t(std::floor(eye.x * invBrickSize)) - int32_t(VOXEL_GRID_X / 2)) & ~3;
+    out[1] = (int32_t(std::floor(eye.y * invBrickSize)) - int32_t(VOXEL_GRID_Y / 2)) & ~3;
+    out[2] = (int32_t(std::floor(eye.z * invBrickSize)) - int32_t(VOXEL_GRID_Z / 2)) & ~3;
+}
+
+inline void computeIdealHorizonOrigin(vec3 eye, float invCellSize, int32_t out[2]) noexcept {
+    out[0] = int32_t(std::floor(eye.x * invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
+    out[1] = int32_t(std::floor(eye.z * invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
+}
+
+inline uint32_t sampleHorizonCell(const TerrainParams &tp, uint32_t r, float cellSize,
+                                  int32_t wcx, int32_t wcz, float &outHeight) noexcept {
+    float wx = float(wcx) * cellSize;
+    float wz = float(wcz) * cellSize;
+    float h = 0.0f;
+    uint16_t mat = 0;
+    if (r <= 1u) {
+        ColumnInfo col = sampleColumn(tp, wx, wz);
+        h = col.height;
+        mat = col.surfaceMat;
+    } else {
+        float q = 0.25f * cellSize;
+        ColumnInfo c0 = sampleColumn(tp, wx - q, wz - q);
+        ColumnInfo c1 = sampleColumn(tp, wx + q, wz - q);
+        ColumnInfo c2 = sampleColumn(tp, wx - q, wz + q);
+        ColumnInfo c3 = sampleColumn(tp, wx + q, wz + q);
+        float hAvg = 0.25f * (c0.height + c1.height + c2.height + c3.height);
+        float hMax = std::max({c0.height, c1.height, c2.height, c3.height});
+        h = 0.70f * hAvg + 0.30f * hMax;
+        const ColumnInfo *best = &c0;
+        if (c1.height > best->height) best = &c1;
+        if (c2.height > best->height) best = &c2;
+        if (c3.height > best->height) best = &c3;
+        mat = best->surfaceMat;
+    }
+    bool isWater = (h < tp.waterLevel);
+    if (isWater) {
+        h = tp.waterLevel;
+        mat = 20;
+    }
+    outHeight = h;
+    return packHorizonTexel(h, mat, isWater);
+}
+
+void rebuildHorizonRingMips(VoxelWorldData &data, uint32_t r) {
+    static constexpr uint32_t mipOffsets[VOXEL_HORIZON_MIPS] = {0, 16384, 20480, 21504, 21760, 21824};
+    const auto &ring = data.uniforms.horizonRings[r];
+    const uint32_t baseOff = ring.baseOffset;
+    const uint32_t mipBase = ring.mipOffset;
+
+    for (uint32_t mz = 0; mz < 128; ++mz) {
+        for (uint32_t mx = 0; mx < 128; ++mx) {
+            float mh = -1024.0f;
+            for (uint32_t dz = 0; dz <= 2; ++dz) {
+                int32_t cz = ring.originCell[1] + int32_t(std::min(2u * mz + dz, VOXEL_HORIZON_SIZE - 1u));
+                for (uint32_t dx = 0; dx <= 2; ++dx) {
+                    int32_t cx = ring.originCell[0] + int32_t(std::min(2u * mx + dx, VOXEL_HORIZON_SIZE - 1u));
+                    float h = unpackHorizonHeight(data.horizonBase[baseOff + horizonToroidalIndex(cx, cz)]);
+                    mh = std::max(mh, h);
+                }
+            }
+            data.horizonMips[mipBase + mipOffsets[0] + (mz << 7) + mx] = mh;
+        }
+    }
+    for (uint32_t m = 1; m < VOXEL_HORIZON_MIPS; ++m) {
+        uint32_t dim = 128u >> m;
+        uint32_t prevDim = dim << 1;
+        uint32_t prevOff = mipBase + mipOffsets[m - 1];
+        uint32_t curOff = mipBase + mipOffsets[m];
+        for (uint32_t mz = 0; mz < dim; ++mz) {
+            for (uint32_t mx = 0; mx < dim; ++mx) {
+                uint32_t px = mx << 1;
+                uint32_t pz = mz << 1;
+                float h00 = data.horizonMips[prevOff + pz * prevDim + px];
+                float h10 = data.horizonMips[prevOff + pz * prevDim + px + 1];
+                float h01 = data.horizonMips[prevOff + (pz + 1) * prevDim + px];
+                float h11 = data.horizonMips[prevOff + (pz + 1) * prevDim + px + 1];
+                data.horizonMips[curOff + mz * dim + mx] = std::max({h00, h10, h01, h11});
+            }
+        }
+    }
+}
+
+void generateHorizonRingsAt(const TerrainParams &tp, VoxelWorldData &data, bool customCenter, vec3 center) {
     using Clock = std::chrono::steady_clock;
     auto t0 = Clock::now();
 
@@ -349,10 +437,14 @@ void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
     constexpr int32_t halfN = int32_t(VOXEL_HORIZON_SIZE / 2); // 128
     for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
         auto &ring = data.uniforms.horizonRings[r];
-        ring.originCell[0] = -halfN;
-        ring.originCell[1] = -halfN;
         ring.cellSize = 8.0f * float(1u << r); // 8, 16, 32, 64, 128, 256 m
         ring.invCellSize = 1.0f / ring.cellSize;
+        if (customCenter) {
+            computeIdealHorizonOrigin(center, ring.invCellSize, ring.originCell);
+        } else {
+            ring.originCell[0] = -halfN;
+            ring.originCell[1] = -halfN;
+        }
         ring.halfExtent = float(halfN - 1) * ring.cellSize; // 1016 .. 32512 m
         ring.baseOffset = r * VOXEL_HORIZON_TEXELS;
         ring.mipOffset = r * VOXEL_HORIZON_MIP_CELLS;
@@ -362,7 +454,6 @@ void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
     const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     std::vector<float> threadMaxH(numThreads, tp.waterLevel);
 
-    // Parallel fill of all 6 rings * 256 rows = 1536 work items
     constexpr uint32_t totalRows = VOXEL_HORIZON_RINGS * VOXEL_HORIZON_SIZE;
     std::atomic<uint32_t> nextRow{0};
     std::vector<std::thread> workers;
@@ -378,44 +469,13 @@ void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
                 uint32_t iz = item % VOXEL_HORIZON_SIZE;
                 const auto &ring = data.uniforms.horizonRings[r];
                 int32_t wcz = ring.originCell[1] + int32_t(iz);
-                float wz = float(wcz) * ring.cellSize;
                 uint32_t baseOff = ring.baseOffset;
-
                 for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
                     int32_t wcx = ring.originCell[0] + int32_t(ix);
-                    float wx = float(wcx) * ring.cellSize;
-
                     float h = 0.0f;
-                    uint16_t mat = 0;
-                    if (r <= 1u) {
-                        ColumnInfo col = sampleColumn(tp, wx, wz);
-                        h = col.height;
-                        mat = col.surfaceMat;
-                    } else {
-                        // 2x2 ridge-preserving supersample for coarse outer rings (32..256 m)
-                        float q = 0.25f * ring.cellSize;
-                        ColumnInfo c0 = sampleColumn(tp, wx - q, wz - q);
-                        ColumnInfo c1 = sampleColumn(tp, wx + q, wz - q);
-                        ColumnInfo c2 = sampleColumn(tp, wx - q, wz + q);
-                        ColumnInfo c3 = sampleColumn(tp, wx + q, wz + q);
-                        float hAvg = 0.25f * (c0.height + c1.height + c2.height + c3.height);
-                        float hMax = std::max({c0.height, c1.height, c2.height, c3.height});
-                        h = 0.70f * hAvg + 0.30f * hMax;
-                        // Pick material from the highest tap so snowcaps & cliffs stay prominent
-                        const ColumnInfo *best = &c0;
-                        if (c1.height > best->height) best = &c1;
-                        if (c2.height > best->height) best = &c2;
-                        if (c3.height > best->height) best = &c3;
-                        mat = best->surfaceMat;
-                    }
-
-                    bool isWater = (h < tp.waterLevel);
-                    if (isWater) {
-                        h = tp.waterLevel;
-                        mat = 20;
-                    }
+                    uint32_t word = sampleHorizonCell(tp, r, ring.cellSize, wcx, wcz, h);
                     localMax = std::max(localMax, h);
-                    data.horizonBase[baseOff + horizonToroidalIndex(wcx, wcz)] = packHorizonTexel(h, mat, isWater);
+                    data.horizonBase[baseOff + horizonToroidalIndex(wcx, wcz)] = word;
                 }
             }
             threadMaxH[ti] = localMax;
@@ -428,58 +488,18 @@ void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
     for (float m : threadMaxH)
         globalMax = std::max(globalMax, m);
 
-    // Build exact conservative max-height mip pyramid (mips 1..6) for each ring
-    // Mip 1 (mx, mz) covers 2x2 base cells (2*mx..2*mx+1, 2*mz..2*mz+1),
-    // whose bilinear heights are bounded by the 3x3 corners (2*mx..2*mx+2, 2*mz..2*mz+2).
-    static constexpr uint32_t mipOffsets[VOXEL_HORIZON_MIPS] = {0, 16384, 20480, 21504, 21760, 21824};
-    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
-        const auto &ring = data.uniforms.horizonRings[r];
-        const uint32_t baseOff = ring.baseOffset;
-        const uint32_t mipBase = ring.mipOffset;
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r)
+        rebuildHorizonRingMips(data, r);
 
-        // Mip 1: 128 x 128
-        for (uint32_t mz = 0; mz < 128; ++mz) {
-            for (uint32_t mx = 0; mx < 128; ++mx) {
-                float mh = -1024.0f;
-                for (uint32_t dz = 0; dz <= 2; ++dz) {
-                    int32_t cz = ring.originCell[1] + int32_t(std::min(2u * mz + dz, VOXEL_HORIZON_SIZE - 1u));
-                    for (uint32_t dx = 0; dx <= 2; ++dx) {
-                        int32_t cx = ring.originCell[0] + int32_t(std::min(2u * mx + dx, VOXEL_HORIZON_SIZE - 1u));
-                        float h = unpackHorizonHeight(data.horizonBase[baseOff + horizonToroidalIndex(cx, cz)]);
-                        mh = std::max(mh, h);
-                    }
-                }
-                data.horizonMips[mipBase + mipOffsets[0] + (mz << 7) + mx] = mh;
-            }
-        }
-        // Mips 2..6: 64, 32, 16, 8, 4
-        for (uint32_t m = 1; m < VOXEL_HORIZON_MIPS; ++m) {
-            uint32_t dim = 128u >> m;
-            uint32_t prevDim = dim << 1;
-            uint32_t prevOff = mipBase + mipOffsets[m - 1];
-            uint32_t curOff = mipBase + mipOffsets[m];
-            for (uint32_t mz = 0; mz < dim; ++mz) {
-                for (uint32_t mx = 0; mx < dim; ++mx) {
-                    uint32_t px = mx << 1, pz = mz << 1;
-                    float a = data.horizonMips[prevOff + pz * prevDim + px];
-                    float b = data.horizonMips[prevOff + pz * prevDim + px + 1];
-                    float c = data.horizonMips[prevOff + (pz + 1) * prevDim + px];
-                    float d = data.horizonMips[prevOff + (pz + 1) * prevDim + px + 1];
-                    data.horizonMips[curOff + mz * dim + mx] = std::max({a, b, c, d});
-                }
-            }
-        }
-    }
-
-    data.uniforms.horizonMaxDist = data.uniforms.horizonRings[VOXEL_HORIZON_RINGS - 1].halfExtent - 12.0f;
-    data.uniforms.horizonMaxHeight = globalMax + 0.5f;
+    data.uniforms.horizonMaxDist = data.uniforms.horizonRings[VOXEL_HORIZON_RINGS - 1].halfExtent;
+    data.uniforms.horizonMaxHeight = globalMax + 4.0f;
     data.uniforms.horizonWaterLevel = tp.waterLevel;
     data.uniforms.horizonEnabled = 1u;
-
+    data.stats.horizonVramBytes =
+        data.horizonBase.size() * sizeof(uint32_t) + data.horizonMips.size() * sizeof(float);
     data.stats.horizonGenMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    data.stats.horizonVramBytes = data.horizonBase.size() * sizeof(uint32_t) +
-                                  data.horizonMips.size() * sizeof(float);
 }
+
 
 void uploadDeviceBuffer(Context &ctx, Buffer &dst, VkBufferUsageFlags usage, const void *data, VkDeviceSize bytes) {
     if (bytes == 0)
@@ -512,6 +532,146 @@ void uploadDeviceBuffer(Context &ctx, Buffer &dst, VkBufferUsageFlags usage, con
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &csi, 0, nullptr};
     ctx.submitOne(si);
     VK(vkQueueWaitIdle(ctx.queue));
+}
+
+
+void initDeviceBufferWithCapacity(Context &ctx, Buffer &dst, VkBufferUsageFlags usage,
+                                  const void *data, VkDeviceSize initBytes, VkDeviceSize capBytes) {
+    if (capBytes < 16)
+        capBytes = 16;
+    if (initBytes > capBytes)
+        initBytes = capBytes;
+    dst.init(ctx, capBytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    if (initBytes == 0)
+        return;
+
+    Buffer staging;
+    staging.init(ctx, initBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    if (data)
+        std::memcpy(staging.mapped, data, initBytes);
+    else
+        std::memset(staging.mapped, 0, initBytes);
+
+    Handle<VkCommandPool, vkDestroyCommandPool> pool;
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.family};
+    VK(vkCreateCommandPool(ctx.device, &pci, nullptr, pool.put(ctx.device)));
+    VkCommandBuffer cmd{};
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
+                                   VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(ctx.device, &ai, &cmd));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK(vkBeginCommandBuffer(cmd, &bi));
+    VkBufferCopy region{0, 0, initBytes};
+    vkCmdCopyBuffer(cmd, staging.buffer, dst.buffer, 1, &region);
+    VK(vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    Handle<VkFence, vkDestroyFence> fence;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(ctx.device, &fci, nullptr, fence.put(ctx.device)));
+    VK(vkQueueSubmit(ctx.queue, 1, &si, fence));
+    VK(vkWaitForFences(ctx.device, 1, &fence.h, VK_TRUE, UINT64_MAX));
+}
+
+struct SlabDirWrite {
+    uint32_t dirIdx;
+    int32_t wbx, wby, wbz;
+    uint32_t entry;
+};
+
+struct SlabOut {
+    std::vector<VoxelBrick> bricks;
+    std::vector<uint32_t> matData;
+    std::vector<SlabDirWrite> writes;
+    VoxelStats stats{};
+};
+
+void generateSlabRange(const TerrainParams &tp, uint32_t lvl, float bs, float vs, uint32_t dirOffset,
+                       const int32_t oldOrigin[3], const int32_t newOrigin[3],
+                       uint32_t zStart, uint32_t zEnd, bool fullLevel, SlabOut &out) {
+    uint8_t occ[512];
+    uint16_t mats[512];
+    ColumnInfo cols[64];
+
+    for (uint32_t bz = zStart; bz < zEnd; ++bz) {
+        int32_t wbz = newOrigin[2] + int32_t(bz);
+        bool zNew = fullLevel || (wbz < oldOrigin[2] || wbz >= oldOrigin[2] + int32_t(VOXEL_GRID_Z));
+        for (uint32_t bx = 0; bx < VOXEL_GRID_X; ++bx) {
+            int32_t wbx = newOrigin[0] + int32_t(bx);
+            bool xzNew = zNew || (wbx < oldOrigin[0] || wbx >= oldOrigin[0] + int32_t(VOXEL_GRID_X));
+            if (!xzNew && newOrigin[1] == oldOrigin[1])
+                continue;
+
+            float minH = 1e9f, maxH = -1e9f;
+            for (uint32_t lz = 0; lz < 8; ++lz) {
+                float wz = float(wbz) * bs + (float(lz) + 0.5f) * vs;
+                for (uint32_t lx = 0; lx < 8; ++lx) {
+                    float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
+                    auto c = sampleColumn(tp, wx, wz);
+                    cols[lz * 8 + lx] = c;
+                    minH = std::min(minH, c.height);
+                    maxH = std::max(maxH, c.height);
+                }
+            }
+            float minSurfaceY = std::min(minH - (lvl <= 2 ? 9.0f : 1.0f), tp.waterLevel - 1.0f);
+            float maxSurfaceY = std::max(maxH + (lvl <= 2 ? 12.0f : 1.0f), tp.waterLevel + 1.0f);
+            if (lvl <= 2) {
+                float adx = float(wbx) * bs - tp.archCx;
+                float adz = float(wbz) * bs - tp.archCz;
+                if (adx * adx + adz * adz < (tp.archRadius + tp.archThick + bs + 4.0f) *
+                                                (tp.archRadius + tp.archThick + bs + 4.0f)) {
+                    maxSurfaceY = std::max(maxSurfaceY, maxH + tp.archRadius + tp.archThick + 4.0f);
+                }
+            }
+
+            for (uint32_t by = 0; by < VOXEL_GRID_Y; ++by) {
+                int32_t wby = newOrigin[1] + int32_t(by);
+                if (!xzNew && wby >= oldOrigin[1] && wby < oldOrigin[1] + int32_t(VOXEL_GRID_Y))
+                    continue;
+                float y0 = float(wby) * bs;
+                float y1 = y0 + bs;
+                if (y0 > maxSurfaceY)
+                    continue;
+                if (y1 < minSurfaceY) {
+                    uint16_t rock = cols[36].rockMat;
+                    uint32_t dIdx = dirOffset + toroidalDirIndex(wbx, wby, wbz);
+                    out.writes.push_back({dIdx, wbx, wby, wbz, VOXEL_SOLID_BIT | uint32_t(rock)});
+                    ++out.stats.solidBricks;
+                    continue;
+                }
+
+                std::memset(occ, 0, sizeof(occ));
+                bool anyOcc = false;
+                for (uint32_t ly = 0; ly < 8; ++ly) {
+                    float wy = y0 + (float(ly) + 0.5f) * vs;
+                    for (uint32_t lz = 0; lz < 8; ++lz) {
+                        float wz = float(wbz) * bs + (float(lz) + 0.5f) * vs;
+                        for (uint32_t lx = 0; lx < 8; ++lx) {
+                            float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
+                            uint16_t mat = 0;
+                            if (evalVoxel(tp, cols[lz * 8 + lx], wx, wy, wz, lvl, mat)) {
+                                uint32_t idx = (ly << 6) | (lz << 3) | lx;
+                                occ[idx] = 1;
+                                mats[idx] = mat;
+                                anyOcc = true;
+                            }
+                        }
+                    }
+                }
+                if (anyOcc) {
+                    uint32_t entry = packVoxelBrick(occ, mats, out.bricks, out.matData, &out.stats);
+                    if (entry) {
+                        uint32_t dIdx = dirOffset + toroidalDirIndex(wbx, wby, wbz);
+                        out.writes.push_back({dIdx, wbx, wby, wbz, entry});
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -737,7 +897,7 @@ void rebuildVoxelMacroOccupancy(VoxelWorldData &data) {
     }
 }
 
-VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
+static VoxelWorldData generateProceduralVoxelWorldImpl(uint64_t seed, bool customCenter, vec3 center) {
     auto t0 = Clock::now();
     VoxelWorldData data{};
     data.stats.seed = seed;
@@ -755,109 +915,28 @@ VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
         info.voxelSize = VOXEL_BASE_SIZE * info.brickSize;
         info.invBrickSize = 1.0f / info.brickSize;
         info.dirOffset = lvl * VOXEL_LEVEL_CELLS;
-        info.originBrick[0] = -int32_t(VOXEL_GRID_X / 2);
-        info.originBrick[1] = -int32_t(VOXEL_GRID_Y / 4);
-        info.originBrick[2] = -int32_t(VOXEL_GRID_Z / 2);
+        if (customCenter) {
+            computeIdealOriginBrick(center, info.invBrickSize, info.originBrick);
+        } else {
+            info.originBrick[0] = -int32_t(VOXEL_GRID_X / 2);
+            info.originBrick[1] = -int32_t(VOXEL_GRID_Y / 4);
+            info.originBrick[2] = -int32_t(VOXEL_GRID_Z / 2);
+        }
     }
-
-    struct ThreadOut {
-        std::vector<VoxelBrick> bricks;
-        std::vector<uint32_t> matData;
-        struct DirWrite {
-            uint32_t dirIdx;
-            uint32_t entry;
-        };
-        std::vector<DirWrite> writes;
-        VoxelStats stats{};
-    };
 
     const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     for (uint32_t lvl = 0; lvl < VOXEL_LEVELS; ++lvl) {
         const auto &info = data.uniforms.levels[lvl];
-        const float bs = info.brickSize;
-        const float vs = info.voxelSize;
-        std::vector<ThreadOut> outs(numThreads);
+        std::vector<SlabOut> outs(numThreads);
         std::vector<std::thread> workers;
         workers.reserve(numThreads);
 
         for (uint32_t tid = 0; tid < numThreads; ++tid) {
             workers.emplace_back([&, tid]() {
-                auto &out = outs[tid];
-                uint8_t occ[512];
-                uint16_t mats[512];
-                ColumnInfo cols[64];
-
                 uint32_t zStart = (VOXEL_GRID_Z * tid) / numThreads;
                 uint32_t zEnd = (VOXEL_GRID_Z * (tid + 1)) / numThreads;
-
-                for (uint32_t bz = zStart; bz < zEnd; ++bz) {
-                    int32_t wbz = info.originBrick[2] + int32_t(bz);
-                    for (uint32_t bx = 0; bx < VOXEL_GRID_X; ++bx) {
-                        int32_t wbx = info.originBrick[0] + int32_t(bx);
-                        float minH = 1e9f, maxH = -1e9f;
-                        for (uint32_t lz = 0; lz < 8; ++lz) {
-                            float wz = float(wbz) * bs + (float(lz) + 0.5f) * vs;
-                            for (uint32_t lx = 0; lx < 8; ++lx) {
-                                float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
-                                auto c = sampleColumn(tp, wx, wz);
-                                cols[lz * 8 + lx] = c;
-                                minH = std::min(minH, c.height);
-                                maxH = std::max(maxH, c.height);
-                            }
-                        }
-                        float minSurfaceY = std::min(minH - (lvl <= 2 ? 9.0f : 1.0f), tp.waterLevel - 1.0f);
-                        float maxSurfaceY = std::max(maxH + (lvl <= 2 ? 12.0f : 1.0f), tp.waterLevel + 1.0f);
-                        if (lvl <= 2) {
-                            float adx = float(wbx) * bs - tp.archCx;
-                            float adz = float(wbz) * bs - tp.archCz;
-                            if (adx * adx + adz * adz < (tp.archRadius + tp.archThick + bs + 4.0f) *
-                                                            (tp.archRadius + tp.archThick + bs + 4.0f)) {
-                                maxSurfaceY = std::max(maxSurfaceY, maxH + tp.archRadius + tp.archThick + 4.0f);
-                            }
-                        }
-
-                        for (uint32_t by = 0; by < VOXEL_GRID_Y; ++by) {
-                            int32_t wby = info.originBrick[1] + int32_t(by);
-                            float y0 = float(wby) * bs;
-                            float y1 = y0 + bs;
-                            if (y0 > maxSurfaceY)
-                                continue;
-                            if (y1 < minSurfaceY) {
-                                uint16_t rock = cols[36].rockMat;
-                                uint32_t dIdx = info.dirOffset + toroidalDirIndex(wbx, wby, wbz);
-                                out.writes.push_back({dIdx, VOXEL_SOLID_BIT | uint32_t(rock)});
-                                ++out.stats.solidBricks;
-                                continue;
-                            }
-
-                            std::memset(occ, 0, sizeof(occ));
-                            bool anyOcc = false;
-                            for (uint32_t ly = 0; ly < 8; ++ly) {
-                                float wy = y0 + (float(ly) + 0.5f) * vs;
-                                for (uint32_t lz = 0; lz < 8; ++lz) {
-                                    float wz = float(wbz) * bs + (float(lz) + 0.5f) * vs;
-                                    for (uint32_t lx = 0; lx < 8; ++lx) {
-                                        float wx = float(wbx) * bs + (float(lx) + 0.5f) * vs;
-                                        uint16_t mat = 0;
-                                        if (evalVoxel(tp, cols[lz * 8 + lx], wx, wy, wz, lvl, mat)) {
-                                            uint32_t idx = (ly << 6) | (lz << 3) | lx;
-                                            occ[idx] = 1;
-                                            mats[idx] = mat;
-                                            anyOcc = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if (anyOcc) {
-                                uint32_t entry = packVoxelBrick(occ, mats, out.bricks, out.matData, &out.stats);
-                                if (entry) {
-                                    uint32_t dIdx = info.dirOffset + toroidalDirIndex(wbx, wby, wbz);
-                                    out.writes.push_back({dIdx, entry});
-                                }
-                            }
-                        }
-                    }
-                }
+                generateSlabRange(tp, lvl, info.brickSize, info.voxelSize, info.dirOffset,
+                                  info.originBrick, info.originBrick, zStart, zEnd, true, outs[tid]);
             });
         }
         for (auto &w : workers)
@@ -890,7 +969,7 @@ VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
     }
 
     rebuildVoxelMacroOccupancy(data);
-    generateHorizonRings(tp, data);
+    generateHorizonRingsAt(tp, data, customCenter, center);
 
     float eyeX = -tp.archCx * 1.4f + 16.0f;
     float eyeZ = -tp.archCz * 1.4f + 22.0f;
@@ -908,6 +987,14 @@ VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
                            data.stats.horizonVramBytes +
                            sizeof(VoxelUniforms) * VERA_IN_FLIGHT;
     return data;
+}
+
+VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
+    return generateProceduralVoxelWorldImpl(seed, false, vec3(0.0f));
+}
+
+VoxelWorldData generateProceduralVoxelWorldAt(uint64_t seed, vec3 center) {
+    return generateProceduralVoxelWorldImpl(seed, true, center);
 }
 
 VoxelWorldData buildTestVoxelWorld() {
@@ -1223,9 +1310,12 @@ VoxelHitCPU voxelTraceCPU(const VoxelWorldData &w, vec3 origin, vec3 dir,
 
             uint32_t midx = toroidalMacroIndex(wbx, wby, wbz);
             if ((macro[midx >> 5] & (1u << (midx & 31u))) == 0u) {
-                glm::ivec3 bound(step.x > 0 ? ((bc.x | 3) + 1) : (bc.x & ~3),
-                                 step.y > 0 ? ((bc.y | 3) + 1) : (bc.y & ~3),
-                                 step.z > 0 ? ((bc.z | 3) + 1) : (bc.z & ~3));
+                glm::ivec3 wbBound(step.x > 0 ? ((wbx | 3) + 1) : (wbx & ~3),
+                                   step.y > 0 ? ((wby | 3) + 1) : (wby & ~3),
+                                   step.z > 0 ? ((wbz | 3) + 1) : (wbz & ~3));
+                glm::ivec3 bound = glm::clamp(wbBound - glm::ivec3(lv.originBrick[0], lv.originBrick[1], lv.originBrick[2]),
+                                              glm::ivec3(0),
+                                              glm::ivec3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z));
                 vec3 tb = boundaryTCPU(origin, lvMin + vec3(bound) * lv.brickSize, dir, invDir);
                 uint32_t a = (tb.x <= tb.y && tb.x <= tb.z) ? 0u : (tb.y <= tb.z ? 1u : 2u);
                 float tJump = tb[a];
@@ -1306,18 +1396,434 @@ VoxelHitCPU voxelTraceCPU(const VoxelWorldData &w, vec3 origin, vec3 dir,
     return res;
 }
 
+struct VoxelStreamState {
+    static constexpr uint32_t MACRO_CELLS = VOXEL_MACRO_X * VOXEL_MACRO_Y * VOXEL_MACRO_Z;
+    static constexpr VkDeviceSize INITIAL_STAGING_BYTES = 4u * 1024u * 1024u;
+
+    TerrainParams tp{};
+    bool enabled = false;
+
+    // Fixed-capacity pool allocators with VERA_IN_FLIGHT-safe retire rings
+    uint32_t brickCapacity = 0;
+    uint32_t brickWatermark = 0;
+    uint32_t activeBricks = 0;
+    uint32_t matCapacity = 0;
+    uint32_t matWatermark = 0;
+    std::vector<uint32_t> freeBricks;
+    std::vector<uint32_t> freeMat34;
+    std::vector<uint32_t> freeMat128;
+    std::vector<uint32_t> retiredBricks[VERA_IN_FLIGHT];
+    std::vector<uint32_t> retiredMat34[VERA_IN_FLIGHT];
+    std::vector<uint32_t> retiredMat128[VERA_IN_FLIGHT];
+    uint32_t poolOverflows = 0;
+
+    // Exact per-macro-cell occupancy counts for O(1) incremental macroOcc updates
+    uint8_t macroCount[VOXEL_LEVELS][MACRO_CELLS]{};
+
+    // Per-slot host-visible staging ring
+    Buffer stagingBuf[VERA_IN_FLIGHT];
+
+    // Counters
+    uint64_t slabsCompleted = 0;
+    uint64_t horizonStripsCompleted = 0;
+    uint64_t teleports = 0;
+    uint64_t stagedBytesTotal = 0;
+
+    // Background worker thread pool
+    struct PendingJob {
+        bool isHorizon = false;
+        uint64_t gen = 0;
+        uint32_t index = 0; // lvl or ring
+        int32_t oldOrigin[3]{};
+        int32_t newOrigin[3]{};
+        float size = 1.0f;
+        float voxelSize = 0.125f;
+        uint32_t dirOffset = 0;
+    };
+    struct CompletedSlab {
+        uint64_t gen = 0;
+        uint32_t lvl = 0;
+        int32_t oldOrigin[3]{};
+        int32_t newOrigin[3]{};
+        SlabOut out;
+    };
+    struct CompletedHorizon {
+        uint64_t gen = 0;
+        uint32_t ring = 0;
+        int32_t oldOrigin[2]{};
+        int32_t newOrigin[2]{};
+        std::vector<std::pair<uint32_t, uint32_t>> writes;
+        float maxH = -1024.0f;
+    };
+
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cvWork;
+    std::condition_variable cvIdle;
+    bool stop = false;
+    uint32_t activeWorkers = 0;
+    uint64_t generation = 1;
+    std::deque<PendingJob> jobQueue;
+    std::deque<CompletedSlab> completedSlabs;
+    std::deque<CompletedHorizon> completedHorizons;
+    bool levelPending[VOXEL_LEVELS]{};
+    bool ringPending[VOXEL_HORIZON_RINGS]{};
+
+    struct FrameStager {
+        uint8_t *dst = nullptr;
+        VkDeviceSize capacity = 0;
+        VkDeviceSize used = 0;
+        std::vector<VkBufferCopy> dirCopies;
+        std::vector<VkBufferCopy> brickCopies;
+        std::vector<VkBufferCopy> matCopies;
+        std::vector<VkBufferCopy> hBaseCopies;
+        std::vector<VkBufferCopy> hMipCopies;
+
+        void stage(const void *src, VkDeviceSize bytes, VkDeviceSize dstOffset, std::vector<VkBufferCopy> &list) {
+            if (bytes == 0)
+                return;
+            used = (used + 3u) & ~VkDeviceSize(3u);
+            if (used + bytes > capacity)
+                return;
+            VkDeviceSize srcOff = used;
+            std::memcpy(dst + srcOff, src, size_t(bytes));
+            used += bytes;
+            if (!list.empty()) {
+                auto &prev = list.back();
+                if (prev.srcOffset + prev.size == srcOff && prev.dstOffset + prev.size == dstOffset) {
+                    prev.size += bytes;
+                    return;
+                }
+            }
+            list.push_back({srcOff, dstOffset, bytes});
+        }
+    };
+
+    ~VoxelStreamState() { stopWorkers(); }
+
+    void startWorkers() {
+        uint32_t n = std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 2u));
+        workers.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            workers.emplace_back([this]() { workerLoop(); });
+        }
+    }
+
+    void stopWorkers() {
+        if (workers.empty())
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+            jobQueue.clear();
+        }
+        cvWork.notify_all();
+        for (auto &t : workers) {
+            if (t.joinable())
+                t.join();
+        }
+        workers.clear();
+    }
+
+    void cancelAndDrainWorkers() {
+        std::unique_lock<std::mutex> lk(mtx);
+        ++generation;
+        jobQueue.clear();
+        cvIdle.wait(lk, [this]() { return activeWorkers == 0; });
+        completedSlabs.clear();
+        completedHorizons.clear();
+        for (bool &p : levelPending) p = false;
+        for (bool &p : ringPending) p = false;
+    }
+
+    void workerLoop() {
+        for (;;) {
+            PendingJob job{};
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cvWork.wait(lk, [this]() { return stop || !jobQueue.empty(); });
+                if (stop)
+                    return;
+                job = jobQueue.front();
+                jobQueue.pop_front();
+                ++activeWorkers;
+            }
+
+            if (!job.isHorizon) {
+                CompletedSlab res{};
+                res.gen = job.gen;
+                res.lvl = job.index;
+                std::memcpy(res.oldOrigin, job.oldOrigin, sizeof(res.oldOrigin));
+                std::memcpy(res.newOrigin, job.newOrigin, sizeof(res.newOrigin));
+                generateSlabRange(tp, job.index, job.size, job.voxelSize, job.dirOffset,
+                                  job.oldOrigin, job.newOrigin, 0, VOXEL_GRID_Z, false, res.out);
+                std::lock_guard<std::mutex> lk(mtx);
+                if (res.gen == generation)
+                    completedSlabs.push_back(std::move(res));
+                if (--activeWorkers == 0 && jobQueue.empty())
+                    cvIdle.notify_all();
+            } else {
+                CompletedHorizon res{};
+                res.gen = job.gen;
+                res.ring = job.index;
+                res.oldOrigin[0] = job.oldOrigin[0];
+                res.oldOrigin[1] = job.oldOrigin[1];
+                res.newOrigin[0] = job.newOrigin[0];
+                res.newOrigin[1] = job.newOrigin[1];
+                res.maxH = tp.waterLevel;
+                for (uint32_t iz = 0; iz < VOXEL_HORIZON_SIZE; ++iz) {
+                    int32_t wcz = res.newOrigin[1] + int32_t(iz);
+                    bool zNew = (wcz < res.oldOrigin[1] || wcz >= res.oldOrigin[1] + int32_t(VOXEL_HORIZON_SIZE));
+                    for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
+                        int32_t wcx = res.newOrigin[0] + int32_t(ix);
+                        if (!zNew && wcx >= res.oldOrigin[0] && wcx < res.oldOrigin[0] + int32_t(VOXEL_HORIZON_SIZE))
+                            continue;
+                        float h = 0.0f;
+                        uint32_t word = sampleHorizonCell(tp, res.ring, job.size, wcx, wcz, h);
+                        res.maxH = std::max(res.maxH, h);
+                        res.writes.push_back({horizonToroidalIndex(wcx, wcz), word});
+                    }
+                }
+                std::lock_guard<std::mutex> lk(mtx);
+                if (res.gen == generation)
+                    completedHorizons.push_back(std::move(res));
+                if (--activeWorkers == 0 && jobQueue.empty())
+                    cvIdle.notify_all();
+            }
+        }
+    }
+
+    void reclaimSlot(uint32_t slot) {
+        if (!retiredBricks[slot].empty()) {
+            freeBricks.insert(freeBricks.end(), retiredBricks[slot].begin(), retiredBricks[slot].end());
+            retiredBricks[slot].clear();
+        }
+        if (!retiredMat34[slot].empty()) {
+            freeMat34.insert(freeMat34.end(), retiredMat34[slot].begin(), retiredMat34[slot].end());
+            retiredMat34[slot].clear();
+        }
+        if (!retiredMat128[slot].empty()) {
+            freeMat128.insert(freeMat128.end(), retiredMat128[slot].begin(), retiredMat128[slot].end());
+            retiredMat128[slot].clear();
+        }
+    }
+
+    uint32_t allocBrick() {
+        if (!freeBricks.empty()) {
+            uint32_t idx = freeBricks.back();
+            freeBricks.pop_back();
+            return idx;
+        }
+        if (brickWatermark < brickCapacity)
+            return brickWatermark++;
+        return UINT32_MAX;
+    }
+
+    uint32_t allocMat(uint32_t words) {
+        if (words == 34u && !freeMat34.empty()) {
+            uint32_t off = freeMat34.back();
+            freeMat34.pop_back();
+            return off;
+        }
+        if (words == 128u && !freeMat128.empty()) {
+            uint32_t off = freeMat128.back();
+            freeMat128.pop_back();
+            return off;
+        }
+        if (matWatermark + words <= matCapacity) {
+            uint32_t off = matWatermark;
+            matWatermark += words;
+            return off;
+        }
+        return UINT32_MAX;
+    }
+
+    void setDirEntry(VoxelWorldData &cpu, uint32_t lvl, int32_t wx, int32_t wy, int32_t wz,
+                     uint32_t newEntry, uint32_t slot) {
+        uint32_t dIdx = cpu.uniforms.levels[lvl].dirOffset + toroidalDirIndex(wx, wy, wz);
+        uint32_t oldEntry = cpu.directory[dIdx];
+        if (oldEntry == newEntry)
+            return;
+
+        if (oldEntry != 0u && (oldEntry & VOXEL_SOLID_BIT) == 0u) {
+            uint32_t bIdx = oldEntry - 1u;
+            const auto &b = cpu.bricks[bIdx];
+            uint32_t mode = (b.flags >> 8) & 3u;
+            if (mode == 1u)
+                retiredMat34[slot].push_back(b.matOffset);
+            else if (mode == 2u)
+                retiredMat128[slot].push_back(b.matOffset);
+            retiredBricks[slot].push_back(bIdx);
+            if (activeBricks > 0)
+                --activeBricks;
+        }
+
+        cpu.directory[dIdx] = newEntry;
+
+        uint32_t midx = toroidalMacroIndex(wx, wy, wz);
+        uint32_t *macro = cpu.uniforms.macroOcc + lvl * VOXEL_MACRO_WORDS;
+        if (oldEntry == 0u && newEntry != 0u) {
+            if (++macroCount[lvl][midx] == 1u)
+                macro[midx >> 5] |= 1u << (midx & 31u);
+        } else if (oldEntry != 0u && newEntry == 0u) {
+            if (macroCount[lvl][midx] > 0 && --macroCount[lvl][midx] == 0u)
+                macro[midx >> 5] &= ~(1u << (midx & 31u));
+        }
+    }
+
+    void evictSlab(VoxelWorldData &cpu, uint32_t lvl, const int32_t oldOrigin[3],
+                   const int32_t newOrigin[3], uint32_t slot) {
+        for (uint32_t by = 0; by < VOXEL_GRID_Y; ++by) {
+            int32_t wy = oldOrigin[1] + int32_t(by);
+            bool yKeep = (wy >= newOrigin[1] && wy < newOrigin[1] + int32_t(VOXEL_GRID_Y));
+            for (uint32_t bz = 0; bz < VOXEL_GRID_Z; ++bz) {
+                int32_t wz = oldOrigin[2] + int32_t(bz);
+                bool yzKeep = yKeep && (wz >= newOrigin[2] && wz < newOrigin[2] + int32_t(VOXEL_GRID_Z));
+                for (uint32_t bx = 0; bx < VOXEL_GRID_X; ++bx) {
+                    int32_t wx = oldOrigin[0] + int32_t(bx);
+                    if (yzKeep && wx >= newOrigin[0] && wx < newOrigin[0] + int32_t(VOXEL_GRID_X))
+                        continue;
+                    setDirEntry(cpu, lvl, wx, wy, wz, 0u, slot);
+                }
+            }
+        }
+    }
+
+    void installSlab(VoxelWorldData &cpu, uint32_t lvl, const int32_t oldOrigin[3],
+                     const int32_t newOrigin[3], const SlabOut &slab, uint32_t slot, FrameStager &stager) {
+        evictSlab(cpu, lvl, oldOrigin, newOrigin, slot);
+
+        for (const auto &w : slab.writes) {
+            uint32_t entry = w.entry;
+            if (entry != 0u && (entry & VOXEL_SOLID_BIT) == 0u) {
+                VoxelBrick b = slab.bricks[entry - 1u];
+                uint32_t mode = (b.flags >> 8) & 3u;
+                if (mode == 1u || mode == 2u) {
+                    uint32_t words = (mode == 1u) ? 34u : 128u;
+                    uint32_t dstMat = allocMat(words);
+                    if (dstMat != UINT32_MAX) {
+                        std::memcpy(&cpu.matData[dstMat], &slab.matData[b.matOffset], words * sizeof(uint32_t));
+                        stager.stage(&cpu.matData[dstMat], words * sizeof(uint32_t),
+                                     VkDeviceSize(dstMat) * sizeof(uint32_t), stager.matCopies);
+                        b.matOffset = dstMat;
+                    } else {
+                        ++poolOverflows;
+                        uint16_t fallbackMat = (mode == 1u) ? uint16_t(slab.matData[b.matOffset] & 0x7fffu)
+                                                            : uint16_t(slab.matData[b.matOffset] & 0xffu);
+                        b.flags = (b.flags & 0xffu) | (0u << 8) | (uint32_t(fallbackMat) << 16);
+                        b.matOffset = 0u;
+                    }
+                }
+                uint32_t dstBrick = allocBrick();
+                if (dstBrick != UINT32_MAX) {
+                    cpu.bricks[dstBrick] = b;
+                    stager.stage(&cpu.bricks[dstBrick], sizeof(VoxelBrick),
+                                 VkDeviceSize(dstBrick) * sizeof(VoxelBrick), stager.brickCopies);
+                    entry = dstBrick + 1u;
+                    ++activeBricks;
+                } else {
+                    ++poolOverflows;
+                    uint16_t fallbackMat = uint16_t((b.flags >> 16) & 0x7fffu);
+                    entry = VOXEL_SOLID_BIT | uint32_t(fallbackMat);
+                }
+            }
+            setDirEntry(cpu, lvl, w.wbx, w.wby, w.wbz, entry, slot);
+        }
+
+        auto &lv = cpu.uniforms.levels[lvl];
+        lv.originBrick[0] = newOrigin[0];
+        lv.originBrick[1] = newOrigin[1];
+        lv.originBrick[2] = newOrigin[2];
+
+        stager.stage(&cpu.directory[lv.dirOffset], VkDeviceSize(VOXEL_LEVEL_CELLS) * sizeof(uint32_t),
+                     VkDeviceSize(lv.dirOffset) * sizeof(uint32_t), stager.dirCopies);
+        ++slabsCompleted;
+    }
+
+    void installHorizon(VoxelWorldData &cpu, uint32_t r, const int32_t newOrigin[2],
+                        const std::vector<std::pair<uint32_t, uint32_t>> &writes, float maxH,
+                        FrameStager &stager) {
+        auto &ring = cpu.uniforms.horizonRings[r];
+        for (const auto &kv : writes)
+            cpu.horizonBase[ring.baseOffset + kv.first] = kv.second;
+        ring.originCell[0] = newOrigin[0];
+        ring.originCell[1] = newOrigin[1];
+        cpu.uniforms.horizonMaxHeight = std::max(cpu.uniforms.horizonMaxHeight, maxH + 4.0f);
+        rebuildHorizonRingMips(cpu, r);
+
+        stager.stage(&cpu.horizonBase[ring.baseOffset], VkDeviceSize(VOXEL_HORIZON_TEXELS) * sizeof(uint32_t),
+                     VkDeviceSize(ring.baseOffset) * sizeof(uint32_t), stager.hBaseCopies);
+        stager.stage(&cpu.horizonMips[ring.mipOffset], VkDeviceSize(VOXEL_HORIZON_MIP_CELLS) * sizeof(float),
+                     VkDeviceSize(ring.mipOffset) * sizeof(float), stager.hMipCopies);
+        ++horizonStripsCompleted;
+    }
+};
+
+VoxelWorldGPU::VoxelWorldGPU() = default;
+VoxelWorldGPU::~VoxelWorldGPU() = default;
+
 void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
     cpu = std::move(data);
+    stream = std::make_unique<VoxelStreamState>();
+    const bool enableStream = (cpu.horizonBase.size() >= VOXEL_HORIZON_RINGS * VOXEL_HORIZON_TEXELS);
+    stream->enabled = enableStream;
+
     uploadDeviceBuffer(ctx, directoryBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        cpu.directory.data(), cpu.directory.size() * sizeof(uint32_t));
+
     if (cpu.bricks.empty())
         cpu.bricks.push_back(VoxelBrick{});
-    uploadDeviceBuffer(ctx, brickBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                       cpu.bricks.data(), cpu.bricks.size() * sizeof(VoxelBrick));
     if (cpu.matData.empty())
         cpu.matData.push_back(0u);
-    uploadDeviceBuffer(ctx, matDataBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                       cpu.matData.data(), cpu.matData.size() * sizeof(uint32_t));
+
+    if (enableStream) {
+        stream->tp = makeTerrainParams(cpu.stats.seed);
+        stream->brickWatermark = uint32_t(cpu.bricks.size());
+        stream->activeBricks = stream->brickWatermark;
+        stream->brickCapacity = std::max<uint32_t>((stream->brickWatermark * 5u) / 2u, 200000u);
+        stream->matWatermark = uint32_t(cpu.matData.size());
+        stream->matCapacity = std::max<uint32_t>((stream->matWatermark * 5u) / 2u, 6500000u);
+
+        cpu.bricks.resize(stream->brickCapacity);
+        cpu.matData.resize(stream->matCapacity);
+
+        initDeviceBufferWithCapacity(ctx, brickBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                     cpu.bricks.data(), VkDeviceSize(stream->brickWatermark) * sizeof(VoxelBrick),
+                                     VkDeviceSize(stream->brickCapacity) * sizeof(VoxelBrick));
+        initDeviceBufferWithCapacity(ctx, matDataBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                     cpu.matData.data(), VkDeviceSize(stream->matWatermark) * sizeof(uint32_t),
+                                     VkDeviceSize(stream->matCapacity) * sizeof(uint32_t));
+
+        // Populate exact macro-cell occupancy counts from initial directory
+        std::memset(stream->macroCount, 0, sizeof(stream->macroCount));
+        for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
+            const auto &lv = cpu.uniforms.levels[lvl];
+            for (int32_t by = 0; by < int32_t(VOXEL_GRID_Y); ++by) {
+                for (int32_t bz = 0; bz < int32_t(VOXEL_GRID_Z); ++bz) {
+                    for (int32_t bx = 0; bx < int32_t(VOXEL_GRID_X); ++bx) {
+                        int32_t wx = lv.originBrick[0] + bx;
+                        int32_t wy = lv.originBrick[1] + by;
+                        int32_t wz = lv.originBrick[2] + bz;
+                        if (cpu.directory[lv.dirOffset + toroidalDirIndex(wx, wy, wz)] != 0u) {
+                            uint32_t midx = toroidalMacroIndex(wx, wy, wz);
+                            ++stream->macroCount[lvl][midx];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i)
+            stream->stagingBuf[i].init(ctx, VoxelStreamState::INITIAL_STAGING_BYTES,
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        stream->startWorkers();
+    } else {
+        uploadDeviceBuffer(ctx, brickBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           cpu.bricks.data(), cpu.bricks.size() * sizeof(VoxelBrick));
+        uploadDeviceBuffer(ctx, matDataBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           cpu.matData.data(), cpu.matData.size() * sizeof(uint32_t));
+    }
+
     uploadDeviceBuffer(ctx, paletteBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        cpu.palette.data(), cpu.palette.size() * sizeof(VoxelMaterial));
     uploadDeviceBuffer(ctx, openpbrBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -1338,6 +1844,320 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
     cpu.stats.vramBytes = vramBytes;
 }
 
+bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, vec3 eye, bool cameraCut) {
+    if (!stream || !stream->enabled)
+        return false;
+
+    auto &st = *stream;
+    // 1. Frame slot is guaranteed GPU-idle here: reclaim retired brick & matData slots from VERA_IN_FLIGHT frames ago
+    st.reclaimSlot(slot);
+
+    // 2. Check if this is a large teleport / camera_cut that warrants synchronous recentering
+    constexpr int32_t LEVEL_HYST = 4;
+    constexpr int32_t HORIZON_HYST = 2;
+    constexpr int32_t TELEPORT_BRICKS = 16;
+    constexpr int32_t TELEPORT_CELLS = 16;
+
+    int32_t idealBrick[VOXEL_LEVELS][3]{};
+    int32_t idealHorizon[VOXEL_HORIZON_RINGS][2]{};
+    bool isTeleport = false;
+    for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
+        const auto &lv = cpu.uniforms.levels[lvl];
+        computeIdealOriginBrick(eye, lv.invBrickSize, idealBrick[lvl]);
+        if (cameraCut) {
+            for (int a = 0; a < 3; ++a) {
+                if (std::abs(idealBrick[lvl][a] - lv.originBrick[a]) >= TELEPORT_BRICKS)
+                    isTeleport = true;
+            }
+        }
+    }
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        const auto &rg = cpu.uniforms.horizonRings[r];
+        computeIdealHorizonOrigin(eye, rg.invCellSize, idealHorizon[r]);
+        if (cameraCut) {
+            for (int a = 0; a < 2; ++a) {
+                if (std::abs(idealHorizon[r][a] - rg.originCell[a]) >= TELEPORT_CELLS)
+                    isTeleport = true;
+            }
+        }
+    }
+
+    VoxelStreamState::FrameStager stager{};
+    stager.dst = static_cast<uint8_t *>(st.stagingBuf[slot].mapped);
+    stager.capacity = st.stagingBuf[slot].size;
+
+    if (isTeleport) {
+        st.cancelAndDrainWorkers();
+        ++st.teleports;
+
+        const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        struct SyncLevelWork {
+            bool active = false;
+            int32_t oldOrigin[3]{};
+            int32_t newOrigin[3]{};
+            SlabOut combined;
+        };
+        SyncLevelWork lvlWork[VOXEL_LEVELS]{};
+        VkDeviceSize neededBytes = 0;
+
+        for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
+            const auto &lv = cpu.uniforms.levels[lvl];
+            bool shift = false;
+            for (int a = 0; a < 3; ++a) {
+                if (std::abs(idealBrick[lvl][a] - lv.originBrick[a]) >= LEVEL_HYST)
+                    shift = true;
+            }
+            if (!shift)
+                continue;
+            lvlWork[lvl].active = true;
+            std::memcpy(lvlWork[lvl].oldOrigin, lv.originBrick, sizeof(lv.originBrick));
+            std::memcpy(lvlWork[lvl].newOrigin, idealBrick[lvl], sizeof(idealBrick[lvl]));
+
+            bool fullLevel = false;
+            for (int a = 0; a < 3; ++a) {
+                int32_t dim = (a == 1) ? int32_t(VOXEL_GRID_Y) : int32_t(VOXEL_GRID_X);
+                if (std::abs(lvlWork[lvl].newOrigin[a] - lvlWork[lvl].oldOrigin[a]) >= dim)
+                    fullLevel = true;
+            }
+
+            std::vector<SlabOut> outs(numThreads);
+            std::vector<std::thread> ths;
+            ths.reserve(numThreads);
+            for (uint32_t tid = 0; tid < numThreads; ++tid) {
+                ths.emplace_back([&, tid]() {
+                    uint32_t z0 = (VOXEL_GRID_Z * tid) / numThreads;
+                    uint32_t z1 = (VOXEL_GRID_Z * (tid + 1)) / numThreads;
+                    generateSlabRange(st.tp, lvl, lv.brickSize, lv.voxelSize, lv.dirOffset,
+                                      lvlWork[lvl].oldOrigin, lvlWork[lvl].newOrigin, z0, z1, fullLevel, outs[tid]);
+                });
+            }
+            for (auto &t : ths)
+                t.join();
+
+            auto &comb = lvlWork[lvl].combined;
+            for (const auto &o : outs) {
+                uint32_t bBase = uint32_t(comb.bricks.size());
+                uint32_t mBase = uint32_t(comb.matData.size());
+                comb.matData.insert(comb.matData.end(), o.matData.begin(), o.matData.end());
+                for (auto b : o.bricks) {
+                    if (((b.flags >> 8) & 3u) != 0u)
+                        b.matOffset += mBase;
+                    comb.bricks.push_back(b);
+                }
+                for (auto w : o.writes) {
+                    if (w.entry != 0u && (w.entry & VOXEL_SOLID_BIT) == 0u)
+                        w.entry += bBase;
+                    comb.writes.push_back(w);
+                }
+            }
+            neededBytes += VkDeviceSize(VOXEL_LEVEL_CELLS) * sizeof(uint32_t) +
+                           VkDeviceSize(comb.bricks.size()) * sizeof(VoxelBrick) +
+                           VkDeviceSize(comb.matData.size()) * sizeof(uint32_t) + 1024u;
+        }
+
+        struct SyncHorizonWork {
+            bool active = false;
+            int32_t oldOrigin[2]{};
+            int32_t newOrigin[2]{};
+            std::vector<std::pair<uint32_t, uint32_t>> writes;
+            float maxH = -1024.0f;
+        };
+        SyncHorizonWork hWork[VOXEL_HORIZON_RINGS]{};
+        for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+            const auto &rg = cpu.uniforms.horizonRings[r];
+            if (std::abs(idealHorizon[r][0] - rg.originCell[0]) < HORIZON_HYST &&
+                std::abs(idealHorizon[r][1] - rg.originCell[1]) < HORIZON_HYST)
+                continue;
+            hWork[r].active = true;
+            hWork[r].oldOrigin[0] = rg.originCell[0];
+            hWork[r].oldOrigin[1] = rg.originCell[1];
+            hWork[r].newOrigin[0] = idealHorizon[r][0];
+            hWork[r].newOrigin[1] = idealHorizon[r][1];
+            hWork[r].maxH = st.tp.waterLevel;
+            for (uint32_t iz = 0; iz < VOXEL_HORIZON_SIZE; ++iz) {
+                int32_t wcz = hWork[r].newOrigin[1] + int32_t(iz);
+                bool zNew = (wcz < hWork[r].oldOrigin[1] || wcz >= hWork[r].oldOrigin[1] + int32_t(VOXEL_HORIZON_SIZE));
+                for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
+                    int32_t wcx = hWork[r].newOrigin[0] + int32_t(ix);
+                    if (!zNew && wcx >= hWork[r].oldOrigin[0] &&
+                        wcx < hWork[r].oldOrigin[0] + int32_t(VOXEL_HORIZON_SIZE))
+                        continue;
+                    float h = 0.0f;
+                    uint32_t word = sampleHorizonCell(st.tp, r, rg.cellSize, wcx, wcz, h);
+                    hWork[r].maxH = std::max(hWork[r].maxH, h);
+                    hWork[r].writes.push_back({horizonToroidalIndex(wcx, wcz), word});
+                }
+            }
+            neededBytes += VkDeviceSize(VOXEL_HORIZON_TEXELS) * sizeof(uint32_t) +
+                           VkDeviceSize(VOXEL_HORIZON_MIP_CELLS) * sizeof(float) + 512u;
+        }
+
+        if (neededBytes > st.stagingBuf[slot].size) {
+            VkDeviceSize newCap = std::max(neededBytes, st.stagingBuf[slot].size * 2u);
+            st.stagingBuf[slot].init(ctx, newCap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+            stager.dst = static_cast<uint8_t *>(st.stagingBuf[slot].mapped);
+            stager.capacity = st.stagingBuf[slot].size;
+        }
+
+        for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
+            if (lvlWork[lvl].active)
+                st.installSlab(cpu, lvl, lvlWork[lvl].oldOrigin, lvlWork[lvl].newOrigin,
+                               lvlWork[lvl].combined, slot, stager);
+        }
+        for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+            if (hWork[r].active)
+                st.installHorizon(cpu, r, hWork[r].newOrigin, hWork[r].writes, hWork[r].maxH, stager);
+        }
+    } else {
+        // 3. Smooth flight: drain completed async jobs within staging budget
+        {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            while (!st.completedSlabs.empty()) {
+                auto &front = st.completedSlabs.front();
+                VkDeviceSize estBytes = VkDeviceSize(VOXEL_LEVEL_CELLS) * sizeof(uint32_t) +
+                                        VkDeviceSize(front.out.bricks.size()) * sizeof(VoxelBrick) +
+                                        VkDeviceSize(front.out.matData.size()) * sizeof(uint32_t) + 1024u;
+                if (stager.used > 0 && stager.used + estBytes > stager.capacity)
+                    break;
+                auto job = std::move(front);
+                st.completedSlabs.pop_front();
+                st.levelPending[job.lvl] = false;
+                if (job.gen == st.generation &&
+                    std::memcmp(job.oldOrigin, cpu.uniforms.levels[job.lvl].originBrick, sizeof(job.oldOrigin)) == 0) {
+                    st.installSlab(cpu, job.lvl, job.oldOrigin, job.newOrigin, job.out, slot, stager);
+                }
+            }
+            while (!st.completedHorizons.empty()) {
+                auto &front = st.completedHorizons.front();
+                VkDeviceSize estBytes = VkDeviceSize(VOXEL_HORIZON_TEXELS) * sizeof(uint32_t) +
+                                        VkDeviceSize(VOXEL_HORIZON_MIP_CELLS) * sizeof(float) + 512u;
+                if (stager.used > 0 && stager.used + estBytes > stager.capacity)
+                    break;
+                auto job = std::move(front);
+                st.completedHorizons.pop_front();
+                st.ringPending[job.ring] = false;
+                if (job.gen == st.generation &&
+                    job.oldOrigin[0] == cpu.uniforms.horizonRings[job.ring].originCell[0] &&
+                    job.oldOrigin[1] == cpu.uniforms.horizonRings[job.ring].originCell[1]) {
+                    st.installHorizon(cpu, job.ring, job.newOrigin, job.writes, job.maxH, stager);
+                }
+            }
+        }
+
+        // 4. Enqueue new async slab & horizon strip jobs with hysteresis
+        bool pushedAny = false;
+        {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
+                if (st.levelPending[lvl])
+                    continue;
+                const auto &lv = cpu.uniforms.levels[lvl];
+                int32_t newOrg[3]{lv.originBrick[0], lv.originBrick[1], lv.originBrick[2]};
+                bool moved = false;
+                for (int a = 0; a < 3; ++a) {
+                    int32_t d = idealBrick[lvl][a] - lv.originBrick[a];
+                    if (std::abs(d) >= LEVEL_HYST) {
+                        int32_t step = std::min(std::abs(d) & ~3, 8);
+                        if (step < 4)
+                            step = 4;
+                        newOrg[a] += (d > 0) ? step : -step;
+                        moved = true;
+                    }
+                }
+                if (moved) {
+                    VoxelStreamState::PendingJob pj{};
+                    pj.isHorizon = false;
+                    pj.gen = st.generation;
+                    pj.index = lvl;
+                    std::memcpy(pj.oldOrigin, lv.originBrick, sizeof(lv.originBrick));
+                    std::memcpy(pj.newOrigin, newOrg, sizeof(newOrg));
+                    pj.size = lv.brickSize;
+                    pj.voxelSize = lv.voxelSize;
+                    pj.dirOffset = lv.dirOffset;
+                    st.jobQueue.push_back(pj);
+                    st.levelPending[lvl] = true;
+                    pushedAny = true;
+                }
+            }
+
+            for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+                if (st.ringPending[r])
+                    continue;
+                const auto &rg = cpu.uniforms.horizonRings[r];
+                int32_t newOrg[2]{rg.originCell[0], rg.originCell[1]};
+                bool moved = false;
+                for (int a = 0; a < 2; ++a) {
+                    int32_t d = idealHorizon[r][a] - rg.originCell[a];
+                    if (std::abs(d) >= HORIZON_HYST) {
+                        newOrg[a] += std::clamp(d, -16, 16);
+                        moved = true;
+                    }
+                }
+                if (moved) {
+                    VoxelStreamState::PendingJob pj{};
+                    pj.isHorizon = true;
+                    pj.gen = st.generation;
+                    pj.index = r;
+                    pj.oldOrigin[0] = rg.originCell[0];
+                    pj.oldOrigin[1] = rg.originCell[1];
+                    pj.newOrigin[0] = newOrg[0];
+                    pj.newOrigin[1] = newOrg[1];
+                    pj.size = rg.cellSize;
+                    st.jobQueue.push_back(pj);
+                    st.ringPending[r] = true;
+                    pushedAny = true;
+                }
+            }
+        }
+        if (pushedAny)
+            st.cvWork.notify_all();
+    }
+
+    // 5. Record GPU staging copies + pre/post barriers only if anything changed this frame
+    const bool anyCopy = !stager.dirCopies.empty() || !stager.brickCopies.empty() || !stager.matCopies.empty() ||
+                         !stager.hBaseCopies.empty() || !stager.hMipCopies.empty();
+    if (!anyCopy)
+        return false;
+
+    st.stagedBytesTotal += stager.used;
+
+    VkMemoryBarrier2 pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    pre.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    pre.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    pre.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    pre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo depPre{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    depPre.memoryBarrierCount = 1;
+    depPre.pMemoryBarriers = &pre;
+    vkCmdPipelineBarrier2(cmd, &depPre);
+
+    VkBuffer srcBuf = st.stagingBuf[slot].buffer;
+    if (!stager.brickCopies.empty())
+        vkCmdCopyBuffer(cmd, srcBuf, brickBuf.buffer, uint32_t(stager.brickCopies.size()), stager.brickCopies.data());
+    if (!stager.matCopies.empty())
+        vkCmdCopyBuffer(cmd, srcBuf, matDataBuf.buffer, uint32_t(stager.matCopies.size()), stager.matCopies.data());
+    if (!stager.dirCopies.empty())
+        vkCmdCopyBuffer(cmd, srcBuf, directoryBuf.buffer, uint32_t(stager.dirCopies.size()), stager.dirCopies.data());
+    if (!stager.hBaseCopies.empty())
+        vkCmdCopyBuffer(cmd, srcBuf, horizonBaseBuf.buffer, uint32_t(stager.hBaseCopies.size()),
+                        stager.hBaseCopies.data());
+    if (!stager.hMipCopies.empty())
+        vkCmdCopyBuffer(cmd, srcBuf, horizonMipBuf.buffer, uint32_t(stager.hMipCopies.size()),
+                        stager.hMipCopies.data());
+
+    VkMemoryBarrier2 post{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    post.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    post.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    post.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    post.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    VkDependencyInfo depPost{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    depPost.memoryBarrierCount = 1;
+    depPost.pMemoryBarriers = &post;
+    vkCmdPipelineBarrier2(cmd, &depPost);
+
+    return true;
+}
+
 void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
                                    bool prepassEnabled, bool horizonEnabled) {
     cpu.uniforms.pixelAngle = pixelAngle;
@@ -1346,6 +2166,31 @@ void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodSca
     cpu.uniforms.levels[0].pad = prepassEnabled ? 1u : 0u;
     cpu.uniforms.horizonEnabled = (horizonEnabled && cpu.horizonBase.size() >= VOXEL_HORIZON_TEXELS) ? 1u : 0u;
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
+}
+
+VoxelStreamStats VoxelWorldGPU::streamStats() const {
+    VoxelStreamStats out{};
+    if (!stream)
+        return out;
+    out.slabsCompleted = stream->slabsCompleted;
+    out.horizonStripsCompleted = stream->horizonStripsCompleted;
+    out.teleports = stream->teleports;
+    out.stagedBytesTotal = stream->stagedBytesTotal;
+    out.brickCapacity = stream->brickCapacity;
+    out.brickWatermark = stream->brickWatermark;
+    out.activeBricks = stream->activeBricks;
+    out.freeBricks = uint32_t(stream->freeBricks.size());
+    out.matCapacity = stream->matCapacity;
+    out.matWatermark = stream->matWatermark;
+    out.freeMat34 = uint32_t(stream->freeMat34.size());
+    out.freeMat128 = uint32_t(stream->freeMat128.size());
+    for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i) {
+        out.retiredBricks += uint32_t(stream->retiredBricks[i].size());
+        out.retiredMat34 += uint32_t(stream->retiredMat34[i].size());
+        out.retiredMat128 += uint32_t(stream->retiredMat128[i].size());
+    }
+    out.poolOverflows = stream->poolOverflows;
+    return out;
 }
 
 bool sampleVoxelHorizonCPU(const VoxelWorldData &world, float x, float z, float &outHeight, uint16_t &outMat) noexcept {

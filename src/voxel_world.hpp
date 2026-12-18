@@ -4,6 +4,7 @@
 #include <vera/material.hpp>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -134,6 +135,8 @@ void rebuildVoxelMacroOccupancy(VoxelWorldData &data);
 
 // Generate a randomized decimeter-scale procedural voxel terrain across 5 LOD levels.
 VoxelWorldData generateProceduralVoxelWorld(uint64_t seed);
+// Generate a procedural voxel world freshly centered around an arbitrary world position.
+VoxelWorldData generateProceduralVoxelWorldAt(uint64_t seed, vec3 center);
 
 // Generate a deterministic multi-brick, multi-LOD test scene covering all brick encodings.
 VoxelWorldData buildTestVoxelWorld();
@@ -147,7 +150,28 @@ vec3 voxelFaceNormalCPU(uint32_t face) noexcept;
 // Sample the CPU distant horizon heightfield at world (x, z) using the finest covering ring.
 bool sampleVoxelHorizonCPU(const VoxelWorldData &world, float x, float z, float &outHeight, uint16_t &outMat) noexcept;
 
-// GPU-resident voxel world buffers.
+struct VoxelStreamStats {
+    uint64_t slabsCompleted = 0;
+    uint64_t horizonStripsCompleted = 0;
+    uint64_t teleports = 0;
+    uint64_t stagedBytesTotal = 0;
+    uint32_t brickCapacity = 0;
+    uint32_t brickWatermark = 0;
+    uint32_t activeBricks = 0;
+    uint32_t freeBricks = 0;
+    uint32_t retiredBricks = 0;
+    uint32_t matCapacity = 0;
+    uint32_t matWatermark = 0;
+    uint32_t freeMat34 = 0;
+    uint32_t freeMat128 = 0;
+    uint32_t retiredMat34 = 0;
+    uint32_t retiredMat128 = 0;
+    uint32_t poolOverflows = 0;
+};
+
+struct VoxelStreamState;
+
+// GPU-resident voxel world buffers with live toroidal clipmap streaming.
 struct VoxelWorldGPU {
     VoxelWorldData cpu;
     Buffer directoryBuf;
@@ -159,10 +183,21 @@ struct VoxelWorldGPU {
     Buffer horizonMipBuf;
     Buffer uniformBuf[VERA_IN_FLIGHT];
     uint64_t vramBytes = 0;
+    std::unique_ptr<VoxelStreamState> stream;
+
+    VoxelWorldGPU();
+    ~VoxelWorldGPU();
+    VoxelWorldGPU(const VoxelWorldGPU &) = delete;
+    VoxelWorldGPU &operator=(const VoxelWorldGPU &) = delete;
 
     void init(Context &ctx, VoxelWorldData &&data);
+    // Advance live toroidal clipmap & horizon ring streaming around camera position eye,
+    // recording any GPU staging uploads + pipeline barriers onto cmd for frame slot.
+    // Returns true if any GPU copies were recorded.
+    bool updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, vec3 eye, bool cameraCut);
     void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
                         bool prepassEnabled = false, bool horizonEnabled = true);
+    VoxelStreamStats streamStats() const;
 };
 
 } // namespace vera

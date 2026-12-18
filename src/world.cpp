@@ -2500,6 +2500,7 @@ struct World::Impl {
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
+        voxelWorld->updateStreaming(ctx, cmd, slot, pos, cut);
         voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled);
 
         if (coherent) {

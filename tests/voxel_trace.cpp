@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -555,6 +557,207 @@ void runHorizonCheck() {
         throw std::runtime_error("VERA_VOXEL_NO_HORIZON toggle did not change horizon coverage");
 }
 
+
+void runRecenterCheck() {
+    using namespace vera;
+    Context ctx;
+    VeraConfig ctxCfg = vera_default_config();
+    ctxCfg.width = 64;
+    ctxCfg.height = 64;
+    ctx.init(ctxCfg);
+
+    VoxelWorldGPU gpu;
+    gpu.init(ctx, generateProceduralVoxelWorld(1337));
+
+    Handle<VkCommandPool, vkDestroyCommandPool> pool;
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, ctx.family};
+    VK(vkCreateCommandPool(ctx.device, &pci, nullptr, pool.put(ctx.device)));
+    VkCommandBuffer cmd{};
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
+                                   VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(ctx.device, &ai, &cmd));
+    Handle<VkFence, vkDestroyFence> fence;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(ctx.device, &fci, nullptr, fence.put(ctx.device)));
+
+    auto stepStream = [&](uint32_t slot, vec3 eye, bool cut) {
+        VK(vkResetCommandBuffer(cmd, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+        bool copied = gpu.updateStreaming(ctx, cmd, slot, eye, cut);
+        gpu.updateUniforms(slot, 0.0015f, 1.0f, 1200.0f, true, true);
+        VK(vkEndCommandBuffer(cmd));
+        if (copied) {
+            VK(vkResetFences(ctx.device, 1, &fence.h));
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            VK(vkQueueSubmit(ctx.queue, 1, &si, fence));
+            VK(vkWaitForFences(ctx.device, 1, &fence.h, VK_TRUE, UINT64_MAX));
+        }
+        return copied;
+    };
+
+    // 1. Teleport far outside initial L4 (+-512m) to (800, 120, -600)
+    const vec3 farEye(800.0f, 120.0f, -600.0f);
+    stepStream(0, farEye, true);
+
+    // Verify all 5 levels and all 6 horizon rings recentered around farEye
+    for (uint32_t lvl = 0; lvl < VOXEL_LEVELS; ++lvl) {
+        const auto &lv = gpu.cpu.uniforms.levels[lvl];
+        int32_t expX = (int32_t(std::floor(farEye.x * lv.invBrickSize)) - int32_t(VOXEL_GRID_X / 2)) & ~3;
+        int32_t expY = (int32_t(std::floor(farEye.y * lv.invBrickSize)) - int32_t(VOXEL_GRID_Y / 2)) & ~3;
+        int32_t expZ = (int32_t(std::floor(farEye.z * lv.invBrickSize)) - int32_t(VOXEL_GRID_Z / 2)) & ~3;
+        if (lv.originBrick[0] != expX || lv.originBrick[1] != expY || lv.originBrick[2] != expZ)
+            throw std::runtime_error("Level " + std::to_string(lvl) + " did not recenter around farEye");
+    }
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        const auto &rg = gpu.cpu.uniforms.horizonRings[r];
+        int32_t expX = int32_t(std::floor(farEye.x * rg.invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
+        int32_t expZ = int32_t(std::floor(farEye.z * rg.invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
+        if (std::abs(rg.originCell[0] - expX) >= 2 || std::abs(rg.originCell[1] - expZ) >= 2)
+            throw std::runtime_error("Horizon ring " + std::to_string(r) + " did not recenter around farEye");
+    }
+
+    // Verify incremental macroOcc matches full rebuild bit-for-bit
+    {
+        VoxelWorldData copy = gpu.cpu;
+        rebuildVoxelMacroOccupancy(copy);
+        if (std::memcmp(copy.uniforms.macroOcc, gpu.cpu.uniforms.macroOcc, sizeof(copy.uniforms.macroOcc)) != 0)
+            throw std::runtime_error("Incremental macroOcc mismatch after teleport recenter");
+    }
+
+    // Verify exact ray parity vs freshly generated world centered at farEye
+    {
+        VoxelWorldData ref = generateProceduralVoxelWorldAt(1337, farEye);
+        uint32_t mismatches = 0;
+        for (int gz = -3; gz <= 3; ++gz) {
+            for (int gx = -3; gx <= 3; ++gx) {
+                vec3 ro = farEye + vec3(float(gx) * 28.0f, 30.0f, float(gz) * 28.0f);
+                vec3 rd = glm::normalize(vec3(0.15f * float(gx), -1.0f, -0.12f * float(gz)));
+                VoxelHitCPU a = voxelTraceCPU(gpu.cpu, ro, rd, 0.1f, 600.0f, 0.0015f);
+                VoxelHitCPU b = voxelTraceCPU(ref, ro, rd, 0.1f, 600.0f, 0.0015f);
+                if (a.hit != b.hit || (a.hit && (std::abs(a.distance - b.distance) > 1e-3f ||
+                                                 a.face != b.face || a.material != b.material || a.lod != b.lod)))
+                    ++mismatches;
+            }
+        }
+        if (mismatches != 0)
+            throw std::runtime_error("Recentered ray parity mismatches: " + std::to_string(mismatches));
+    }
+
+    // 2. Smooth flight back and forth: verify async streaming, macroOcc exactness, and zero pool leaks
+    vec3 cur = farEye;
+    uint32_t slot = 1;
+    for (int step = 0; step < 80; ++step) {
+        float dirSign = (step < 40) ? 1.0f : -1.0f;
+        cur += vec3(3.0f * dirSign, 0.0f, -2.5f * dirSign);
+        stepStream(slot % VERA_IN_FLIGHT, cur, false);
+        ++slot;
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    // Drain remaining async jobs & reclaim all VERA_IN_FLIGHT retire rings
+    for (int settle = 0; settle < 20; ++settle) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        stepStream(slot % VERA_IN_FLIGHT, cur, false);
+        ++slot;
+    }
+
+    VoxelStreamStats st = gpu.streamStats();
+    std::printf("voxel-recenter: slabs=%llu horizon=%llu teleports=%llu active=%u free=%u retired=%u watermark=%u/%u mat=%u/%u overflows=%u\n",
+                (unsigned long long)st.slabsCompleted, (unsigned long long)st.horizonStripsCompleted,
+                (unsigned long long)st.teleports, st.activeBricks, st.freeBricks, st.retiredBricks,
+                st.brickWatermark, st.brickCapacity, st.matWatermark, st.matCapacity, st.poolOverflows);
+
+    if (st.poolOverflows != 0)
+        throw std::runtime_error("Voxel brick/mat pool overflowed during recentering");
+    if (st.activeBricks + st.freeBricks + st.retiredBricks != st.brickWatermark)
+        throw std::runtime_error("Brick pool accounting leak detected");
+    if (st.slabsCompleted < 6 || st.horizonStripsCompleted < 1)
+        throw std::runtime_error("Expected incremental slab and horizon strip updates during smooth flight");
+    {
+        VoxelWorldData copy = gpu.cpu;
+        rebuildVoxelMacroOccupancy(copy);
+        if (std::memcmp(copy.uniforms.macroOcc, gpu.cpu.uniforms.macroOcc, sizeof(copy.uniforms.macroOcc)) != 0)
+            throw std::runtime_error("Incremental macroOcc mismatch after smooth flight");
+    }
+
+    // 3. Full Vera GPU render at farEye (800, 120, -600) with horizon OFF vs ON:
+    //    proves 3D voxels are rendered directly underfoot (not smooth 2D horizon) AND distant horizon extends beyond new L4!
+    auto renderFar = [&](bool disableHorizon, std::vector<uint32_t> &pixels, std::vector<float> &depth) {
+        if (disableHorizon)
+            setenv("VERA_VOXEL_NO_HORIZON", "1", 1);
+        else
+            unsetenv("VERA_VOXEL_NO_HORIZON");
+        const uint32_t width = 320, height = 180;
+        VeraConfig cfg = vera_default_config();
+        cfg.scene = "voxels:1337";
+        cfg.width = width;
+        cfg.height = height;
+        cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+        Vera *v = vera_create(&cfg);
+        if (!v)
+            throw std::runtime_error(std::string("vera_create recenter failed: ") + vera_error());
+        VeraFrame frame = vera_default_frame();
+        frame.work = VERA_WORLD;
+        frame.effects = 0;
+        frame.capture = 1;
+        frame.camera_cut = 1;
+        frame.manual_camera = 1;
+        frame.eye[0] = farEye.x; frame.eye[1] = farEye.y; frame.eye[2] = farEye.z;
+        frame.target[0] = farEye.x + 120.0f; frame.target[1] = farEye.y - 45.0f; frame.target[2] = farEye.z - 120.0f;
+        VeraTicket ticket{};
+        if (!vera_render(v, &frame, &ticket)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_render recenter failed: " + err);
+        }
+        VeraMetrics m{};
+        if (!vera_wait(v, ticket.value, &m)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_wait recenter failed: " + err);
+        }
+        const size_t count = size_t(width) * height;
+        pixels.resize(count);
+        depth.resize(count);
+        if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_read recenter failed: " + err);
+        }
+        uint32_t valErr = vera_validation_errors(v);
+        vera_destroy(v);
+        if (valErr != 0)
+            throw std::runtime_error("Vulkan validation errors in recenter render");
+    };
+
+    std::vector<uint32_t> pixOff, pixOn;
+    std::vector<float> depOff, depOn;
+    renderFar(true, pixOff, depOff);
+    renderFar(false, pixOn, depOn);
+    unsetenv("VERA_VOXEL_NO_HORIZON");
+
+    uint32_t voxelHits = 0, horizonHits = 0, nanDepth = 0;
+    for (size_t i = 0; i < depOn.size(); ++i) {
+        if (!std::isfinite(depOn[i])) ++nanDepth;
+        bool isSkyOff = depOff[i] >= 0.9999995f;
+        bool isSkyOn = depOn[i] >= 0.9999995f;
+        if (!isSkyOff) ++voxelHits;
+        if (isSkyOff && !isSkyOn) ++horizonHits;
+    }
+    std::printf("voxel-recenter GPU farEye(800,120,-600): voxel_hits=%u horizon_hits=%u nanDepth=%u\n",
+                voxelHits, horizonHits, nanDepth);
+    if (nanDepth != 0)
+        throw std::runtime_error("NaN depth in recentered farEye render");
+    if (voxelHits < 15000)
+        throw std::runtime_error("Expected dense 3D voxel terrain directly underfoot at farEye(800,120,-600)");
+    if (horizonHits < 2000)
+        throw std::runtime_error("Expected distant horizon hits beyond recentered L4 at farEye(800,120,-600)");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -565,6 +768,7 @@ int main(int argc, char **argv) {
         runFullPipelineCheck();
         runPrepassParityCheck();
         runHorizonCheck();
+        runRecenterCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());
