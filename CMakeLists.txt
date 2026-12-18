@@ -216,9 +216,33 @@ install(DIRECTORY include/vera DESTINATION include)
 option(VERA_VIEWER "Build the SDL3 viewer" ON)
 if(VERA_VIEWER)
   find_package(SDL3 CONFIG REQUIRED)
+  set(VERA_IMGUI_DIR "" CACHE PATH "Path to Dear ImGui checkout for vera-viewer")
+  if(NOT VERA_IMGUI_DIR)
+    foreach(_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../imgui"
+        "${CMAKE_CURRENT_SOURCE_DIR}/.deps/imgui"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
+      if(EXISTS "${_cand}/imgui.h" AND EXISTS "${_cand}/backends/imgui_impl_sdl3.cpp")
+        set(VERA_IMGUI_DIR "${_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(NOT VERA_IMGUI_DIR OR NOT EXISTS "${VERA_IMGUI_DIR}/imgui.h")
+    message(FATAL_ERROR "Dear ImGui not found for vera-viewer. Clone ocornut/imgui into .deps/imgui or pass -DVERA_IMGUI_DIR=...")
+  endif()
+  add_library(vera_imgui STATIC
+    "${VERA_IMGUI_DIR}/imgui.cpp"
+    "${VERA_IMGUI_DIR}/imgui_draw.cpp"
+    "${VERA_IMGUI_DIR}/imgui_tables.cpp"
+    "${VERA_IMGUI_DIR}/imgui_widgets.cpp"
+    "${VERA_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
+    "${VERA_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
+  target_include_directories(vera_imgui PUBLIC "${VERA_IMGUI_DIR}" "${VERA_IMGUI_DIR}/backends")
+  target_link_libraries(vera_imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
   add_executable(vera-viewer tools/viewer.cpp)
   add_dependencies(vera-viewer vera_route)
-  target_link_libraries(vera-viewer PRIVATE vera vera_assets SDL3::SDL3 glm::glm)
+  target_link_libraries(vera-viewer PRIVATE vera vera_assets vera_imgui SDL3::SDL3 glm::glm)
   # Make the recorded rig available in fresh Bistro builds. Preserve local edits.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/results/night/bistro.lights" AND
      NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/bistro/night.lights")
@@ -242,6 +266,9 @@ if(BUILD_TESTING)
   add_executable(vera-host-test tests/host.c)
   target_link_libraries(vera-host-test PRIVATE vera)
   add_test(NAME host-integration COMMAND vera-host-test)
+  add_executable(vera-rt-quality-test tests/rt_quality.cpp)
+  target_link_libraries(vera-rt-quality-test PRIVATE vera)
+  add_test(NAME rt-quality COMMAND vera-rt-quality-test)
   add_executable(vera-actor-host-test tests/actor_host.c)
   target_link_libraries(vera-actor-host-test PRIVATE vera)
   add_executable(reconstruct-test tests/reconstruct.cpp src/reconstruct.cpp)

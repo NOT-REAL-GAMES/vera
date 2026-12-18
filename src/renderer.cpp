@@ -73,6 +73,7 @@ struct Vera {
     Slot slots[VERA_IN_FLIGHT];
     Handle<VkSemaphore, vkDestroySemaphore> timeline;
     uint64_t serial{};
+    uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
     void init(const VeraConfig &config, const char *cache, const char *camera) {
         cfg = config;
         bool streamed = cfg.scene && stage::isStage(cfg.scene);
@@ -414,6 +415,32 @@ int vera_set_restir_di(Vera *v, uint32_t enabled) try {
 #endif
 }
 CATCH(0)
+int vera_set_rt_quality(Vera *v, const uint32_t quality[4]) try {
+    require(v && quality, "null argument");
+    for (int i = 0; i < 4; ++i)
+        require(quality[i] <= VERA_RT_HIGH, "RT quality tier must be 0..3");
+    for (int i = 0; i < 4; ++i)
+        v->rtQuality[i] = quality[i];
+#ifdef VERA_HAS_WORLD
+    if (v->world)
+        v->world->setRTQuality(quality);
+    else if (v->stageScene)
+        v->stageScene->setRTQuality(quality);
+#endif
+    return 1;
+}
+CATCH(0)
+void vera_rt_quality(const Vera *v, uint32_t quality[4]) {
+    if (!quality)
+        return;
+    if (!v) {
+        for (int i = 0; i < 4; ++i)
+            quality[i] = VERA_RT_MEDIUM;
+        return;
+    }
+    for (int i = 0; i < 4; ++i)
+        quality[i] = v->rtQuality[i];
+}
 uint32_t vera_actor_count(Vera *v) {
 #ifdef VERA_HAS_WORLD
     return v && v->world ? v->world->actorCount() : 0;

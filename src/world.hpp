@@ -11,6 +11,8 @@ class World {
     void releaseBuildInputs(uint32_t slot) noexcept;
     VeraFullRateGI fullRateGI() const;
     void setRestirDI(bool enabled);
+    void setRTQuality(const uint32_t quality[4]);
+    void getRTQuality(uint32_t quality[4]) const noexcept;
     void setPointLights(std::span<const VeraPointLight> lights);
     uint32_t actorCount() const noexcept;
     VeraActorInfo actorInfo(uint32_t actor) const;

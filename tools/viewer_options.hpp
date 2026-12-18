@@ -49,7 +49,7 @@ template <typename T> T number(std::string_view s) {
 }
 
 inline constexpr const char *controls =
-    "Esc quit     Space pause time     Tab switch route / fly camera\n"
+    "Esc quit     Space pause time     Tab switch route / fly camera     F8 RT options menu\n"
     "Fly with right mouse, WASD, Q/E down/up and Shift to move faster.\n"
     "Gamepad: left stick move, right stick look, L2/R2 down/up, hold L3 to boost.\n"
     "View/Select toggles cursor lock. Options/Start quits.\n"

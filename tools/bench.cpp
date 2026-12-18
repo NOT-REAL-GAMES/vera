@@ -46,6 +46,8 @@ struct Options {
     int path = VERA_INDEXED, work = -1;
     bool verify = false, gate = false, allEffects = false, teleport = false, fixed = false, calibrate = false;
     bool manual = false;
+    bool rtQualitySet = false;
+    array<uint32_t, 4> rtQuality{VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
     array<float, 3> eye{}, target{}, dolly{};
     float yawDegrees = 0;
     unsigned yawPeriod = 0;
@@ -272,7 +274,16 @@ Options parse(int argc, char **argv) {
             c.flags |= VERA_DENOISE_RT;
         else if (k == "--no-denoise")
             c.flags &= ~VERA_DENOISE_RT;
-        else if (k == "--rt") {
+        else if (k == "--rt-quality") {
+            if (i + 1 == argc)
+                throw runtime_error("Missing value for --rt-quality (expected S,R,A,G in 0..3)");
+            string spec = argv[++i];
+            unsigned s = 0, r = 0, a = 0, g = 0;
+            if (sscanf(spec.c_str(), "%u,%u,%u,%u", &s, &r, &a, &g) != 4 || s > 3 || r > 3 || a > 3 || g > 3)
+                throw runtime_error("--rt-quality expects four values 0..3 separated by commas (S,R,A,G)");
+            o.rtQuality = {s, r, a, g};
+            o.rtQualitySet = true;
+        } else if (k == "--rt") {
             maskSet = true;
             o.mask = number();
         } else if (k == "--all-effects")
@@ -781,6 +792,8 @@ int main(int argc, char **argv) try {
     auto lights = o.lights.empty() ? vector<VeraPointLight>{} : readPointLights(o.lights.c_str());
     if (!lights.empty())
         v.setPointLights(lights);
+    if (o.rtQualitySet)
+        v.setRTQuality(o.rtQuality);
     auto backend = v.backend();
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(backend.physical, &props);

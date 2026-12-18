@@ -1,5 +1,6 @@
 #pragma once
 #include <vera/vera.h>
+#include <array>
 #include <stdexcept>
 #include <memory>
 #include <span>
@@ -82,6 +83,15 @@ class Renderer {
     void setRestirDI(bool enabled) {
         if (!vera_set_restir_di(get(), enabled))
             throw std::runtime_error(vera_error());
+    }
+    void setRTQuality(const std::array<uint32_t, 4> &quality) {
+        if (!vera_set_rt_quality(get(), quality.data()))
+            throw std::runtime_error(vera_error());
+    }
+    std::array<uint32_t, 4> rtQuality() const noexcept {
+        std::array<uint32_t, 4> q{VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
+        vera_rt_quality(get(), q.data());
+        return q;
     }
     VeraTicket render(const VeraFrame &frame) {
         VeraTicket t{};

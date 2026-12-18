@@ -27,6 +27,12 @@ typedef enum VeraPath {
 } VeraPath;
 typedef enum VeraWork { VERA_SINGLE = 0, VERA_PATCHES = 1, VERA_WORLD = 2 } VeraWork;
 typedef enum VeraEffect { VERA_SHADOW = 1, VERA_REFLECTION = 2, VERA_AO = 4, VERA_GI = 8 } VeraEffect;
+typedef enum VeraRTQuality {
+    VERA_RT_OFF = 0,
+    VERA_RT_LOW = 1,
+    VERA_RT_MEDIUM = 2,
+    VERA_RT_HIGH = 3
+} VeraRTQuality;
 typedef enum VeraFlags {
     VERA_VALIDATE = 1,
     VERA_ENABLE_RT = 2,
@@ -205,6 +211,9 @@ VERA_API VeraFullRateGI vera_full_rate_gi(Vera *);
 VERA_API int vera_set_point_lights(Vera *, const VeraPointLight *, uint32_t count);
 // Toggle between the two prebuilt estimators on a VERA_RESTIR_DI renderer.
 VERA_API int vera_set_restir_di(Vera *, uint32_t enabled);
+// Per-effect RT quality tiers for [shadow, reflection, AO, GI] (0=Off, 1=Low, 2=Medium default, 3=High).
+VERA_API int vera_set_rt_quality(Vera *, const uint32_t quality[4]);
+VERA_API void vera_rt_quality(const Vera *, uint32_t quality[4]);
 VERA_API uint32_t vera_validation_errors(Vera *);
 VERA_API int vera_render(Vera *, const VeraFrame *, VeraTicket *);
 // Optional input-sized RGBA16F or RGBA32F sampled view in SHADER_READ_ONLY_OPTIMAL.

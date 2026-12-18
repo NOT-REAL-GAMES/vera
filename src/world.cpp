@@ -699,6 +699,15 @@ struct World::Impl {
     bool voxelHorizonEnabled = true;
     bool guideReady = false;
     bool reuseDirect = false;
+    uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
+    uint32_t packControls(uint32_t effects) const noexcept {
+        uint32_t packed = (effects & 15u) | 0x1000u;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t q = (effects & (1u << i)) ? std::min<uint32_t>(rtQuality[i], VERA_RT_HIGH) : 0u;
+            packed |= (q << (4u + i * 2u));
+        }
+        return packed;
+    }
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
     std::shared_ptr<Buffer> lightGrid, lightSlots[VERA_IN_FLIGHT];
     bool lightsChanged = false;
@@ -2471,7 +2480,7 @@ struct World::Impl {
             sampling.update(f.budget_ms, gpu, traceMs, cut);
         Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
                    vec4(pos, f.seconds),
-                   {f.effects, frame, input.width, input.height},
+                   {packControls(f.effects), frame, input.width, input.height},
                    quality(f, gpu),
                    vec4(1.8f, -1.f, 1.65f, 1.f)};
         std::memcpy(metrics.rates, &cam.rates, 16);
@@ -2711,7 +2720,7 @@ struct World::Impl {
             sampling.update(f.budget_ms, gpu, traceMs, cut || changed);
         Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
                    vec4(pos, f.seconds),
-                   {f.effects, frame, input.width, input.height},
+                   {packControls(f.effects), frame, input.width, input.height},
                    quality(f, gpu),
                    {}};
         const bool lamps = !(config.flags & VERA_DAYLIGHT);
@@ -2984,6 +2993,14 @@ void World::setRestirDI(bool enabled) {
         impl->reuseDirect = enabled;
         impl->lightsChanged = true;
     }
+}
+void World::setRTQuality(const uint32_t quality[4]) {
+    for (int i = 0; i < 4; ++i)
+        impl->rtQuality[i] = quality[i];
+}
+void World::getRTQuality(uint32_t quality[4]) const noexcept {
+    for (int i = 0; i < 4; ++i)
+        quality[i] = impl->rtQuality[i];
 }
 void World::setPointLights(std::span<const VeraPointLight> lights) { impl->setLights(lights); }
 uint32_t World::actorCount() const noexcept { return impl->hasActors() ? uint32_t(impl->actorSet->list.size()) : 0; }

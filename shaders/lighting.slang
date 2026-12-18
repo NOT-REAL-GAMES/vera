@@ -630,6 +630,20 @@ float3 cosineSample(float3 n, float3 t, uint seed) {
     float phi = 6.28318531*random(seed+17u);
     return sqrt(r2)*(cos(phi)*t+sin(phi)*cross(n,t)) + sqrt(1.0-r2)*n;
 }
+// Per-effect RT quality tiers packed into camera.controls.x bits 4..11 (bit 12 marks packed):
+// 0 = Off, 1 = Low, 2 = Medium (default), 3 = High.
+uint rtQuality(uint effect) {
+    if ((camera.controls.x & 0x1000u) == 0u) return 2u;
+    return (camera.controls.x >> (4u + effect * 2u)) & 3u;
+}
+float3 jitterSunDirection(float3 sunDir, uint seed) {
+    float3 up = abs(sunDir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 sx = normalize(cross(up, sunDir));
+    float3 sy = cross(sunDir, sx);
+    float rad = 0.014 * sqrt(random(seed));
+    float ang = 6.28318531 * random(seed + 13u);
+    return normalize(sunDir + rad * (cos(ang) * sx + sin(ang) * sy));
+}
 
 // Rotate a permutation of lanes in each screen tile. The requested fraction
 // rounds up to whole fresh samples, with no duplication inside a tile.
@@ -787,9 +801,19 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
 #endif
     float3 reflection = lerp(environment(p,r),diffuse,s.specular_roughness*s.specular_roughness);
 #if VERA_RT
+    uint shQ = rtQuality(0), rfQ = rtQuality(1), aoQ = rtQuality(2), giQ = rtQuality(3);
     float3 origin = p + s.offsetNormal * 0.003;
-    if (schedule(pixel,0,2)) {
-        visibility = traceScene(origin,sunDirection(),500.0,true,seed).distance < 0 ? 1 : 0;
+    if (shQ > 0u && schedule(pixel,0,2)) {
+        if (shQ == 3u) {
+            float3 s0 = jitterSunDirection(sunDirection(), frameSeed + 101u);
+            float3 s1 = jitterSunDirection(sunDirection(), frameSeed + 211u);
+            float v0 = traceScene(origin, s0, 500.0, true, seed).distance < 0 ? 1.0 : 0.0;
+            float v1 = traceScene(origin, s1, 500.0, true, seed + 1u).distance < 0 ? 1.0 : 0.0;
+            visibility = 0.5 * (v0 + v1);
+        } else {
+            float shDist = shQ == 1u ? 64.0 : 500.0;
+            visibility = traceScene(origin,sunDirection(),shDist,true,seed).distance < 0 ? 1 : 0;
+        }
         if (any(lamp.radiance>0)) {
             localVisibility = traceScene(origin,lamp.direction,lamp.distance,true,seed+3).distance < 0 ? 1 : 0;
         }
@@ -803,19 +827,44 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
 #endif
     }
 #if VERA_RT
-    if (schedule(pixel,1,2)) {
-        float3 rough = cosineSample(n,s.geometry_tangent,frameSeed+7u);
-        float3 direction = safeNormal(lerp(r,rough,sq(s.specular_roughness)),r);
-        reflection = bounce(origin,direction,seed);
+    if (rfQ > 0u && schedule(pixel,1,2)) {
+        if (rfQ > 1u || s.specular_roughness < 0.45) {
+            float rfDist = rfQ == 1u ? 48.0 : (rfQ == 3u ? 500.0 : 250.0);
+            float3 rough = cosineSample(n,s.geometry_tangent,frameSeed+7u);
+            float3 direction = safeNormal(lerp(r,rough,sq(s.specular_roughness)),r);
+            reflection = shadeRay(origin,direction,traceScene(origin,direction,rfDist,false,seed));
+            if (rfQ == 3u && s.specular_roughness > 0.08) {
+                float3 rough2 = cosineSample(n,s.geometry_tangent,frameSeed+47u);
+                float3 dir2 = safeNormal(lerp(r,rough2,sq(s.specular_roughness)),r);
+                reflection = 0.5 * (reflection + shadeRay(origin,dir2,traceScene(origin,dir2,rfDist,false,seed+5u)));
+            }
+        }
     }
-    if (schedule(pixel,2,4)) {
-        float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+31u);
-        Hit h = traceScene(origin,direction,1.3,false,seed);
-        occlusion = h.distance < 0 ? 1.0 : lerp(0.22,1.0,h.distance/1.3);
+    if (aoQ > 0u && schedule(pixel,2,4)) {
+        if (aoQ == 3u) {
+            float3 d0 = cosineSample(n,s.geometry_tangent,frameSeed+31u);
+            float3 d1 = cosineSample(n,s.geometry_tangent,frameSeed+71u);
+            Hit h0 = traceScene(origin,d0,2.0,false,seed);
+            Hit h1 = traceScene(origin,d1,2.0,false,seed+7u);
+            float a0 = h0.distance < 0 ? 1.0 : lerp(0.18,1.0,h0.distance/2.0);
+            float a1 = h1.distance < 0 ? 1.0 : lerp(0.18,1.0,h1.distance/2.0);
+            occlusion = 0.5 * (a0 + a1);
+        } else {
+            float aoDist = aoQ == 1u ? 0.8 : 1.3;
+            float aoMin = aoQ == 1u ? 0.35 : 0.22;
+            float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+31u);
+            Hit h = traceScene(origin,direction,aoDist,false,seed);
+            occlusion = h.distance < 0 ? 1.0 : lerp(aoMin,1.0,h.distance/aoDist);
+        }
     }
-    if (schedule(pixel,3,4)) {
+    if (giQ > 0u && schedule(pixel,3,4)) {
+        float giDist = giQ == 1u ? 32.0 : 250.0;
         float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+83u);
-        diffuse = bounce(origin,direction,seed);
+        diffuse = shadeRay(origin,direction,traceScene(origin,direction,giDist,false,seed));
+        if (giQ == 3u) {
+            float3 dir2 = cosineSample(n,s.geometry_tangent,frameSeed+131u);
+            diffuse = 0.5 * (diffuse + shadeRay(origin,dir2,traceScene(origin,dir2,giDist,false,seed+11u)));
+        }
     }
 #endif
     float3 f = indirectFresnel(s,nv);

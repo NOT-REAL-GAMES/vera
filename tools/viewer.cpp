@@ -1,4 +1,5 @@
 #include "point_lights.hpp"
+#include "viewer_imgui.hpp"
 #include "viewer_input.hpp"
 #include "viewer_options.hpp"
 #include <SDL3/SDL.h>
@@ -74,12 +75,15 @@ struct Display {
     SDL_Texture *upload{};
     std::vector<uint32_t> pixels;
     std::vector<VkImage> images;
+    std::vector<VkImageView> imageViews;
+    VkExtent2D swapchainExtent{};
     std::array<VkSemaphore, VERA_IN_FLIGHT> acquire{};
     std::vector<VkSemaphore> rendered;
     std::array<uint64_t, VERA_IN_FLIGHT> pending{};
     uint32_t slot{};
     VeraMetrics stats{};
     bool streamed{};
+    vera::viewer::ImGuiOverlay overlay;
     explicit Display(const Options &opts)
         : renderer(opts.config, opts.sceneCache, opts.camera), gpu(renderer.backend()) {
         VeraSceneStatus status{};
@@ -87,6 +91,9 @@ struct Display {
     }
     ~Display() {
         vkDeviceWaitIdle(gpu.device);
+        overlay.shutdown();
+        for (auto view : imageViews)
+            vkDestroyImageView(gpu.device, view, nullptr);
         for (auto sem : rendered)
             vkDestroySemaphore(gpu.device, sem, nullptr);
         for (auto sem : acquire)
@@ -177,7 +184,9 @@ struct Display {
         info.imageColorSpace = selected->colorSpace;
         info.imageExtent = extent;
         info.imageArrayLayers = 1;
-        info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const bool canOverlay = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+        info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          (canOverlay ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
         info.preTransform = caps.currentTransform;
         info.compositeAlpha =
             VkCompositeAlphaFlagBitsKHR(caps.supportedCompositeAlpha & (0u - caps.supportedCompositeAlpha));
@@ -187,6 +196,19 @@ struct Display {
         check(vkGetSwapchainImagesKHR(gpu.device, chain, &n, nullptr), "swapchain image count");
         images.resize(n);
         check(vkGetSwapchainImagesKHR(gpu.device, chain, &n, images.data()), "swapchain images");
+        swapchainExtent = extent;
+        if (canOverlay) {
+            imageViews.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = images[i];
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = selected->format;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                check(vkCreateImageView(gpu.device, &vi, nullptr, &imageViews[i]), "swapchain image view");
+            }
+            overlay.init(window, gpu, selected->format, info.minImageCount, n);
+        }
         std::cout << "Vera presentation | " << SDL_GetCurrentVideoDriver() << " | available";
         for (auto mode : modes)
             std::cout << ' ' << modeName(mode);
@@ -202,7 +224,7 @@ struct Display {
         return true;
     }
     enum class Result { Presented, Retry, Rebuild };
-    Result show(VeraFrame &frame) {
+    Result show(VeraFrame &frame, bool drawOverlay = false) {
         if (screen) {
             // The display GPU may be unable to import the rendering GPU's images.
             frame.capture = 1;
@@ -228,10 +250,15 @@ struct Display {
             check(res, "acquire image");
         frame.destination = images[idx];
         frame.wait_binary = acquire[slot];
+        const bool withOverlay = drawOverlay && overlay.initialized();
         // A queue completion ticket does not establish present-engine consumption.
         // Reuse this semaphore only after acquiring this particular image again.
-        frame.signal_binary = rendered[idx];
+        frame.final_layout =
+            withOverlay ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        frame.signal_binary = withOverlay ? overlay.readySemaphore(slot) : rendered[idx];
         pending[slot] = renderer.render(frame).value;
+        if (withOverlay)
+            overlay.submit(slot, images[idx], imageViews[idx], swapchainExtent, rendered[idx]);
         VkPresentInfoKHR present{};
         present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         present.waitSemaphoreCount = 1;
@@ -424,6 +451,8 @@ int main(int argc, char **argv) try {
     std::cout << controls;
     std::unique_ptr<Display> display;
     Navigation nav;
+    vera::viewer::MenuState menu;
+    double liveFps = 0.0;
     auto last = Clock::now(), lastTitle = last, lastSubmit = last;
     double activeSeconds = 0;
     unsigned shown = 0, sinceTitle = 0, errors = 0;
@@ -440,10 +469,28 @@ int main(int argc, char **argv) try {
         while (SDL_PollEvent(&event)) {
             gamepads.deviceEvent(event);
             const bool focused = SDL_GetKeyboardFocus() == window.handle;
-            if (vera::viewer::quitRequested(event, focused))
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+                event.key.scancode == SDL_SCANCODE_F8) {
+                menu.open = !menu.open;
+                if (menu.open)
+                    nav.releaseCursor(window.handle);
+                continue;
+            }
+            if (menu.open && display)
+                display->overlay.processEvent(event);
+            if (vera::viewer::quitRequested(event, focused)) {
                 done = true;
-            else
-                nav.event(window.handle, event, focused, opts, display.get());
+            } else {
+                const bool isMouse = event.type == SDL_EVENT_MOUSE_MOTION ||
+                                     event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                                     event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                                     event.type == SDL_EVENT_MOUSE_WHEEL;
+                const bool isKey = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+                const bool blockMouse = menu.open && display && display->overlay.wantCaptureMouse();
+                const bool blockKey = menu.open && display && display->overlay.wantCaptureKeyboard();
+                if (!(isMouse && blockMouse) && !(isKey && blockKey))
+                    nav.event(window.handle, event, focused, opts, display.get());
+            }
         }
         if (done)
             break;
@@ -465,6 +512,7 @@ int main(int argc, char **argv) try {
                 display->renderer.setPointLights(lights);
             if (cfg.flags & VERA_RESTIR_DI)
                 display->renderer.setRestirDI(opts.reuseDirect);
+            display->renderer.setRTQuality(menu.rtQuality);
             if (!display->init(window.handle, {cfg.width, cfg.height}, opts.preferredMode)) {
                 release();
                 SDL_Delay(10);
@@ -480,7 +528,51 @@ int main(int argc, char **argv) try {
         const float dt = std::min(.1f, std::chrono::duration<float>(now - last).count());
         nav.camera.step(frame, dt, gamepads.poll(SDL_GetKeyboardFocus() == window.handle));
         last = now;
-        auto result = display->show(frame);
+        if (menu.open && display->overlay.initialized()) {
+            vera::viewer::MenuTelemetry telemetry{};
+            telemetry.fps = liveFps;
+            telemetry.metrics = &display->stats;
+            telemetry.config = &cfg;
+            telemetry.frame = &frame;
+            telemetry.presentation = display->presentation();
+            telemetry.sparseGridName = vera::sparseGrid(cfg);
+            telemetry.streamed = display->streamed;
+            telemetry.paused = nav.camera.paused;
+            telemetry.reuseDirect = opts.reuseDirect;
+            telemetry.frozen = nav.frozen;
+            telemetry.rtEnabled = (cfg.flags & VERA_ENABLE_RT) != 0;
+            telemetry.sparseRT = (cfg.flags & VERA_SPARSE_RT) != 0;
+            telemetry.restirDI = (cfg.flags & VERA_RESTIR_DI) != 0;
+            const auto actions = display->overlay.buildUI(menu, telemetry);
+            if (menu.qualityDirty) {
+                display->renderer.setRTQuality(menu.rtQuality);
+                frame.camera_cut = 1;
+                menu.qualityDirty = false;
+            }
+            if (actions.togglePause)
+                nav.camera.paused = !nav.camera.paused;
+            if (actions.toggleCamera) {
+                nav.releaseCursor(window.handle);
+                if (frame.work != VERA_WORLD)
+                    frame.work = frame.work == VERA_SINGLE ? VERA_PATCHES : VERA_SINGLE;
+                else if (frame.manual_camera)
+                    frame.manual_camera = 0;
+                else
+                    nav.camera.takeControl(frame);
+                frame.camera_cut = 1;
+            }
+            if (actions.toggleRestirDI && (cfg.flags & VERA_RESTIR_DI)) {
+                opts.reuseDirect = !opts.reuseDirect;
+                display->renderer.setRestirDI(opts.reuseDirect);
+            }
+            if (actions.toggleStreaming && display->streamed) {
+                nav.frozen = !nav.frozen;
+                if (!vera_stream_control(display->renderer.get(), nav.frozen, 0))
+                    throw std::runtime_error(vera_error());
+                frame.camera_cut = 1;
+            }
+        }
+        auto result = display->show(frame, menu.open);
         if (result == Display::Result::Rebuild)
             release();
         if (result != Display::Result::Presented)
@@ -495,6 +587,7 @@ int main(int argc, char **argv) try {
         lastSubmit = submitted;
         double elapsed = std::chrono::duration<double>(submitted - lastTitle).count();
         if (elapsed > .4) {
+            liveFps = sinceTitle / elapsed;
             char title[512];
             const auto &m = display->stats;
             const char *mode = cfg.scene ? (frame.manual_camera   ? "Fly"
