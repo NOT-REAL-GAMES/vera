@@ -320,6 +320,167 @@ inline bool evalVoxel(const TerrainParams &p, const ColumnInfo &col, float wx, f
     return false;
 }
 
+
+inline uint32_t packHorizonTexel(float height, uint16_t mat, bool isWater) noexcept {
+    int32_t q = int32_t(std::lround(height * 32.0f));
+    q = std::clamp(q, -32767, 32767);
+    uint32_t lo = uint32_t(uint16_t(int16_t(q)));
+    return lo | ((uint32_t(mat) & 0xffu) << 16) | (isWater ? (1u << 24) : 0u);
+}
+
+inline float unpackHorizonHeight(uint32_t word) noexcept {
+    int16_t q = int16_t(word & 0xffffu);
+    return float(q) * (1.0f / 32.0f);
+}
+
+inline uint32_t horizonToroidalIndex(int32_t cx, int32_t cz) noexcept {
+    uint32_t tx = uint32_t(cx) & (VOXEL_HORIZON_SIZE - 1u);
+    uint32_t tz = uint32_t(cz) & (VOXEL_HORIZON_SIZE - 1u);
+    return (tz << 8) | tx;
+}
+
+void generateHorizonRings(const TerrainParams &tp, VoxelWorldData &data) {
+    using Clock = std::chrono::steady_clock;
+    auto t0 = Clock::now();
+
+    data.horizonBase.assign(VOXEL_HORIZON_RINGS * VOXEL_HORIZON_TEXELS, 0u);
+    data.horizonMips.assign(VOXEL_HORIZON_RINGS * VOXEL_HORIZON_MIP_CELLS, -1024.0f);
+
+    constexpr int32_t halfN = int32_t(VOXEL_HORIZON_SIZE / 2); // 128
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        auto &ring = data.uniforms.horizonRings[r];
+        ring.originCell[0] = -halfN;
+        ring.originCell[1] = -halfN;
+        ring.cellSize = 8.0f * float(1u << r); // 8, 16, 32, 64, 128, 256 m
+        ring.invCellSize = 1.0f / ring.cellSize;
+        ring.halfExtent = float(halfN - 1) * ring.cellSize; // 1016 .. 32512 m
+        ring.baseOffset = r * VOXEL_HORIZON_TEXELS;
+        ring.mipOffset = r * VOXEL_HORIZON_MIP_CELLS;
+        ring.pad = 0;
+    }
+
+    const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<float> threadMaxH(numThreads, tp.waterLevel);
+
+    // Parallel fill of all 6 rings * 256 rows = 1536 work items
+    constexpr uint32_t totalRows = VOXEL_HORIZON_RINGS * VOXEL_HORIZON_SIZE;
+    std::atomic<uint32_t> nextRow{0};
+    std::vector<std::thread> workers;
+    workers.reserve(numThreads);
+    for (uint32_t ti = 0; ti < numThreads; ++ti) {
+        workers.emplace_back([&, ti]() {
+            float localMax = tp.waterLevel;
+            for (;;) {
+                uint32_t item = nextRow.fetch_add(1, std::memory_order_relaxed);
+                if (item >= totalRows)
+                    break;
+                uint32_t r = item / VOXEL_HORIZON_SIZE;
+                uint32_t iz = item % VOXEL_HORIZON_SIZE;
+                const auto &ring = data.uniforms.horizonRings[r];
+                int32_t wcz = ring.originCell[1] + int32_t(iz);
+                float wz = float(wcz) * ring.cellSize;
+                uint32_t baseOff = ring.baseOffset;
+
+                for (uint32_t ix = 0; ix < VOXEL_HORIZON_SIZE; ++ix) {
+                    int32_t wcx = ring.originCell[0] + int32_t(ix);
+                    float wx = float(wcx) * ring.cellSize;
+
+                    float h = 0.0f;
+                    uint16_t mat = 0;
+                    if (r <= 1u) {
+                        ColumnInfo col = sampleColumn(tp, wx, wz);
+                        h = col.height;
+                        mat = col.surfaceMat;
+                    } else {
+                        // 2x2 ridge-preserving supersample for coarse outer rings (32..256 m)
+                        float q = 0.25f * ring.cellSize;
+                        ColumnInfo c0 = sampleColumn(tp, wx - q, wz - q);
+                        ColumnInfo c1 = sampleColumn(tp, wx + q, wz - q);
+                        ColumnInfo c2 = sampleColumn(tp, wx - q, wz + q);
+                        ColumnInfo c3 = sampleColumn(tp, wx + q, wz + q);
+                        float hAvg = 0.25f * (c0.height + c1.height + c2.height + c3.height);
+                        float hMax = std::max({c0.height, c1.height, c2.height, c3.height});
+                        h = 0.70f * hAvg + 0.30f * hMax;
+                        // Pick material from the highest tap so snowcaps & cliffs stay prominent
+                        const ColumnInfo *best = &c0;
+                        if (c1.height > best->height) best = &c1;
+                        if (c2.height > best->height) best = &c2;
+                        if (c3.height > best->height) best = &c3;
+                        mat = best->surfaceMat;
+                    }
+
+                    bool isWater = (h < tp.waterLevel);
+                    if (isWater) {
+                        h = tp.waterLevel;
+                        mat = 20;
+                    }
+                    localMax = std::max(localMax, h);
+                    data.horizonBase[baseOff + horizonToroidalIndex(wcx, wcz)] = packHorizonTexel(h, mat, isWater);
+                }
+            }
+            threadMaxH[ti] = localMax;
+        });
+    }
+    for (auto &w : workers)
+        w.join();
+
+    float globalMax = tp.waterLevel;
+    for (float m : threadMaxH)
+        globalMax = std::max(globalMax, m);
+
+    // Build exact conservative max-height mip pyramid (mips 1..6) for each ring
+    // Mip 1 (mx, mz) covers 2x2 base cells (2*mx..2*mx+1, 2*mz..2*mz+1),
+    // whose bilinear heights are bounded by the 3x3 corners (2*mx..2*mx+2, 2*mz..2*mz+2).
+    static constexpr uint32_t mipOffsets[VOXEL_HORIZON_MIPS] = {0, 16384, 20480, 21504, 21760, 21824};
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        const auto &ring = data.uniforms.horizonRings[r];
+        const uint32_t baseOff = ring.baseOffset;
+        const uint32_t mipBase = ring.mipOffset;
+
+        // Mip 1: 128 x 128
+        for (uint32_t mz = 0; mz < 128; ++mz) {
+            for (uint32_t mx = 0; mx < 128; ++mx) {
+                float mh = -1024.0f;
+                for (uint32_t dz = 0; dz <= 2; ++dz) {
+                    int32_t cz = ring.originCell[1] + int32_t(std::min(2u * mz + dz, VOXEL_HORIZON_SIZE - 1u));
+                    for (uint32_t dx = 0; dx <= 2; ++dx) {
+                        int32_t cx = ring.originCell[0] + int32_t(std::min(2u * mx + dx, VOXEL_HORIZON_SIZE - 1u));
+                        float h = unpackHorizonHeight(data.horizonBase[baseOff + horizonToroidalIndex(cx, cz)]);
+                        mh = std::max(mh, h);
+                    }
+                }
+                data.horizonMips[mipBase + mipOffsets[0] + (mz << 7) + mx] = mh;
+            }
+        }
+        // Mips 2..6: 64, 32, 16, 8, 4
+        for (uint32_t m = 1; m < VOXEL_HORIZON_MIPS; ++m) {
+            uint32_t dim = 128u >> m;
+            uint32_t prevDim = dim << 1;
+            uint32_t prevOff = mipBase + mipOffsets[m - 1];
+            uint32_t curOff = mipBase + mipOffsets[m];
+            for (uint32_t mz = 0; mz < dim; ++mz) {
+                for (uint32_t mx = 0; mx < dim; ++mx) {
+                    uint32_t px = mx << 1, pz = mz << 1;
+                    float a = data.horizonMips[prevOff + pz * prevDim + px];
+                    float b = data.horizonMips[prevOff + pz * prevDim + px + 1];
+                    float c = data.horizonMips[prevOff + (pz + 1) * prevDim + px];
+                    float d = data.horizonMips[prevOff + (pz + 1) * prevDim + px + 1];
+                    data.horizonMips[curOff + mz * dim + mx] = std::max({a, b, c, d});
+                }
+            }
+        }
+    }
+
+    data.uniforms.horizonMaxDist = data.uniforms.horizonRings[VOXEL_HORIZON_RINGS - 1].halfExtent - 12.0f;
+    data.uniforms.horizonMaxHeight = globalMax + 0.5f;
+    data.uniforms.horizonWaterLevel = tp.waterLevel;
+    data.uniforms.horizonEnabled = 1u;
+
+    data.stats.horizonGenMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    data.stats.horizonVramBytes = data.horizonBase.size() * sizeof(uint32_t) +
+                                  data.horizonMips.size() * sizeof(float);
+}
+
 void uploadDeviceBuffer(Context &ctx, Buffer &dst, VkBufferUsageFlags usage, const void *data, VkDeviceSize bytes) {
     if (bytes == 0)
         bytes = 16;
@@ -729,6 +890,7 @@ VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
     }
 
     rebuildVoxelMacroOccupancy(data);
+    generateHorizonRings(tp, data);
 
     float eyeX = -tp.archCx * 1.4f + 16.0f;
     float eyeZ = -tp.archCz * 1.4f + 22.0f;
@@ -743,6 +905,7 @@ VoxelWorldData generateProceduralVoxelWorld(uint64_t seed) {
                            data.matData.size() * sizeof(uint32_t) +
                            data.palette.size() * sizeof(VoxelMaterial) +
                            data.openpbr.size() * sizeof(assets::Material) +
+                           data.stats.horizonVramBytes +
                            sizeof(VoxelUniforms) * VERA_IN_FLIGHT;
     return data;
 }
@@ -842,6 +1005,7 @@ VoxelWorldData buildTestVoxelWorld() {
     setBrick(4, 20, 0, 0, occ, mats);
 
     rebuildVoxelMacroOccupancy(data);
+    data.uniforms.horizonEnabled = 0u;
     data.defaultEye = {0.5f, 3.0f, 6.0f};
     data.defaultTarget = {0.5f, 0.5f, 0.0f};
     return data;
@@ -1158,21 +1322,65 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
                        cpu.palette.data(), cpu.palette.size() * sizeof(VoxelMaterial));
     uploadDeviceBuffer(ctx, openpbrBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        cpu.openpbr.data(), cpu.openpbr.size() * sizeof(assets::Material));
+    if (cpu.horizonBase.empty())
+        cpu.horizonBase.push_back(0u);
+    if (cpu.horizonMips.empty())
+        cpu.horizonMips.push_back(-1024.0f);
+    uploadDeviceBuffer(ctx, horizonBaseBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                       cpu.horizonBase.data(), cpu.horizonBase.size() * sizeof(uint32_t));
+    uploadDeviceBuffer(ctx, horizonMipBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                       cpu.horizonMips.data(), cpu.horizonMips.size() * sizeof(float));
     for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i)
         uniformBuf[i].init(ctx, sizeof(VoxelUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, &cpu.uniforms);
 
     vramBytes = directoryBuf.size + brickBuf.size + matDataBuf.size + paletteBuf.size + openpbrBuf.size +
-                sizeof(VoxelUniforms) * VERA_IN_FLIGHT;
+                horizonBaseBuf.size + horizonMipBuf.size + sizeof(VoxelUniforms) * VERA_IN_FLIGHT;
     cpu.stats.vramBytes = vramBytes;
 }
 
 void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
-                                   bool prepassEnabled) {
+                                   bool prepassEnabled, bool horizonEnabled) {
     cpu.uniforms.pixelAngle = pixelAngle;
     cpu.uniforms.lodScale = lodScale;
     cpu.uniforms.farPlane = farPlane;
     cpu.uniforms.levels[0].pad = prepassEnabled ? 1u : 0u;
+    cpu.uniforms.horizonEnabled = (horizonEnabled && cpu.horizonBase.size() >= VOXEL_HORIZON_TEXELS) ? 1u : 0u;
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
+}
+
+bool sampleVoxelHorizonCPU(const VoxelWorldData &world, float x, float z, float &outHeight, uint16_t &outMat) noexcept {
+    if (world.horizonBase.size() < VOXEL_HORIZON_RINGS * VOXEL_HORIZON_TEXELS)
+        return false;
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        const auto &ring = world.uniforms.horizonRings[r];
+        float fx = x * ring.invCellSize - float(ring.originCell[0]);
+        float fz = z * ring.invCellSize - float(ring.originCell[1]);
+        if (fx >= 0.0f && fx < float(VOXEL_HORIZON_SIZE - 1) &&
+            fz >= 0.0f && fz < float(VOXEL_HORIZON_SIZE - 1)) {
+            int32_t ix = int32_t(std::floor(fx));
+            int32_t iz = int32_t(std::floor(fz));
+            float u = fx - float(ix);
+            float v = fz - float(iz);
+            int32_t wcx = ring.originCell[0] + ix;
+            int32_t wcz = ring.originCell[1] + iz;
+            uint32_t off = ring.baseOffset;
+            uint32_t w00 = world.horizonBase[off + horizonToroidalIndex(wcx, wcz)];
+            uint32_t w10 = world.horizonBase[off + horizonToroidalIndex(wcx + 1, wcz)];
+            uint32_t w01 = world.horizonBase[off + horizonToroidalIndex(wcx, wcz + 1)];
+            uint32_t w11 = world.horizonBase[off + horizonToroidalIndex(wcx + 1, wcz + 1)];
+            float h00 = unpackHorizonHeight(w00);
+            float h10 = unpackHorizonHeight(w10);
+            float h01 = unpackHorizonHeight(w01);
+            float h11 = unpackHorizonHeight(w11);
+            float a = h00 + (h10 - h00) * u;
+            float b = h01 + (h11 - h01) * u;
+            outHeight = a + (b - a) * v;
+            uint32_t nearW = (u < 0.5f) ? ((v < 0.5f) ? w00 : w01) : ((v < 0.5f) ? w10 : w11);
+            outMat = uint16_t((nearW >> 16) & 0xffu);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace vera

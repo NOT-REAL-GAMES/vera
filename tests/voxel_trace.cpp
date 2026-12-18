@@ -427,6 +427,134 @@ void runPrepassParityCheck() {
     unsetenv("VERA_VOXEL_NO_PREPASS");
 }
 
+
+void runHorizonCheck() {
+    using namespace vera;
+    // 1. CPU boundary continuity between L4 (voxelSize = 2m, boundary at +-512m) and Ring 0 heightfield
+    VoxelWorldData w = generateProceduralVoxelWorld(1337);
+    if (w.horizonBase.size() != VOXEL_HORIZON_RINGS * VOXEL_HORIZON_TEXELS)
+        throw std::runtime_error("Unexpected horizonBase size");
+    if (w.horizonMips.size() != VOXEL_HORIZON_RINGS * VOXEL_HORIZON_MIP_CELLS)
+        throw std::runtime_error("Unexpected horizonMips size");
+    if (w.uniforms.horizonMaxDist < 16000.0f)
+        throw std::runtime_error("Horizon max distance too short");
+
+    // Verify L4 <-> Ring 0 height continuity at the +-512m boundary
+    float maxBoundaryDiff = 0.0f;
+    uint32_t boundarySamples = 0;
+    for (int zi = -320; zi <= 320; zi += 32) {
+        float z = float(zi);
+        // Trace downward just inside L4 at x = 509m (same grid column as x = 512m)
+        VoxelHitCPU l4 = voxelTraceCPU(w, vec3(509.0f, 200.0f, z), vec3(0.0f, -1.0f, 0.0f), 0.1f, 400.0f, 0.0f);
+        float hH = 0.0f;
+        uint16_t matH = 0;
+        if (!sampleVoxelHorizonCPU(w, 509.0f, z, hH, matH))
+            throw std::runtime_error("sampleVoxelHorizonCPU failed at L4 boundary");
+        if (l4.hit) {
+            float diff = std::abs(l4.position.y - hH);
+            maxBoundaryDiff = std::max(maxBoundaryDiff, diff);
+            ++boundarySamples;
+        }
+    }
+    std::printf("voxel-horizon continuity: samples=%u max_L4_diff=%.2fm maxDist=%.0fm vram=%.2fMiB gen=%.1fms\n",
+                boundarySamples, maxBoundaryDiff, w.uniforms.horizonMaxDist,
+                double(w.stats.horizonVramBytes) / (1024.0 * 1024.0), w.stats.horizonGenMs);
+    if (boundarySamples == 0 || maxBoundaryDiff > 5.0f)
+        throw std::runtime_error("L4 <-> horizon height discontinuity exceeded threshold");
+
+    // 2. Verify max-height mip pyramid conservativeness across all valid Ring 0 cells (0..254)
+    for (uint32_t mz = 0; mz < 127; ++mz) {
+        for (uint32_t mx = 0; mx < 127; ++mx) {
+            float mip1 = w.horizonMips[(mz << 7) + mx];
+            for (uint32_t dz = 0; dz <= 1; ++dz) {
+                for (uint32_t dx = 0; dx <= 1; ++dx) {
+                    float wx = (float(w.uniforms.horizonRings[0].originCell[0] + int32_t(2 * mx + dx)) + 0.5f) *
+                               w.uniforms.horizonRings[0].cellSize;
+                    float wz = (float(w.uniforms.horizonRings[0].originCell[1] + int32_t(2 * mz + dz)) + 0.5f) *
+                               w.uniforms.horizonRings[0].cellSize;
+                    float h = 0.0f;
+                    uint16_t m = 0;
+                    if (sampleVoxelHorizonCPU(w, wx, wz, h, m) && h > mip1 + 1e-3f)
+                        throw std::runtime_error("Horizon mip1 not conservative");
+                }
+            }
+        }
+    }
+
+    // 3. Full GPU render check: Horizon ON vs VERA_VOXEL_NO_HORIZON=1 on elevated panoramic view
+    auto renderPanoramic = [](bool disableHorizon, std::vector<uint32_t> &pixels, std::vector<float> &depth) {
+        if (disableHorizon)
+            setenv("VERA_VOXEL_NO_HORIZON", "1", 1);
+        else
+            unsetenv("VERA_VOXEL_NO_HORIZON");
+        const uint32_t width = 320, height = 180;
+        VeraConfig cfg = vera_default_config();
+        cfg.scene = "voxels:1337";
+        cfg.width = width;
+        cfg.height = height;
+        cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+        Vera *v = vera_create(&cfg);
+        if (!v)
+            throw std::runtime_error(std::string("vera_create horizon failed: ") + vera_error());
+        VeraFrame frame = vera_default_frame();
+        frame.work = VERA_WORLD;
+        frame.effects = 0;
+        frame.capture = 1;
+        frame.camera_cut = 1;
+        frame.manual_camera = 1;
+        frame.eye[0] = 0.0f; frame.eye[1] = 120.0f; frame.eye[2] = 0.0f;
+        frame.target[0] = 1000.0f; frame.target[1] = 60.0f; frame.target[2] = -1000.0f;
+        VeraTicket ticket{};
+        if (!vera_render(v, &frame, &ticket)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_render horizon failed: " + err);
+        }
+        VeraMetrics m{};
+        if (!vera_wait(v, ticket.value, &m)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_wait horizon failed: " + err);
+        }
+        const size_t count = size_t(width) * height;
+        pixels.resize(count);
+        depth.resize(count);
+        if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("vera_read horizon failed: " + err);
+        }
+        uint32_t valErr = vera_validation_errors(v);
+        vera_destroy(v);
+        if (valErr != 0)
+            throw std::runtime_error("Vulkan validation errors in horizon check");
+    };
+
+    std::vector<uint32_t> pixOff, pixOn;
+    std::vector<float> depOff, depOn;
+    renderPanoramic(true, pixOff, depOff);
+    renderPanoramic(false, pixOn, depOn);
+    unsetenv("VERA_VOXEL_NO_HORIZON");
+
+    uint32_t skyOff = 0, skyOn = 0, horizonHits = 0, nanDepth = 0;
+    for (size_t i = 0; i < depOn.size(); ++i) {
+        if (!std::isfinite(depOn[i])) ++nanDepth;
+        bool isSkyOff = depOff[i] >= 0.9999995f;
+        bool isSkyOn = depOn[i] >= 0.9999995f;
+        if (isSkyOff) ++skyOff;
+        if (isSkyOn) ++skyOn;
+        if (isSkyOff && !isSkyOn) ++horizonHits;
+    }
+    std::printf("voxel-horizon GPU panoramic: sky_off=%u sky_on=%u horizon_hits=%u nanDepth=%u\n",
+                skyOff, skyOn, horizonHits, nanDepth);
+    if (nanDepth != 0)
+        throw std::runtime_error("NaN depth in horizon render");
+    if (horizonHits < 5000)
+        throw std::runtime_error("Expected significant distant horizon hits beyond L4");
+    if (skyOn >= skyOff)
+        throw std::runtime_error("VERA_VOXEL_NO_HORIZON toggle did not change horizon coverage");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -436,6 +564,7 @@ int main(int argc, char **argv) {
         runGpuVsCpuCheck(argv[1]);
         runFullPipelineCheck();
         runPrepassParityCheck();
+        runHorizonCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());

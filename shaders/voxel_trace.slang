@@ -13,7 +13,11 @@ static const uint VOXEL_MACRO_Z = 16u;
 static const uint VOXEL_MACRO_WORDS = 64u;
 static const float VOXEL_BASE_SIZE = 0.125;
 static const uint VOXEL_VISIBILITY_ID = 0x40000000u;
+static const uint VOXEL_HORIZON_VISIBILITY_ID = 0x40000001u;
 static const uint VOXEL_SOLID_BIT = 0x80000000u;
+static const uint VOXEL_HORIZON_RINGS = 6u;
+static const uint VOXEL_HORIZON_SIZE = 256u;
+static const uint VOXEL_HORIZON_MIPS = 6u;
 
 struct VoxelBrick {
     uint occ[16];
@@ -31,6 +35,16 @@ struct VoxelLevelInfo {
     uint pad;
 };
 
+struct VoxelHorizonRing {
+    int2 originCell;
+    float cellSize;
+    float invCellSize;
+    float halfExtent;
+    uint baseOffset;
+    uint mipOffset;
+    uint pad;
+};
+
 struct VoxelUniforms {
     VoxelLevelInfo levels[5];
     float pixelAngle;
@@ -38,6 +52,11 @@ struct VoxelUniforms {
     float farPlane;
     uint numLevels;
     uint4 macroOcc[80]; // 5 levels * 64 uints = 320 uints packed as 80 uint4s (std140-safe)
+    VoxelHorizonRing horizonRings[6];
+    float horizonMaxDist;
+    float horizonMaxHeight;
+    float horizonWaterLevel;
+    uint horizonEnabled;
 };
 
 struct VoxelMaterial {
@@ -52,6 +71,10 @@ struct VoxelMaterial {
 [[vk::binding(43,0)]] StructuredBuffer<VoxelMaterial> voxelPalette;
 #ifndef VERA_VOXEL_PRIMARY_PASS
 [[vk::binding(44,0)]] Texture2D<uint4> voxelSurface;
+#endif
+#ifndef VERA_VOXEL_VERIFY_ONLY
+[[vk::binding(47,0)]] StructuredBuffer<uint> voxelHorizonBase;
+[[vk::binding(48,0)]] StructuredBuffer<float> voxelHorizonMips;
 #endif
 
 struct VoxelHit {
@@ -437,5 +460,271 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
 VoxelHit voxelTracePrimary(float3 origin, float3 dir, float tMin, float tMax, uint minLod = 0u) {
     return voxelTrace(origin, dir, tMin, tMax, voxelUniforms.pixelAngle * voxelUniforms.lodScale, false, minLod);
 }
+
+
+#ifndef VERA_VOXEL_VERIFY_ONLY
+struct VoxelHorizonHit {
+    float distance;
+    float3 normal;
+    uint material;
+    uint ring;
+};
+
+uint voxelPackOct16(float3 n) {
+    float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 p = n.xz * invL1;
+    if (n.y < 0.0) {
+        float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * s;
+    }
+    uint ux = uint(clamp(round((p.x * 0.5 + 0.5) * 255.0), 0.0, 255.0));
+    uint uz = uint(clamp(round((p.y * 0.5 + 0.5) * 255.0), 0.0, 255.0));
+    return ux | (uz << 8);
+}
+
+float3 voxelUnpackOct16(uint bits) {
+    float2 p = float2(float(bits & 255u), float((bits >> 8) & 255u)) * (2.0 / 255.0) - 1.0;
+    float3 n = float3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
+    if (n.y < 0.0) {
+        float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);
+        float2 folded = (1.0 - abs(n.zx)) * s;
+        n.x = folded.x;
+        n.z = folded.y;
+    }
+    return normalize(n);
+}
+
+uint4 packVoxelHorizonSurface(float3 worldPos, float3 normal, uint material, uint ring) {
+    uint oct16 = voxelPackOct16(normal);
+    return uint4(asuint(worldPos.x), asuint(worldPos.y), asuint(worldPos.z),
+                 (oct16 << 16) | ((ring & 15u) << 8) | (material & 255u));
+}
+
+float voxelHorizonUnpackHeight(uint word) {
+    return float(int(word << 16) >> 16) * (1.0 / 32.0);
+}
+
+uint voxelHorizonToroidalIdx(int2 wc) {
+    uint tx = uint(wc.x) & (VOXEL_HORIZON_SIZE - 1u);
+    uint tz = uint(wc.y) & (VOXEL_HORIZON_SIZE - 1u);
+    return (tz << 8) | tx;
+}
+
+uint voxelHorizonFetchWord(uint ring, int2 wc) {
+    return voxelHorizonBase[voxelUniforms.horizonRings[ring].baseOffset + voxelHorizonToroidalIdx(wc)];
+}
+
+uint voxelHorizonMipOffset(uint mip) {
+    static const uint offsets[6] = {0u, 16384u, 20480u, 21504u, 21760u, 21824u};
+    return offsets[clamp(mip - 1u, 0u, 5u)];
+}
+
+uint voxelHorizonSelectRing(float2 xz) {
+    float m = max(abs(xz.x), abs(xz.y));
+    [unroll] for (uint r = 0u; r < VOXEL_HORIZON_RINGS; ++r) {
+        if (m < voxelUniforms.horizonRings[r].halfExtent)
+            return r;
+    }
+    return VOXEL_HORIZON_RINGS;
+}
+
+float voxelHorizonSampleHeight(uint ring, float2 xz, out uint outMat) {
+    VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
+    float2 f = xz * rg.invCellSize - float2(rg.originCell);
+    f = clamp(f, float2(0.0), float2(float(VOXEL_HORIZON_SIZE - 2) + 0.999));
+    int2 c = int2(floor(f));
+    float2 uv = f - float2(c);
+    int2 wc = rg.originCell + c;
+    uint w00 = voxelHorizonFetchWord(ring, wc);
+    uint w10 = voxelHorizonFetchWord(ring, wc + int2(1, 0));
+    uint w01 = voxelHorizonFetchWord(ring, wc + int2(0, 1));
+    uint w11 = voxelHorizonFetchWord(ring, wc + int2(1, 1));
+    float h00 = voxelHorizonUnpackHeight(w00);
+    float h10 = voxelHorizonUnpackHeight(w10);
+    float h01 = voxelHorizonUnpackHeight(w01);
+    float h11 = voxelHorizonUnpackHeight(w11);
+    uint nearW = (uv.x < 0.5) ? ((uv.y < 0.5) ? w00 : w01) : ((uv.y < 0.5) ? w10 : w11);
+    outMat = (nearW >> 16) & 255u;
+    return lerp(lerp(h00, h10, uv.x), lerp(h01, h11, uv.x), uv.y);
+}
+
+float3 voxelHorizonComputeNormal(uint ring, float2 xz, uint mat) {
+    if (mat == 20u)
+        return float3(0.0, 1.0, 0.0);
+    VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
+    float eps = rg.cellSize * 0.5;
+    uint mDummy;
+    float hL = voxelHorizonSampleHeight(ring, xz - float2(eps, 0.0), mDummy);
+    float hR = voxelHorizonSampleHeight(ring, xz + float2(eps, 0.0), mDummy);
+    float hD = voxelHorizonSampleHeight(ring, xz - float2(0.0, eps), mDummy);
+    float hU = voxelHorizonSampleHeight(ring, xz + float2(0.0, eps), mDummy);
+    return normalize(float3(hL - hR, 2.0 * eps, hD - hU));
+}
+
+VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float tMax) {
+    VoxelHorizonHit miss;
+    miss.distance = -1.0;
+    miss.normal = float3(0.0, 1.0, 0.0);
+    miss.material = 0u;
+    miss.ring = 0u;
+
+    if (voxelUniforms.horizonEnabled == 0u || tMin >= tMax)
+        return miss;
+
+    float t = tMin;
+    float yStart = origin.y + dir.y * t;
+    if (yStart > voxelUniforms.horizonMaxHeight) {
+        if (dir.y >= -1e-6)
+            return miss; // Above all terrain and heading up/flat -> instant sky!
+        t = max(t, (voxelUniforms.horizonMaxHeight - origin.y) / dir.y);
+        if (t >= tMax)
+            return miss;
+    }
+
+    float2 invDirXZ = float2(
+        abs(dir.x) < 1e-7 ? 0.0 : (1.0 / dir.x),
+        abs(dir.z) < 1e-7 ? 0.0 : (1.0 / dir.z)
+    );
+
+    uint mip = 3u;
+    uint prevRing = 99u;
+
+    for (uint iter = 0u; iter < 160u; ++iter) {
+        if (t >= tMax)
+            break;
+        float3 p = origin + dir * t;
+        if (p.y > voxelUniforms.horizonMaxHeight && dir.y >= 0.0)
+            break;
+
+        uint r = voxelHorizonSelectRing(p.xz);
+        if (r >= VOXEL_HORIZON_RINGS)
+            break;
+        if (r != prevRing) {
+            mip = 3u;
+            prevRing = r;
+        }
+
+        VoxelHorizonRing rg = voxelUniforms.horizonRings[r];
+        float s = rg.cellSize;
+        float2 f = p.xz * rg.invCellSize - float2(rg.originCell);
+        int2 c = clamp(int2(floor(f)), int2(0), int2(int(VOXEL_HORIZON_SIZE) - 2));
+
+        uint mipCells = 1u << mip;
+        int2 mc = c >> int(mip);
+        float2 cellMin = float2(rg.originCell + (mc << int(mip))) * s;
+        float2 cellMax = cellMin + float(mipCells) * s;
+
+        float tx = (dir.x > 1e-7) ? ((cellMax.x - origin.x) * invDirXZ.x)
+                 : ((dir.x < -1e-7) ? ((cellMin.x - origin.x) * invDirXZ.x) : 1e30);
+        float tz = (dir.z > 1e-7) ? ((cellMax.y - origin.z) * invDirXZ.y)
+                 : ((dir.z < -1e-7) ? ((cellMin.y - origin.z) * invDirXZ.y) : 1e30);
+        float tExit = min(min(tx, tz), tMax);
+        float tNext = max(tExit, t + max(1e-3, s * 1e-4));
+
+        float y0 = origin.y + dir.y * t;
+        float y1 = origin.y + dir.y * tNext;
+        float yMin = min(y0, y1);
+
+        if (mip > 0u) {
+            uint dim = VOXEL_HORIZON_SIZE >> mip;
+            float maxH = voxelHorizonMips[rg.mipOffset + voxelHorizonMipOffset(mip) + uint(mc.y) * dim + uint(mc.x)];
+            if (yMin > maxH) {
+                t = tNext + max(1e-3, s * 2e-4);
+                mip = min(mip + 1u, 5u);
+            } else {
+                mip -= 1u;
+            }
+        } else {
+            int2 wc = rg.originCell + c;
+            uint w00 = voxelHorizonFetchWord(r, wc);
+            uint w10 = voxelHorizonFetchWord(r, wc + int2(1, 0));
+            uint w01 = voxelHorizonFetchWord(r, wc + int2(0, 1));
+            uint w11 = voxelHorizonFetchWord(r, wc + int2(1, 1));
+            float h00 = voxelHorizonUnpackHeight(w00);
+            float h10 = voxelHorizonUnpackHeight(w10);
+            float h01 = voxelHorizonUnpackHeight(w01);
+            float h11 = voxelHorizonUnpackHeight(w11);
+            float cellMaxH = max(max(h00, h10), max(h01, h11));
+            if (yMin > cellMaxH) {
+                t = tNext + max(1e-3, s * 2e-4);
+                mip = 1u;
+                continue;
+            }
+
+            float2 uv0 = saturate((p.xz - cellMin) * rg.invCellSize);
+            float f0 = y0 - lerp(lerp(h00, h10, uv0.x), lerp(h01, h11, uv0.x), uv0.y);
+            if (f0 <= 0.0) {
+                uint nearW = (uv0.x < 0.5) ? ((uv0.y < 0.5) ? w00 : w01) : ((uv0.y < 0.5) ? w10 : w11);
+                uint mat = (nearW >> 16) & 255u;
+                VoxelHorizonHit h;
+                h.distance = t;
+                h.material = mat;
+                h.ring = r;
+                h.normal = voxelHorizonComputeNormal(r, p.xz, mat);
+                return h;
+            }
+
+            float tMid = 0.5 * (t + tNext);
+            float3 pMid = origin + dir * tMid;
+            float2 uvM = saturate((pMid.xz - cellMin) * rg.invCellSize);
+            float fM = pMid.y - lerp(lerp(h00, h10, uvM.x), lerp(h01, h11, uvM.x), uvM.y);
+
+            float3 p1 = origin + dir * tNext;
+            float2 uv1 = saturate((p1.xz - cellMin) * rg.invCellSize);
+            float f1 = p1.y - lerp(lerp(h00, h10, uv1.x), lerp(h01, h11, uv1.x), uv1.y);
+
+            if (fM <= 0.0 || f1 <= 0.0) {
+                float ta = (fM <= 0.0) ? t : tMid;
+                float tb = (fM <= 0.0) ? tMid : tNext;
+                [unroll] for (uint b = 0u; b < 5u; ++b) {
+                    float tc = 0.5 * (ta + tb);
+                    float3 pc = origin + dir * tc;
+                    float2 uvc = saturate((pc.xz - cellMin) * rg.invCellSize);
+                    float fc = pc.y - lerp(lerp(h00, h10, uvc.x), lerp(h01, h11, uvc.x), uvc.y);
+                    if (fc <= 0.0) tb = tc; else ta = tc;
+                }
+                float tHit = 0.5 * (ta + tb);
+                float3 pHit = origin + dir * tHit;
+                float2 uvH = saturate((pHit.xz - cellMin) * rg.invCellSize);
+                uint nearW = (uvH.x < 0.5) ? ((uvH.y < 0.5) ? w00 : w01) : ((uvH.y < 0.5) ? w10 : w11);
+                uint mat = (nearW >> 16) & 255u;
+                VoxelHorizonHit h;
+                h.distance = tHit;
+                h.material = mat;
+                h.ring = r;
+                h.normal = voxelHorizonComputeNormal(r, pHit.xz, mat);
+                return h;
+            }
+
+            t = tNext + max(1e-3, s * 2e-4);
+        }
+    }
+    return miss;
+}
+
+float voxelHorizonSunShadow(float3 hitPos, float3 sunDir, uint startRing) {
+    if (sunDir.y <= 0.01)
+        return 0.0;
+    float baseStep = max(12.0, voxelUniforms.horizonRings[min(startRing, VOXEL_HORIZON_RINGS - 1u)].cellSize * 1.5);
+    float vis = 1.0;
+    float t = baseStep;
+    [unroll] for (uint i = 0u; i < 10u; ++i) {
+        float3 sp = hitPos + sunDir * t;
+        if (sp.y > voxelUniforms.horizonMaxHeight)
+            break;
+        uint r = voxelHorizonSelectRing(sp.xz);
+        if (r >= VOXEL_HORIZON_RINGS)
+            break;
+        uint mDummy;
+        float h = voxelHorizonSampleHeight(r, sp.xz, mDummy);
+        float diff = sp.y - h;
+        vis = min(vis, saturate(0.5 + diff / max(t * 0.08, 1.0)));
+        if (vis <= 0.02)
+            return 0.0;
+        t *= 1.65;
+    }
+    return vis;
+}
+#endif
 
 #endif // VERA_VOXELS_INCLUDED

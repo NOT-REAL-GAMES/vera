@@ -1,5 +1,6 @@
 #define VERA_VOXELS 1
 #define VERA_VOXEL_PRIMARY_PASS 1
+#define VERA_VOXEL_VERIFY_ONLY 1
 #include "voxel_trace.slang"
 
 struct VerifyRay {

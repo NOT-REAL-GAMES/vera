@@ -256,6 +256,20 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #endif
         return;
     }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+#if VERA_RESTIR_GI
+        if (writesGI(pixel)) nextGI[giIndex(pixel)] = (PackedGI)0;
+#endif
+        float3 radiance = shadeVoxelHorizonRadiance(int2(pixel));
+#if VERA_KRU
+        targetColor[pixel] = kruSource(radiance, 0, 0);
+#else
+        targetColor[pixel] = float4(displayColor(radiance), 1);
+#endif
+        return;
+    }
+#endif
     float3 n,t,b;
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+0.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));

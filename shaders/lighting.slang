@@ -60,6 +60,78 @@ float3 sky(float3 d) {
     return ambient * gain(camera.extras.w);
 }
 
+#if VERA_VOXELS && !defined(VERA_VOXEL_PRIMARY_PASS)
+float3 shadeVoxelHorizonRadiance(int2 pixel) {
+    uint4 rec = voxelSurface.Load(int3(pixel, 0));
+    float3 hitPos = asfloat(rec.xyz);
+    uint mat = rec.w & 255u;
+    uint ring = min((rec.w >> 8) & 15u, VOXEL_HORIZON_RINGS - 1u);
+    float3 n = voxelUnpackOct16(rec.w >> 16);
+
+    // Bilinearly blend surface palette colors across the 4 corners of the active ring cell
+    // for smooth, organic biome and snowline transitions (no square texel patches).
+    VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
+    float2 f = hitPos.xz * rg.invCellSize - float2(rg.originCell);
+    f = clamp(f, float2(0.0), float2(float(VOXEL_HORIZON_SIZE - 2) + 0.999));
+    int2 c = int2(floor(f));
+    float2 uv = f - float2(c);
+    int2 wc = rg.originCell + c;
+    uint m00 = min((voxelHorizonFetchWord(ring, wc) >> 16) & 255u, 23u);
+    uint m10 = min((voxelHorizonFetchWord(ring, wc + int2(1, 0)) >> 16) & 255u, 23u);
+    uint m01 = min((voxelHorizonFetchWord(ring, wc + int2(0, 1)) >> 16) & 255u, 23u);
+    uint m11 = min((voxelHorizonFetchWord(ring, wc + int2(1, 1)) >> 16) & 255u, 23u);
+
+    float3 c00 = voxelPalette[m00].baseRough.rgb;
+    float3 c10 = voxelPalette[m10].baseRough.rgb;
+    float3 c01 = voxelPalette[m01].baseRough.rgb;
+    float3 c11 = voxelPalette[m11].baseRough.rgb;
+    float3 baseColor = lerp(lerp(c00, c10, uv.x), lerp(c01, c11, uv.x), uv.y);
+
+    // Blend subtle cliff limestone on steep slopes to match L4 rock faces cleanly
+    if (mat != 20u) {
+        float cliff = smoothstep(0.55, 0.85, 1.0 - n.y);
+        baseColor = lerp(baseColor, voxelPalette[4].baseRough.rgb, cliff * 0.65);
+    }
+
+    VoxelMaterial vm = voxelPalette[min(mat, 23u)];
+    float3 emission = vm.emitMetal.rgb;
+
+    float3 toEye = camera.eyeTime.xyz - hitPos;
+    float dist = length(toEye);
+    float3 v = toEye / max(dist, 1e-4);
+    float3 sunDir = sunDirection();
+    float ndl = saturate(dot(n, sunDir));
+    float vis = (ndl > 0.0) ? voxelHorizonSunShadow(hitPos, sunDir, ring) : 0.0;
+
+    float3 lit = emission + baseColor * (sky(n) + invPi * sunlight() * ndl * vis);
+
+    // Fresnel sky reflection & sun glint on distant water (mat 20) and glacier ice (mat 10)
+    if (mat == 20u || mat == 10u) {
+        float nv = saturate(dot(n, v));
+        float f0 = (mat == 20u) ? 0.025 : 0.04;
+        float fresnel = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0);
+        float3 reflSky = sky(reflect(-v, n));
+        lit = lerp(lit, reflSky, fresnel * 0.75);
+        float3 h = normalize(sunDir + v);
+        float ndh = saturate(dot(n, h));
+        float specPow = (mat == 20u) ? 96.0 : 32.0;
+        lit += sunlight() * (pow(ndh, specPow) * (mat == 20u ? 0.35 : 0.12) * vis);
+    }
+
+    // Physically-based alpine atmospheric aerial perspective blending invisibly into Vera's daylight sky
+    float3 horizonSky = sceneColor(float3(0.63, 0.76, 0.89));
+    float dFog = max(0.0, dist - 480.0);
+    float heightAtten = exp(-max(0.0, hitPos.y + 10.0) * 0.008);
+    float fog = 1.0 - exp(-dFog * 0.00022 * (0.55 + 0.45 * heightAtten));
+    float edgeFade = smoothstep(voxelUniforms.horizonMaxDist * 0.50, voxelUniforms.horizonMaxDist * 0.90, dist);
+    fog = saturate(max(fog, edgeFade));
+
+    float sunScatter = pow(saturate(dot(-v, sunDir)), 6.0) * (1.0 - edgeFade);
+    float3 hazeColor = lerp(horizonSky, horizonSky * float3(1.08, 1.04, 0.96) + sunlight() * 0.025, sunScatter);
+    return lerp(lit, hazeColor, fog);
+}
+#endif
+
 float3 environment(float3 p, float3 d) {
 #if VERA_PROBE && !VERA_DAY_FULL
     // Parallax correction inside an axis-aligned probe box.

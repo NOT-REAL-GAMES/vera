@@ -251,6 +251,16 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
 float4 fsDeferred(float4 coord : SV_Position) : SV_Target0 {
     uint primitive = visibilityBuffer.Load(int3(int2(coord.xy),0));
     if (primitive == 0xffffffffu) { discard; return 0; }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+        float3 radiance = shadeVoxelHorizonRadiance(int2(coord.xy));
+#if VERA_SHADOW_MAP || VERA_PROBE
+        if (scene.indirect.w != 0)
+            return kruSource(radiance, 0, 0);
+#endif
+        return float4(displayColor(radiance), 1);
+    }
+#endif
     float3 n,t,bitangent;
     Varying o = reconstructSurface(primitive,coord,n,t,bitangent);
     return shadeSurface(o,n,t,bitangent,false,false,true);

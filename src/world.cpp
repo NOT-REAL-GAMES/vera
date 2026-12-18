@@ -696,6 +696,7 @@ struct World::Impl {
     Buffer voxelDummyVB, voxelDummyIB, voxelDummyTexels, voxelDummyLightPages;
     bool voxelDummyReady = false;
     bool voxelPrepassEnabled = true;
+    bool voxelHorizonEnabled = true;
     bool guideReady = false;
     bool reuseDirect = false;
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
@@ -2207,11 +2208,12 @@ struct World::Impl {
         const auto &st = voxelWorld->cpu.stats;
         std::fprintf(stderr,
                      "voxel-world seed=%llu bricks=%u solid=%u (uniform=%u pal2=%u pal8=%u) "
-                     "levels=[%u,%u,%u,%u,%u] vram=%.2f MiB gen_ms=%.1f\n",
+                     "levels=[%u,%u,%u,%u,%u] vram=%.2f MiB (horizon=%.2f MiB, %.1f ms) gen_ms=%.1f\n",
                      (unsigned long long)st.seed, st.totalBricks, st.solidBricks, st.uniformBricks,
                      st.palette2Bricks, st.palette8Bricks, st.levelBricks[0], st.levelBricks[1],
                      st.levelBricks[2], st.levelBricks[3], st.levelBricks[4],
-                     double(voxelWorld->vramBytes) / (1024.0 * 1024.0), st.generateMs);
+                     double(voxelWorld->vramBytes) / (1024.0 * 1024.0),
+                     double(st.horizonVramBytes) / (1024.0 * 1024.0), st.horizonGenMs, st.generateMs);
 
         const bool wantCoherent = wantsCoherentRT(ctx, config);
         visibility.init(ctx, input, VK_FORMAT_R32_UINT,
@@ -2219,6 +2221,8 @@ struct World::Impl {
         {
             const char *noPre = std::getenv("VERA_VOXEL_NO_PREPASS");
             voxelPrepassEnabled = !(noPre && noPre[0] && noPre[0] != '0');
+            const char *noHor = std::getenv("VERA_VOXEL_NO_HORIZON");
+            voxelHorizonEnabled = !(noHor && noHor[0] && noHor[0] != '0');
         }
         voxelSurface.init(ctx, input, VK_FORMAT_R32G32B32A32_UINT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -2275,6 +2279,8 @@ struct World::Impl {
             {44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, allStages},
             {45, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
             {46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            {47, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {48, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
         };
         if (wantCoherent) {
             bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
@@ -2328,6 +2334,8 @@ struct World::Impl {
             VkDescriptorBufferInfo bi41{voxelWorld->brickBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo bi42{voxelWorld->matDataBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo bi43{voxelWorld->paletteBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi47{voxelWorld->horizonBaseBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bi48{voxelWorld->horizonMipBuf.buffer, 0, VK_WHOLE_SIZE};
 
             VkDescriptorImageInfo ii5{nearest, sunMap.view, sample};
             VkDescriptorImageInfo ii7{linear, opaqueColor.view, sample};
@@ -2381,6 +2389,8 @@ struct World::Impl {
                 wi(44, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii44),
                 wi(45, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii45),
                 wi(46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii46),
+                wb(47, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi47),
+                wb(48, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi48),
             };
             if (wantCoherent)
                 writes.push_back(wi(28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii28));
@@ -2449,9 +2459,10 @@ struct World::Impl {
         const bool cut = !frame || f.camera_cut || glm::distance(pos, lastPos) > 25.f;
 
         constexpr float fovDeg = 68.f;
-        constexpr float farPlane = 1200.f;
+        constexpr float voxelFarPlane = 1200.f;
+        const float projectionFar = voxelHorizonEnabled ? 35000.f : voxelFarPlane;
         auto projection =
-            glm::perspectiveRH_ZO(glm::radians(fovDeg), float(config.width) / config.height, 0.06f, farPlane);
+            glm::perspectiveRH_ZO(glm::radians(fovDeg), float(config.width) / config.height, 0.06f, projectionFar);
         projection[1][1] *= -1;
         const mat4 vp =
             projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999f ? vec3(0, 0, 1) : vec3(0, 1, 0));
@@ -2489,7 +2500,7 @@ struct World::Impl {
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
-        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, farPlane, voxelPrepassEnabled);
+        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled);
 
         if (coherent) {
             VkDescriptorImageInfo ii17{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};

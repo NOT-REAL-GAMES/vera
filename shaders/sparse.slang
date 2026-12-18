@@ -121,7 +121,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint2 step = uint2(scene.indirect.yz);
     uint2 pixel = min(cell*step+scene.sparseOffsets.xy, camera.controls.zw-1);
     uint primitive = visibilityBuffer.Load(int3(pixel,0));
+#if VERA_VOXELS
+    if (primitive == 0xffffffffu || primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+#else
     if (primitive == 0xffffffffu) {
+#endif
         field[start+cell] = 0;
 #if VERA_POINT_LIGHTS
         field[lampRecord(start+cell)] = 0;
@@ -337,6 +341,12 @@ void csFull(uint3 id : SV_DispatchThreadID) {
 #endif
         return;
     }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+        targetColor[pixel] = kruSource(shadeVoxelHorizonRadiance(int2(pixel)), 0, 0);
+        return;
+    }
+#endif
     float3 n,t,b;
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));

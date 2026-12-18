@@ -21,7 +21,13 @@ static constexpr uint32_t VOXEL_MACRO_Z = VOXEL_GRID_Z / 4; // 16
 static constexpr uint32_t VOXEL_MACRO_WORDS = (VOXEL_MACRO_X * VOXEL_MACRO_Y * VOXEL_MACRO_Z) / 32; // 64
 static constexpr float VOXEL_BASE_SIZE = 0.125f; // 12.5 cm (8x8x8 = 512 voxels/m^3)
 static constexpr uint32_t VOXEL_VISIBILITY_ID = 0x40000000u;
+static constexpr uint32_t VOXEL_HORIZON_VISIBILITY_ID = 0x40000001u;
 static constexpr uint32_t VOXEL_SOLID_BIT = 0x80000000u;
+static constexpr uint32_t VOXEL_HORIZON_RINGS = 6;
+static constexpr uint32_t VOXEL_HORIZON_SIZE = 256;
+static constexpr uint32_t VOXEL_HORIZON_TEXELS = VOXEL_HORIZON_SIZE * VOXEL_HORIZON_SIZE;
+static constexpr uint32_t VOXEL_HORIZON_MIPS = 6; // mips 1..6: 128, 64, 32, 16, 8, 4
+static constexpr uint32_t VOXEL_HORIZON_MIP_CELLS = 16384 + 4096 + 1024 + 256 + 64 + 16; // 21840
 
 struct VoxelBrick {
     uint32_t occ[16]{};   // 512-bit 8x8x8 occupancy: bit = (y<<6)|(z<<3)|x
@@ -41,6 +47,17 @@ struct VoxelLevelInfo {
 };
 static_assert(sizeof(VoxelLevelInfo) == 32);
 
+struct VoxelHorizonRing {
+    int32_t originCell[2]{};
+    float cellSize = 8.0f;
+    float invCellSize = 0.125f;
+    float halfExtent = 1016.0f;
+    uint32_t baseOffset = 0;
+    uint32_t mipOffset = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(VoxelHorizonRing) == 32);
+
 struct VoxelUniforms {
     VoxelLevelInfo levels[VOXEL_LEVELS]{};
     float pixelAngle = 0.001f;
@@ -48,8 +65,13 @@ struct VoxelUniforms {
     float farPlane = 1200.0f;
     uint32_t numLevels = VOXEL_LEVELS;
     uint32_t macroOcc[VOXEL_LEVELS * VOXEL_MACRO_WORDS]{};
+    VoxelHorizonRing horizonRings[VOXEL_HORIZON_RINGS]{};
+    float horizonMaxDist = 32500.0f;
+    float horizonMaxHeight = 160.0f;
+    float horizonWaterLevel = -2.25f;
+    uint32_t horizonEnabled = 1u;
 };
-static_assert(sizeof(VoxelUniforms) == 1456);
+static_assert(sizeof(VoxelUniforms) == 1664);
 
 struct VoxelMaterial {
     float baseRough[4]{}; // rgb = linear base color, a = roughness
@@ -75,7 +97,9 @@ struct VoxelStats {
     uint32_t palette8Bricks = 0;
     uint32_t levelBricks[VOXEL_LEVELS]{};
     uint64_t vramBytes = 0;
+    uint64_t horizonVramBytes = 0;
     double generateMs = 0.0;
+    double horizonGenMs = 0.0;
 };
 
 struct VoxelWorldData {
@@ -85,6 +109,8 @@ struct VoxelWorldData {
     std::vector<uint32_t> matData;        // 2-bit / 8-bit brick material payloads
     std::vector<VoxelMaterial> palette;   // compact secondary shading palette
     std::vector<assets::Material> openpbr; // full OpenPBR materials for binding 0
+    std::vector<uint32_t> horizonBase;    // VOXEL_HORIZON_RINGS * 256 * 256 packed height+mat
+    std::vector<float> horizonMips;       // VOXEL_HORIZON_RINGS * 21840 max-height mips 1..6
     vec3 defaultEye{0.0f, 14.0f, 26.0f};
     vec3 defaultTarget{0.0f, 6.0f, -8.0f};
     VoxelStats stats{};
@@ -118,6 +144,9 @@ VoxelHitCPU voxelTraceCPU(const VoxelWorldData &world, vec3 origin, vec3 dir,
 
 vec3 voxelFaceNormalCPU(uint32_t face) noexcept;
 
+// Sample the CPU distant horizon heightfield at world (x, z) using the finest covering ring.
+bool sampleVoxelHorizonCPU(const VoxelWorldData &world, float x, float z, float &outHeight, uint16_t &outMat) noexcept;
+
 // GPU-resident voxel world buffers.
 struct VoxelWorldGPU {
     VoxelWorldData cpu;
@@ -126,11 +155,14 @@ struct VoxelWorldGPU {
     Buffer matDataBuf;
     Buffer paletteBuf;
     Buffer openpbrBuf;
+    Buffer horizonBaseBuf;
+    Buffer horizonMipBuf;
     Buffer uniformBuf[VERA_IN_FLIGHT];
     uint64_t vramBytes = 0;
 
     void init(Context &ctx, VoxelWorldData &&data);
-    void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane, bool prepassEnabled = false);
+    void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
+                        bool prepassEnabled = false, bool horizonEnabled = true);
 };
 
 } // namespace vera
