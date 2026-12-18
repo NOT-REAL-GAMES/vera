@@ -182,6 +182,8 @@ struct VoxelWorldGPU {
     Buffer horizonBaseBuf;
     Buffer horizonMipBuf;
     Buffer uniformBuf[VERA_IN_FLIGHT];
+    Buffer paletteStagingBuf[VERA_IN_FLIGHT];
+    bool paletteDirty = false;
     uint64_t vramBytes = 0;
     std::unique_ptr<VoxelStreamState> stream;
 
@@ -200,6 +202,10 @@ struct VoxelWorldGPU {
                         uint32_t lodFadeFlags = 1u);
     bool setGenerator(const VeraVoxelGenerator *gen);
     void requestRebuild();
+    void setPalette(const VeraVoxelMaterial *materials, uint32_t count);
+    uint32_t getPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) const noexcept;
+    static uint32_t getDefaultPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) noexcept;
+    bool uploadPaletteIfDirty(VkCommandBuffer cmd, uint32_t slot);
     VoxelStreamStats streamStats() const;
 };
 

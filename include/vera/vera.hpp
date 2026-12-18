@@ -101,6 +101,16 @@ class Renderer {
         if (!vera_rebuild_voxel_world(get()))
             throw std::runtime_error(vera_error());
     }
+    void setVoxelPalette(std::span<const VeraVoxelMaterial> materials) {
+        if (!vera_set_voxel_palette(get(), materials.empty() ? nullptr : materials.data(),
+                                    uint32_t(materials.size())))
+            throw std::runtime_error(vera_error());
+    }
+    std::array<VeraVoxelMaterial, VERA_VOXEL_PALETTE_SIZE> voxelPalette() const noexcept {
+        std::array<VeraVoxelMaterial, VERA_VOXEL_PALETTE_SIZE> out{};
+        vera_get_voxel_palette(get(), out.data(), uint32_t(out.size()));
+        return out;
+    }
     VeraTicket render(const VeraFrame &frame) {
         VeraTicket t{};
         if (!vera_render(get(), &frame, &t))

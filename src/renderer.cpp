@@ -574,6 +574,31 @@ int vera_rebuild_voxel_world(Vera *v) try {
 #endif
 }
 CATCH(0)
+int vera_set_voxel_palette(Vera *v, const VeraVoxelMaterial *materials, uint32_t count) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->setVoxelPalette(materials, count);
+    return 1;
+#else
+    (void)v;
+    (void)materials;
+    (void)count;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
+uint32_t vera_get_voxel_palette(Vera *v, VeraVoxelMaterial *out_materials, uint32_t max_count) {
+#ifdef VERA_HAS_WORLD
+    if (v && v->world)
+        return v->world->getVoxelPalette(out_materials, max_count);
+    return World::defaultVoxelPalette(out_materials, max_count);
+#else
+    (void)v;
+    (void)out_materials;
+    (void)max_count;
+    return 0;
+#endif
+}
 int vera_stream_control(Vera *v, uint32_t paused, uint32_t evict) try {
 #ifdef VERA_HAS_WORLD
     require(v && (v->world || v->stageScene), "scene required");

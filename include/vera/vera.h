@@ -265,6 +265,20 @@ VERA_API int vera_set_voxel_generator(Vera *, const VeraVoxelGenerator *gen);
 // Request an immediate full rebuild of the voxel clipmap and 32.5 km horizon around the
 // current camera on the next rendered frame.
 VERA_API int vera_rebuild_voxel_world(Vera *);
+
+#define VERA_VOXEL_PALETTE_SIZE 24u
+
+typedef struct VeraVoxelMaterial {
+    float base_color[3]; /* linear RGB albedo */
+    float roughness;     /* [0, 1] specular roughness */
+    float emissive[3];   /* linear RGB emission (already luminance-scaled) */
+    float metallic;      /* [0, 1] metalness */
+    uint32_t flags;      /* reserved for future material flags */
+} VeraVoxelMaterial;
+/* Pass NULL or count == 0 to reset to Vera's built-in 24-material palette. */
+VERA_API int vera_set_voxel_palette(Vera *v, const VeraVoxelMaterial *materials, uint32_t count);
+/* Returns palette count (24). If v is NULL, copies Vera's built-in default palette. */
+VERA_API uint32_t vera_get_voxel_palette(Vera *v, VeraVoxelMaterial *out_materials, uint32_t max_count);
 #ifdef __cplusplus
 }
 #endif

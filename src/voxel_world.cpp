@@ -1922,8 +1922,13 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
                        cpu.horizonBase.data(), cpu.horizonBase.size() * sizeof(uint32_t));
     uploadDeviceBuffer(ctx, horizonMipBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        cpu.horizonMips.data(), cpu.horizonMips.size() * sizeof(float));
-    for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i)
+    const VkDeviceSize palStageBytes =
+        VkDeviceSize(cpu.palette.size() * sizeof(VoxelMaterial) + cpu.openpbr.size() * sizeof(assets::Material));
+    for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i) {
         uniformBuf[i].init(ctx, sizeof(VoxelUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, &cpu.uniforms);
+        paletteStagingBuf[i].init(ctx, palStageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    }
+    paletteDirty = false;
 
     vramBytes = directoryBuf.size + brickBuf.size + matDataBuf.size + paletteBuf.size + openpbrBuf.size +
                 horizonBaseBuf.size + horizonMipBuf.size + sizeof(VoxelUniforms) * VERA_IN_FLIGHT;
@@ -2317,6 +2322,138 @@ void VoxelWorldGPU::requestRebuild() {
         return;
     stream->cancelAndDrainWorkers();
     stream->forceRebuild = true;
+}
+
+uint32_t VoxelWorldGPU::getDefaultPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) noexcept {
+    std::vector<assets::Material> tmpOpenPbr;
+    std::vector<VoxelMaterial> tmpPalette;
+    buildVoxelPalette(tmpOpenPbr, tmpPalette);
+    const uint32_t n = uint32_t(tmpPalette.size());
+    if (outMaterials && maxCount > 0) {
+        const uint32_t copyN = std::min(n, maxCount);
+        for (uint32_t i = 0; i < copyN; ++i) {
+            VeraVoxelMaterial m{};
+            m.base_color[0] = tmpPalette[i].baseRough[0];
+            m.base_color[1] = tmpPalette[i].baseRough[1];
+            m.base_color[2] = tmpPalette[i].baseRough[2];
+            m.roughness = tmpPalette[i].baseRough[3];
+            m.emissive[0] = tmpPalette[i].emitMetal[0];
+            m.emissive[1] = tmpPalette[i].emitMetal[1];
+            m.emissive[2] = tmpPalette[i].emitMetal[2];
+            m.metallic = tmpPalette[i].emitMetal[3];
+            m.flags = 0u;
+            outMaterials[i] = m;
+        }
+    }
+    return n;
+}
+
+void VoxelWorldGPU::setPalette(const VeraVoxelMaterial *materials, uint32_t count) {
+    buildVoxelPalette(cpu.openpbr, cpu.palette);
+    if (materials && count > 0) {
+        const uint32_t n = std::min<uint32_t>(count, uint32_t(cpu.palette.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            const VeraVoxelMaterial &src = materials[i];
+            auto cleanPos = [](float v) { return (std::isfinite(v) && v > 0.0f) ? v : 0.0f; };
+            auto clean01 = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; };
+            const float r = cleanPos(src.base_color[0]);
+            const float g = cleanPos(src.base_color[1]);
+            const float b = cleanPos(src.base_color[2]);
+            const float rough = std::clamp(std::isfinite(src.roughness) ? src.roughness : 0.8f, 0.02f, 1.0f);
+            const float metal = clean01(src.metallic);
+            const float er = cleanPos(src.emissive[0]);
+            const float eg = cleanPos(src.emissive[1]);
+            const float eb = cleanPos(src.emissive[2]);
+
+            VoxelMaterial &vm = cpu.palette[i];
+            vm.baseRough[0] = r;
+            vm.baseRough[1] = g;
+            vm.baseRough[2] = b;
+            vm.baseRough[3] = rough;
+            vm.emitMetal[0] = er;
+            vm.emitMetal[1] = eg;
+            vm.emitMetal[2] = eb;
+            vm.emitMetal[3] = metal;
+
+            assets::Material m{};
+            m.values[assets::Material::base_weight] = 1.0f;
+            m.values[assets::Material::base_color + 0] = r;
+            m.values[assets::Material::base_color + 1] = g;
+            m.values[assets::Material::base_color + 2] = b;
+            m.values[assets::Material::base_metalness] = metal;
+            m.values[assets::Material::specular_weight] = 1.0f;
+            m.values[assets::Material::specular_roughness] = rough;
+            const float lum = std::max({er, eg, eb});
+            if (lum > 1e-6f) {
+                m.values[assets::Material::emission_luminance] = lum;
+                m.values[assets::Material::emission_color + 0] = er / lum;
+                m.values[assets::Material::emission_color + 1] = eg / lum;
+                m.values[assets::Material::emission_color + 2] = eb / lum;
+            }
+            cpu.openpbr[i] = m;
+        }
+    }
+    paletteDirty = true;
+}
+
+uint32_t VoxelWorldGPU::getPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) const noexcept {
+    const uint32_t n = uint32_t(cpu.palette.size());
+    if (outMaterials && maxCount > 0) {
+        const uint32_t copyN = std::min(n, maxCount);
+        for (uint32_t i = 0; i < copyN; ++i) {
+            VeraVoxelMaterial m{};
+            m.base_color[0] = cpu.palette[i].baseRough[0];
+            m.base_color[1] = cpu.palette[i].baseRough[1];
+            m.base_color[2] = cpu.palette[i].baseRough[2];
+            m.roughness = cpu.palette[i].baseRough[3];
+            m.emissive[0] = cpu.palette[i].emitMetal[0];
+            m.emissive[1] = cpu.palette[i].emitMetal[1];
+            m.emissive[2] = cpu.palette[i].emitMetal[2];
+            m.metallic = cpu.palette[i].emitMetal[3];
+            m.flags = 0u;
+            outMaterials[i] = m;
+        }
+    }
+    return n;
+}
+
+bool VoxelWorldGPU::uploadPaletteIfDirty(VkCommandBuffer cmd, uint32_t slot) {
+    if (!paletteDirty)
+        return false;
+    paletteDirty = false;
+
+    const VkDeviceSize palBytes = cpu.palette.size() * sizeof(VoxelMaterial);
+    const VkDeviceSize pbrBytes = cpu.openpbr.size() * sizeof(assets::Material);
+    auto *dst = static_cast<uint8_t *>(paletteStagingBuf[slot].mapped);
+    std::memcpy(dst, cpu.palette.data(), palBytes);
+    std::memcpy(dst + palBytes, cpu.openpbr.data(), pbrBytes);
+
+    VkMemoryBarrier2 pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    pre.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    pre.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    pre.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    pre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo depPre{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    depPre.memoryBarrierCount = 1;
+    depPre.pMemoryBarriers = &pre;
+    vkCmdPipelineBarrier2(cmd, &depPre);
+
+    VkBufferCopy palCopy{0, 0, palBytes};
+    vkCmdCopyBuffer(cmd, paletteStagingBuf[slot].buffer, paletteBuf.buffer, 1, &palCopy);
+    VkBufferCopy pbrCopy{palBytes, 0, pbrBytes};
+    vkCmdCopyBuffer(cmd, paletteStagingBuf[slot].buffer, openpbrBuf.buffer, 1, &pbrCopy);
+
+    VkMemoryBarrier2 post{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    post.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    post.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    post.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    post.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    VkDependencyInfo depPost{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    depPost.memoryBarrierCount = 1;
+    depPost.pMemoryBarriers = &post;
+    vkCmdPipelineBarrier2(cmd, &depPost);
+
+    return true;
 }
 
 VoxelStreamStats VoxelWorldGPU::streamStats() const {

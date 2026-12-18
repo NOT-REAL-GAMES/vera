@@ -16,6 +16,9 @@ class World {
     void setPointLights(std::span<const VeraPointLight> lights);
     void setVoxelGenerator(const VeraVoxelGenerator *gen);
     void rebuildVoxelWorld();
+    void setVoxelPalette(const VeraVoxelMaterial *materials, uint32_t count);
+    uint32_t getVoxelPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) const noexcept;
+    static uint32_t defaultVoxelPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) noexcept;
     uint32_t actorCount() const noexcept;
     VeraActorInfo actorInfo(uint32_t actor) const;
     void playActor(uint32_t actor, uint32_t clip, float startSeconds, uint32_t loop);

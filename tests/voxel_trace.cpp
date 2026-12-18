@@ -959,6 +959,94 @@ void runCustomGeneratorCheck() {
         throw std::runtime_error("Resetting generator to NULL did not restore default procedural world");
 }
 
+void runCustomPaletteCheck() {
+    VeraConfig cfg = vera_default_config();
+    cfg.width = 256;
+    cfg.height = 144;
+    cfg.scene = "voxels:777";
+    cfg.flags = VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT;
+    Vera *v = vera_create(&cfg);
+    if (!v)
+        throw std::runtime_error(std::string("vera_create custom-palette failed: ") + vera_error());
+
+    auto capture = [&](std::vector<uint32_t> &pix, std::vector<float> &dep) {
+        VeraFrame f = vera_default_frame();
+        f.work = VERA_WORLD;
+        f.effects = 0;
+        f.capture = 1;
+        f.camera_cut = 1;
+        f.manual_camera = 1;
+        f.eye[0] = 0.0f;
+        f.eye[1] = 28.0f;
+        f.eye[2] = 0.0f;
+        f.target[0] = 40.0f;
+        f.target[1] = 10.0f;
+        f.target[2] = 40.0f;
+        VeraTicket t{};
+        if (!vera_render(v, &f, &t))
+            throw std::runtime_error(std::string("vera_render custom-palette failed: ") + vera_error());
+        VeraMetrics m{};
+        if (!vera_wait(v, t.value, &m))
+            throw std::runtime_error(std::string("vera_wait custom-palette failed: ") + vera_error());
+        size_t n = size_t(cfg.width) * cfg.height;
+        pix.resize(n);
+        dep.resize(n);
+        if (!vera_read(v, t.value, pix.data(), dep.data(), n))
+            throw std::runtime_error(std::string("vera_read custom-palette failed: ") + vera_error());
+    };
+
+    VeraVoxelMaterial defPal[VERA_VOXEL_PALETTE_SIZE]{};
+    const uint32_t palCount = vera_get_voxel_palette(v, defPal, VERA_VOXEL_PALETTE_SIZE);
+    if (palCount != VERA_VOXEL_PALETTE_SIZE)
+        throw std::runtime_error("vera_get_voxel_palette returned unexpected count");
+
+    std::vector<uint32_t> pixDefault, pixCustom, pixReset;
+    std::vector<float> depDefault, depCustom, depReset;
+    capture(pixDefault, depDefault);
+
+    // Tint all materials strongly magenta/purple without rebuilding any voxel bricks.
+    VeraVoxelMaterial customPal[VERA_VOXEL_PALETTE_SIZE]{};
+    for (uint32_t i = 0; i < VERA_VOXEL_PALETTE_SIZE; ++i) {
+        customPal[i] = defPal[i];
+        customPal[i].base_color[0] = 0.85f;
+        customPal[i].base_color[1] = 0.08f;
+        customPal[i].base_color[2] = 0.72f;
+    }
+    if (!vera_set_voxel_palette(v, customPal, VERA_VOXEL_PALETTE_SIZE))
+        throw std::runtime_error(std::string("vera_set_voxel_palette(custom) failed: ") + vera_error());
+    capture(pixCustom, depCustom);
+
+    // Reset back to built-in default palette (NULL / 0).
+    if (!vera_set_voxel_palette(v, nullptr, 0))
+        throw std::runtime_error(std::string("vera_set_voxel_palette(NULL) failed: ") + vera_error());
+    capture(pixReset, depReset);
+
+    uint32_t valErr = vera_validation_errors(v);
+    vera_destroy(v);
+
+    auto countDiff = [](const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
+        uint32_t d = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) ++d;
+        return d;
+    };
+    uint32_t nanD = 0;
+    for (float d : depCustom) if (!std::isfinite(d)) ++nanD;
+    for (float d : depReset) if (!std::isfinite(d)) ++nanD;
+    const uint32_t diffDefCustom = countDiff(pixDefault, pixCustom);
+    const uint32_t diffDefReset = countDiff(pixDefault, pixReset);
+    std::printf("voxel-custom-palette: count=%u diff(def,custom)=%u diff(def,reset)=%u nanDepth=%u valErr=%u\n",
+                palCount, diffDefCustom, diffDefReset, nanD, valErr);
+    if (valErr != 0)
+        throw std::runtime_error("Vulkan validation errors in custom palette check");
+    if (nanD != 0)
+        throw std::runtime_error("NaN depth in custom palette check");
+    if (diffDefCustom < 5000)
+        throw std::runtime_error("Custom palette did not visibly change rendered frame");
+    if (diffDefReset != 0)
+        throw std::runtime_error("Resetting palette to default did not match original pixels exactly");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -972,6 +1060,7 @@ int main(int argc, char **argv) {
         runRecenterCheck();
         runLodFadeCheck();
         runCustomGeneratorCheck();
+        runCustomPaletteCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());

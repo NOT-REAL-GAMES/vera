@@ -2515,6 +2515,7 @@ struct World::Impl {
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
         voxelWorld->updateStreaming(ctx, cmd, slot, pos, cut);
+        voxelWorld->uploadPaletteIfDirty(cmd, slot);
         const uint32_t lodFadeFlags = voxelLodFadeEnabled ? (1u | (config.temporal ? 2u : 0u)) : 0u;
         voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled, lodFadeFlags);
 
@@ -3020,6 +3021,19 @@ void World::rebuildVoxelWorld() {
     require(impl->voxelWorld != nullptr, "voxel scene required");
     impl->voxelWorld->requestRebuild();
     impl->voxelGeneratorDirty = true;
+}
+void World::setVoxelPalette(const VeraVoxelMaterial *materials, uint32_t count) {
+    require(impl->voxelWorld != nullptr, "voxel scene required");
+    impl->voxelWorld->setPalette(materials, count);
+    impl->voxelGeneratorDirty = true;
+}
+uint32_t World::getVoxelPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) const noexcept {
+    if (!impl->voxelWorld)
+        return VoxelWorldGPU::getDefaultPalette(outMaterials, maxCount);
+    return impl->voxelWorld->getPalette(outMaterials, maxCount);
+}
+uint32_t World::defaultVoxelPalette(VeraVoxelMaterial *outMaterials, uint32_t maxCount) noexcept {
+    return VoxelWorldGPU::getDefaultPalette(outMaterials, maxCount);
 }
 uint32_t World::actorCount() const noexcept { return impl->hasActors() ? uint32_t(impl->actorSet->list.size()) : 0; }
 VeraActorInfo World::actorInfo(uint32_t actor) const {
