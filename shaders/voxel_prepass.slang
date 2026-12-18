@@ -24,7 +24,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     int3 stepPos = max(step, int3(0));
 
     VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
-    float3 outerMin = float3(outer.originBrick) * outer.brickSize;
+    float3 outerMin = outer.originRel;
     float3 outerMax = outerMin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * outer.brickSize;
     float tOuter0, tOuter1;
     uint outerFace;
@@ -47,7 +47,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     for (int lodIter = 0; lodIter < 8 && lod < voxelUniforms.numLevels && t < tEnd; ++lodIter) {
         bool promoted = false;
         VoxelLevelInfo lv = voxelUniforms.levels[lod];
-        float3 lvMin = float3(lv.originBrick) * lv.brickSize;
+        float3 lvMin = lv.originRel;
         float3 tDelta = voxelDeltaT(lv.brickSize, dir, invDir);
         const bool hasNextLod = (lod + 1u < voxelUniforms.numLevels);
         float lodPromoteT = (coneSpread > 0.0 && hasNextLod)

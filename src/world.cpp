@@ -827,7 +827,9 @@ struct World::Impl {
         old.reset();
     }
     mat4 previous{1}, shadowVP{1};
+    glm::dmat4 previous64{1.0};
     vec3 lastPos{}, lightCenter{};
+    glm::dvec3 lastPos64{0.0};
     uint32_t frame = 0, lastMask = 0, lastOverload = 0;
     uint64_t revision = 0;
     float lastTime = 0;
@@ -2452,39 +2454,52 @@ struct World::Impl {
                 voxelPrepass.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, sample);
             voxelDummyReady = true;
         }
-        vec3 pos, target;
+        glm::dvec3 pos64, target64;
         if (f.manual_camera) {
-            pos = glm::make_vec3(f.eye);
-            target = glm::make_vec3(f.target);
+            if (f.has_camera64) {
+                pos64 = glm::dvec3(f.eye64[0], f.eye64[1], f.eye64[2]);
+                target64 = glm::dvec3(f.target64[0], f.target64[1], f.target64[2]);
+            } else {
+                pos64 = glm::dvec3(f.eye[0], f.eye[1], f.eye[2]);
+                target64 = glm::dvec3(f.target[0], f.target[1], f.target[2]);
+            }
         } else {
             // Scenic flyover orbit around the central valley & arch
-            const vec3 baseEye = voxelWorld->cpu.defaultEye;
-            const vec3 baseTarget = voxelWorld->cpu.defaultTarget;
-            const float angle = f.seconds * 0.14f;
-            const float ca = std::cos(angle), sa = std::sin(angle);
-            vec3 rel = baseEye - baseTarget;
-            pos = baseTarget + vec3(rel.x * ca - rel.z * sa, rel.y + std::sin(f.seconds * 0.25f) * 2.5f,
-                                    rel.x * sa + rel.z * ca);
-            target = baseTarget;
+            const glm::dvec3 baseEye(voxelWorld->cpu.defaultEye);
+            const glm::dvec3 baseTarget(voxelWorld->cpu.defaultTarget);
+            const double angle = double(f.seconds) * 0.14;
+            const double ca = std::cos(angle), sa = std::sin(angle);
+            const glm::dvec3 rel = baseEye - baseTarget;
+            pos64 = baseTarget + glm::dvec3(rel.x * ca - rel.z * sa,
+                                            rel.y + std::sin(double(f.seconds) * 0.25) * 2.5,
+                                            rel.x * sa + rel.z * ca);
+            target64 = baseTarget;
         }
-        const vec3 dir = glm::normalize(target - pos);
-        require(std::isfinite(dir.x + dir.y + dir.z), "invalid camera");
-        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || glm::distance(pos, lastPos) > 25.f;
+        const glm::dvec3 dir64 = glm::normalize(target64 - pos64);
+        require(std::isfinite(dir64.x + dir64.y + dir64.z), "invalid camera");
+        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || glm::distance(pos64, lastPos64) > 25.0;
         voxelGeneratorDirty = false;
 
+        // Camera-relative floating-origin projection: camera sits at (0,0,0) in render space,
+        // eliminating float32 translation precision loss at arbitrarily large world coordinates.
         constexpr float fovDeg = 68.f;
         constexpr float voxelFarPlane = 1200.f;
         const float projectionFar = voxelHorizonEnabled ? 35000.f : voxelFarPlane;
-        auto projection =
-            glm::perspectiveRH_ZO(glm::radians(fovDeg), float(config.width) / config.height, 0.06f, projectionFar);
-        projection[1][1] *= -1;
-        const mat4 vp =
-            projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999f ? vec3(0, 0, 1) : vec3(0, 1, 0));
+        auto proj64 = glm::perspectiveRH_ZO(glm::radians(double(fovDeg)),
+                                            double(config.width) / double(config.height), 0.06, double(projectionFar));
+        proj64[1][1] *= -1.0;
+        const glm::dvec3 up64 = std::abs(dir64.y) > 0.999 ? glm::dvec3(0.0, 0.0, 1.0) : glm::dvec3(0.0, 1.0, 0.0);
+        const glm::dmat4 vp64 = proj64 * glm::lookAtRH(glm::dvec3(0.0), dir64, up64);
+        const mat4 vp = mat4(vp64);
+        const glm::dvec3 deltaPos64 = cut ? glm::dvec3(0.0) : (pos64 - lastPos64);
+        const mat4 prevVPInCur =
+            cut ? vp : mat4(previous64 * glm::translate(glm::dmat4(1.0), deltaPos64));
         const auto priorGrid = sampling.active();
         if (sparseResolve.h)
             sampling.update(f.budget_ms, gpu, traceMs, cut);
-        Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
-                   vec4(pos, f.seconds),
+        const bool jittered = filter && config.jitter;
+        Camera cam{jittered ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
+                   vec4(0.f, 0.f, 0.f, f.seconds),
                    {packControls(f.effects), frame, input.width, input.height},
                    quality(f, gpu),
                    vec4(1.8f, -1.f, 1.65f, 1.f)};
@@ -2492,11 +2507,16 @@ struct World::Impl {
 
         const bool allRays = f.effects == 15 && cam.rates == vec4(1);
         const bool coherent = coherentPass.h && (allRays || sparseResolve.h);
-        Uniform u{mat4(1), vec4(pos, 32.f), glm::inverse(cam.vp),
+        Uniform u{mat4(1), vec4(0.f, 0.f, 0.f, 32.f), mat4(glm::inverse(glm::dmat4(cam.vp))),
                   vec4(0.f, 1.f, 1.f,
                        coherent && denoisePass.h ? 2.f
                        : filter                  ? 1.f
                                                  : 0.f)};
+        const glm::vec2 jitterSize{float(input.width), float(input.height)};
+        const glm::vec2 curJitter = jittered ? Reconstruct::jitter(frame) / jitterSize : glm::vec2(0);
+        const glm::vec2 prevJitter =
+            jittered && frame ? Reconstruct::jitter(frame - 1) / jitterSize : glm::vec2(0);
+        u.motionJitter = {curJitter.x, curJitter.y, prevJitter.x, prevJitter.y};
         if (sparseResolve.h) {
             const auto grid = sampling.active();
             const auto phase = grid.offset(frame);
@@ -2510,14 +2530,15 @@ struct World::Impl {
             u.sparseOffsets = {phase.x, phase.y, priorPhase.x, priorPhase.y};
             if (u.reuse.x)
                 u.previousJitteredVP =
-                    config.jitter ? Reconstruct::jitteredProjection(previous, input, frame - 1) : previous;
+                    config.jitter ? Reconstruct::jitteredProjection(prevVPInCur, input, frame - 1) : prevVPInCur;
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
-        voxelWorld->updateStreaming(ctx, cmd, slot, pos, cut);
+        voxelWorld->updateStreaming(ctx, cmd, slot, pos64, cut);
         voxelWorld->uploadPaletteIfDirty(cmd, slot);
         const uint32_t lodFadeFlags = voxelLodFadeEnabled ? (1u | (config.temporal ? 2u : 0u)) : 0u;
-        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, voxelPrepassEnabled, voxelHorizonEnabled, lodFadeFlags);
+        voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, pos64, voxelPrepassEnabled,
+                                   voxelHorizonEnabled, lodFadeFlags);
 
         if (coherent) {
             VkDescriptorImageInfo ii17{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2621,7 +2642,7 @@ struct World::Impl {
             color.barrier(cmd, colorLayout, sample);
             depth.barrier(cmd, depthAttachment, sample);
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            filter->record(cmd, slot, color.view, depth.view, output.view, previous, vp, frame,
+            filter->record(cmd, slot, color.view, depth.view, output.view, prevVPInCur, vp, frame,
                            config.temporal - 1, cut || lastMask != f.effects, config.jitter, motion,
                            coherent && (denoisePass.h || sparseResolve.h));
         }
@@ -2634,7 +2655,9 @@ struct World::Impl {
                              uint64_t(voxelPrepass.extent.width) * voxelPrepass.extent.height * 4 + guideBytes;
         metrics.ray_bytes = 0;
         lastTime = f.seconds;
-        lastPos = pos;
+        lastPos64 = pos64;
+        lastPos = vec3(pos64);
+        previous64 = vp64;
         previous = vp;
         lastMask = f.effects;
         frame++;

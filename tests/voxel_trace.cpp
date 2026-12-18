@@ -588,7 +588,7 @@ void runRecenterCheck() {
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK(vkBeginCommandBuffer(cmd, &bi));
         bool copied = gpu.updateStreaming(ctx, cmd, slot, eye, cut);
-        gpu.updateUniforms(slot, 0.0015f, 1.0f, 1200.0f, true, true);
+        gpu.updateUniforms(slot, 0.0015f, 1.0f, 1200.0f, glm::dvec3(eye), true, true);
         VK(vkEndCommandBuffer(cmd));
         if (copied) {
             VK(vkResetFences(ctx.device, 1, &fence.h));
@@ -1047,6 +1047,133 @@ void runCustomPaletteCheck() {
         throw std::runtime_error("Resetting palette to default did not match original pixels exactly");
 }
 
+void runFloatingOriginCheck() {
+    VeraConfig cfg = vera_default_config();
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.scene = "voxels:1337";
+    cfg.flags = VERA_PREPASS | VERA_DEFERRED | VERA_DAYLIGHT | VERA_RESIDENT | VERA_ENABLE_RT;
+    cfg.temporal = 3;
+    cfg.jitter = 1;
+    Vera *v = vera_create(&cfg);
+    if (!v)
+        throw std::runtime_error(std::string("vera_create floating-origin failed: ") + vera_error());
+
+    const size_t count = size_t(cfg.width) * cfg.height;
+    std::vector<uint32_t> pixels(count), prevPixels(count);
+    std::vector<float> depth(count);
+
+    auto renderAt = [&](const double eye[3], const double target[3], bool cut, float secs) {
+        VeraFrame f = vera_default_frame();
+        f.work = VERA_WORLD;
+        f.effects = 15;
+        f.capture = 1;
+        f.camera_cut = cut ? 1u : 0u;
+        f.manual_camera = 1;
+        f.has_camera64 = 1;
+        f.seconds = secs;
+        for (int i = 0; i < 3; ++i) {
+            f.eye64[i] = eye[i];
+            f.target64[i] = target[i];
+            f.eye[i] = float(eye[i]);
+            f.target[i] = float(target[i]);
+        }
+        VeraTicket ticket{};
+        if (!vera_render(v, &f, &ticket)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("floating-origin vera_render failed: " + err);
+        }
+        VeraMetrics m{};
+        if (!vera_wait(v, ticket.value, &m)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("floating-origin vera_wait failed: " + err);
+        }
+        if (!vera_read(v, ticket.value, pixels.data(), depth.data(), count)) {
+            std::string err = vera_error();
+            vera_destroy(v);
+            throw std::runtime_error("floating-origin vera_read failed: " + err);
+        }
+        return m;
+    };
+
+    auto meanRgbDiff = [&](const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
+        double sum = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            int ar = int(a[i] & 0xffu), ag = int((a[i] >> 8) & 0xffu), ab = int((a[i] >> 16) & 0xffu);
+            int br = int(b[i] & 0xffu), bg = int((b[i] >> 8) & 0xffu), bb = int((b[i] >> 16) & 0xffu);
+            sum += (std::abs(ar - br) + std::abs(ag - bg) + std::abs(ab - bb)) / (3.0 * 255.0);
+        }
+        return sum / double(count);
+    };
+
+    // 1. Teleport to 50 km on X and Z (~70.7 km from world origin) and settle TAA for 16 stationary frames
+    double eye[3] = {50000.0, 52.0, 50000.0};
+    double target[3] = {50000.0, 12.0, 49860.0};
+    VeraMetrics lastM{};
+    for (int i = 0; i < 16; ++i) {
+        if (i == 15)
+            prevPixels = pixels;
+        lastM = renderAt(eye, target, i == 0, float(i) * (1.0f / 60.0f));
+    }
+
+    uint32_t hitPixels = 0, nanDepth = 0;
+    double lumaSum = 0.0;
+    uint32_t minG = 255, maxG = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(depth[i]))
+            ++nanDepth;
+        else if (depth[i] < 0.9999f)
+            ++hitPixels;
+        uint32_t p = pixels[i];
+        uint32_t r = p & 0xffu, g = (p >> 8) & 0xffu, b = (p >> 16) & 0xffu;
+        minG = std::min(minG, g);
+        maxG = std::max(maxG, g);
+        lumaSum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+    }
+    const double stationaryDiff = meanRgbDiff(prevPixels, pixels);
+    const double meanLuma = lumaSum / double(count);
+
+    // 2. Smooth sub-meter steps (+0.05 m along X) at 50 km from origin
+    double maxStepDiff = 0.0;
+    uint32_t stepNanDepth = 0;
+    uint32_t minStepHits = uint32_t(count);
+    for (int s = 1; s <= 4; ++s) {
+        prevPixels = pixels;
+        eye[0] += 0.05;
+        target[0] += 0.05;
+        lastM = renderAt(eye, target, false, float(15 + s) * (1.0f / 60.0f));
+        maxStepDiff = std::max(maxStepDiff, meanRgbDiff(prevPixels, pixels));
+        uint32_t sh = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!std::isfinite(depth[i]))
+                ++stepNanDepth;
+            else if (depth[i] < 0.9999f)
+                ++sh;
+        }
+        minStepHits = std::min(minStepHits, sh);
+    }
+
+    const uint32_t valErr = vera_validation_errors(v);
+    vera_destroy(v);
+
+    std::printf("voxel-trace floating-origin @50km: hits=%u/%zu nan=%u meanLuma=%.3f G=[%u,%u] "
+                "stationaryDiff=%.5f maxStepDiff=%.5f minStepHits=%u gpu=%.3fms\n",
+                hitPixels, count, nanDepth + stepNanDepth, meanLuma, minG, maxG,
+                stationaryDiff, maxStepDiff, minStepHits, lastM.gpu_ms);
+    if (valErr != 0)
+        throw std::runtime_error("Vulkan validation errors in floating-origin test");
+    if (nanDepth != 0 || stepNanDepth != 0)
+        throw std::runtime_error("NaN depth values at 50 km from origin");
+    if (hitPixels < count / 5 || minStepHits < count / 5 || meanLuma < 0.05 || (maxG - minG) < 25)
+        throw std::runtime_error("Degenerate or empty frame at 50 km from origin");
+    if (stationaryDiff > 0.01)
+        throw std::runtime_error("Stationary TAA jitter too high at 50 km: " + std::to_string(stationaryDiff));
+    if (maxStepDiff > 0.08)
+        throw std::runtime_error("Temporal reprojection unstable during sub-meter motion at 50 km: " + std::to_string(maxStepDiff));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1061,6 +1188,7 @@ int main(int argc, char **argv) {
         runLodFadeCheck();
         runCustomGeneratorCheck();
         runCustomPaletteCheck();
+        runFloatingOriginCheck();
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "voxel-trace FAILED: %s\n", e.what());
