@@ -73,6 +73,7 @@ struct Vera {
     Slot slots[VERA_IN_FLIGHT];
     Handle<VkSemaphore, vkDestroySemaphore> timeline;
     uint64_t serial{};
+    uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
     void init(const VeraConfig &config, const char *cache, const char *camera) {
         cfg = config;
         bool streamed = cfg.scene && stage::isStage(cfg.scene);
@@ -414,6 +415,32 @@ int vera_set_restir_di(Vera *v, uint32_t enabled) try {
 #endif
 }
 CATCH(0)
+int vera_set_rt_quality(Vera *v, const uint32_t quality[4]) try {
+    require(v && quality, "null argument");
+    for (int i = 0; i < 4; ++i)
+        require(quality[i] <= VERA_RT_HIGH, "RT quality tier must be 0..3");
+    for (int i = 0; i < 4; ++i)
+        v->rtQuality[i] = quality[i];
+#ifdef VERA_HAS_WORLD
+    if (v->world)
+        v->world->setRTQuality(quality);
+    else if (v->stageScene)
+        v->stageScene->setRTQuality(quality);
+#endif
+    return 1;
+}
+CATCH(0)
+void vera_rt_quality(const Vera *v, uint32_t quality[4]) {
+    if (!quality)
+        return;
+    if (!v) {
+        for (int i = 0; i < 4; ++i)
+            quality[i] = VERA_RT_MEDIUM;
+        return;
+    }
+    for (int i = 0; i < 4; ++i)
+        quality[i] = v->rtQuality[i];
+}
 uint32_t vera_actor_count(Vera *v) {
 #ifdef VERA_HAS_WORLD
     return v && v->world ? v->world->actorCount() : 0;
@@ -524,6 +551,54 @@ int vera_read(Vera *v, uint64_t value, uint32_t *pixels, float *depth, uint64_t 
     return 1;
 }
 CATCH(0)
+int vera_set_voxel_generator(Vera *v, const VeraVoxelGenerator *gen) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->setVoxelGenerator(gen);
+    return 1;
+#else
+    (void)v;
+    (void)gen;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
+int vera_rebuild_voxel_world(Vera *v) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->rebuildVoxelWorld();
+    return 1;
+#else
+    (void)v;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
+int vera_set_voxel_palette(Vera *v, const VeraVoxelMaterial *materials, uint32_t count) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world, "voxel scene required");
+    v->world->setVoxelPalette(materials, count);
+    return 1;
+#else
+    (void)v;
+    (void)materials;
+    (void)count;
+    throw std::runtime_error("voxel scene required");
+#endif
+}
+CATCH(0)
+uint32_t vera_get_voxel_palette(Vera *v, VeraVoxelMaterial *out_materials, uint32_t max_count) {
+#ifdef VERA_HAS_WORLD
+    if (v && v->world)
+        return v->world->getVoxelPalette(out_materials, max_count);
+    return World::defaultVoxelPalette(out_materials, max_count);
+#else
+    (void)v;
+    (void)out_materials;
+    (void)max_count;
+    return 0;
+#endif
+}
 int vera_stream_control(Vera *v, uint32_t paused, uint32_t evict) try {
 #ifdef VERA_HAS_WORLD
     require(v && (v->world || v->stageScene), "scene required");

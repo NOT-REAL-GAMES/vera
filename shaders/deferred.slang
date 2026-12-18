@@ -1,6 +1,12 @@
 // The visibility image indexes the original, unmodified scene index buffer.
 // Cluster draws carry firstIndex / 3 as firstInstance, even after compaction.
 #include "scene.slang"
+#ifndef VERA_VOXELS
+#define VERA_VOXELS 0
+#endif
+#if VERA_VOXELS
+#include "voxel_trace.slang"
+#endif
 
 #ifndef VERA_CLUSTER_IDS
 #define VERA_CLUSTER_IDS 0
@@ -135,8 +141,38 @@ float3 weights(float3 a, float3 b, float3 c, float2 ndc, out float areaPerPixel)
     return bary;
 }
 
+#if VERA_VOXELS
+Varying reconstructVoxelSurface(float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+    uint4 rec = voxelSurface.Load(int3(int2(coord.xy), 0));
+    Varying o;
+    o.clip = coord;
+    o.world = asfloat(rec.xyz);
+    uint faceIdx = (rec.w >> 16) & 7u;
+    uint lod = (rec.w >> 20) & 15u;
+    o.material = rec.w & 0x7fffu;
+    n = voxelFaceNormal(faceIdx);
+    voxelFaceBasis(faceIdx, o.world, t, bitangent, o.uv);
+    if (lod == voxelUniforms.numLevels - 1u) {
+        float skirt = voxelL4SkirtBlend(o.world);
+        if (skirt > 0.0) {
+            float3 horN = voxelHorizonComputeNormal(0u, o.world.xz, o.material);
+            n = normalize(lerp(n, horN, skirt * 0.85));
+            float3 up = abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+            t = normalize(cross(up, n));
+            bitangent = cross(n, t);
+        }
+    }
+    o.normal = n;
+    return o;
+}
+#endif
+
 #if VERA_ACTORS
 Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+#if VERA_VOXELS
+    if (primitive == VOXEL_VISIBILITY_ID)
+        return reconstructVoxelSurface(coord, n, t, bitangent);
+#endif
     float3 a, b, c, na, nb, nc;
     float2 ua, ub, uc;
     uint material;
@@ -188,6 +224,10 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
 }
 #else
 Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float3 t, out float3 bitangent) {
+#if VERA_VOXELS
+    if (primitive == VOXEL_VISIBILITY_ID)
+        return reconstructVoxelSurface(coord, n, t, bitangent);
+#endif
     uint3 offset = triangleOffsets(primitive);
     float3 a = asfloat(vertices.Load3(offset.x));
     float3 b = asfloat(vertices.Load3(offset.y));
@@ -222,6 +262,16 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
 float4 fsDeferred(float4 coord : SV_Position) : SV_Target0 {
     uint primitive = visibilityBuffer.Load(int3(int2(coord.xy),0));
     if (primitive == 0xffffffffu) { discard; return 0; }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+        float3 radiance = shadeVoxelHorizonRadiance(int2(coord.xy));
+#if VERA_SHADOW_MAP || VERA_PROBE
+        if (scene.indirect.w != 0)
+            return kruSource(radiance, 0, 0);
+#endif
+        return float4(displayColor(radiance), 1);
+    }
+#endif
     float3 n,t,bitangent;
     Varying o = reconstructSurface(primitive,coord,n,t,bitangent);
     return shadeSurface(o,n,t,bitangent,false,false,true);

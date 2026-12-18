@@ -1,6 +1,9 @@
 // Visibility needs only the first accepted blocker. Specialize the query
 // flags and avoid materializing a closest-hit payload, even for cutouts.
 bool occludedGI(float3 origin, float3 dir, float limit) {
+#if VERA_VOXELS_ONLY
+    return voxelTrace(origin, dir, 0.001, max(0.002, limit), 0.004, true).distance >= 0.0;
+#else
     RayDesc ray = {origin,0.001,dir,max(0.002,limit)};
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(world,RAY_FLAG_NONE,0xff,ray);
@@ -10,6 +13,7 @@ bool occludedGI(float3 origin, float3 dir, float limit) {
         if (compactCoverage(prim,q.CandidateTriangleBarycentrics())) return true;
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#endif
 }
 
 // A randomized lattice rotation advances in fixed point, avoiding loss

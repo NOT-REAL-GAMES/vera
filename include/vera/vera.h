@@ -27,6 +27,12 @@ typedef enum VeraPath {
 } VeraPath;
 typedef enum VeraWork { VERA_SINGLE = 0, VERA_PATCHES = 1, VERA_WORLD = 2 } VeraWork;
 typedef enum VeraEffect { VERA_SHADOW = 1, VERA_REFLECTION = 2, VERA_AO = 4, VERA_GI = 8 } VeraEffect;
+typedef enum VeraRTQuality {
+    VERA_RT_OFF = 0,
+    VERA_RT_LOW = 1,
+    VERA_RT_MEDIUM = 2,
+    VERA_RT_HIGH = 3
+} VeraRTQuality;
 typedef enum VeraFlags {
     VERA_VALIDATE = 1,
     VERA_ENABLE_RT = 2,
@@ -205,6 +211,9 @@ VERA_API VeraFullRateGI vera_full_rate_gi(Vera *);
 VERA_API int vera_set_point_lights(Vera *, const VeraPointLight *, uint32_t count);
 // Toggle between the two prebuilt estimators on a VERA_RESTIR_DI renderer.
 VERA_API int vera_set_restir_di(Vera *, uint32_t enabled);
+// Per-effect RT quality tiers for [shadow, reflection, AO, GI] (0=Off, 1=Low, 2=Medium default, 3=High).
+VERA_API int vera_set_rt_quality(Vera *, const uint32_t quality[4]);
+VERA_API void vera_rt_quality(const Vera *, uint32_t quality[4]);
 VERA_API uint32_t vera_validation_errors(Vera *);
 VERA_API int vera_render(Vera *, const VeraFrame *, VeraTicket *);
 // Optional input-sized RGBA16F or RGBA32F sampled view in SHADER_READ_ONLY_OPTIMAL.
@@ -216,6 +225,60 @@ VERA_API int vera_wait(Vera *, uint64_t value, VeraMetrics *);
 // Reads the captured frame into width*height 32-bit words. Call before its slot is reused.
 VERA_API int vera_read(Vera *, uint64_t value, uint32_t *pixels, float *depth, uint64_t count);
 VERA_API int vera_stream_control(Vera *, uint32_t paused, uint32_t evict);
+
+// Custom procedural voxel generator for "voxels" scenes.
+// Callbacks may be invoked concurrently from multiple Vera worker threads and
+// must be thread-safe for the lifetime of the installed generator.
+typedef struct VeraVoxelColumn {
+    float height;          // terrain surface elevation in meters
+    float water_level;     // water surface elevation in meters (e.g. -2.25f, or -1e6f for dry)
+    float slope;           // approximate terrain slope (rise/run)
+    float tree_density;    // 0..1 optional foliage density hint
+    uint16_t surface_mat;  // Vera voxel palette index (0..23) for top layer
+    uint16_t sub_mat;      // Vera voxel palette index for shallow subsurface
+    uint16_t rock_mat;     // Vera voxel palette index for deep bedrock
+    uint16_t water_mat;    // Vera voxel palette index for water (0 defaults to 20)
+} VeraVoxelColumn;
+
+typedef void (*VeraVoxelEvalColumn)(void *user_data, float x, float z, VeraVoxelColumn *out);
+
+// Optional 3D voxel evaluator for caves, overhangs, arches, and procedural foliage.
+// Returns 0 for air, or (palette_index + 1) for a solid voxel (e.g. 1 => material 0, 21 => water).
+// If NULL, Vera synthesizes solid terrain + water layering directly from VeraVoxelColumn.
+typedef uint8_t (*VeraVoxelEvalVoxel)(void *user_data, float x, float y, float z,
+                                      const VeraVoxelColumn *col, float voxel_size, uint32_t lod);
+
+typedef struct VeraVoxelGenerator {
+    void *user_data;
+    VeraVoxelEvalColumn eval_column; // required when non-NULL generator is installed
+    VeraVoxelEvalVoxel eval_voxel;   // optional (NULL = column height + water layering)
+    float default_water_level;       // global water plane for horizon/min-height hints
+    uint64_t generation;             // optional caller-supplied version tag
+} VeraVoxelGenerator;
+
+// Install or clear (gen == NULL) a custom procedural voxel generator on a "voxels" scene.
+// Drains any in-flight voxel worker threads before swapping so previous user_data can be
+// safely released immediately after this call returns. Rebuilds the clipmap & 32.5 km
+// horizon around the camera on the next rendered frame.
+VERA_API int vera_set_voxel_generator(Vera *, const VeraVoxelGenerator *gen);
+
+// Request an immediate full rebuild of the voxel clipmap and 32.5 km horizon around the
+// current camera on the next rendered frame.
+VERA_API int vera_rebuild_voxel_world(Vera *);
+
+#define VERA_VOXEL_PALETTE_SIZE 24u
+
+typedef struct VeraVoxelMaterial {
+    float base_color[3]; /* linear RGB albedo */
+    float roughness;     /* [0, 1] specular roughness */
+    float emissive[3];   /* linear RGB emission (already luminance-scaled) */
+    float metallic;      /* [0, 1] metalness */
+    uint32_t flags;      /* reserved for future material flags */
+} VeraVoxelMaterial;
+/* Pass NULL or count == 0 to reset to Vera's built-in 24-material palette. */
+VERA_API int vera_set_voxel_palette(Vera *v, const VeraVoxelMaterial *materials, uint32_t count);
+/* Returns palette count (24). If v is NULL, copies Vera's built-in default palette. */
+VERA_API uint32_t vera_get_voxel_palette(Vera *v, VeraVoxelMaterial *out_materials, uint32_t max_count);
 #ifdef __cplusplus
 }
 #endif

@@ -243,6 +243,15 @@ struct Stage::Impl {
     uint32_t frame{},visible{},active{};
     uint64_t fixed{};
     mat4 previous{1};
+    uint32_t rtQuality[4]={VERA_RT_MEDIUM,VERA_RT_MEDIUM,VERA_RT_MEDIUM,VERA_RT_MEDIUM};
+    uint32_t packControls(uint32_t effects) const noexcept {
+        uint32_t packed = (effects & 15u) | 0x1000u;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t q = (effects & (1u << i)) ? std::min<uint32_t>(rtQuality[i], VERA_RT_HIGH) : 0u;
+            packed |= (q << (4u + i * 2u));
+        }
+        return packed;
+    }
     Impl(Context&ctx,const VeraConfig&cfg,VkExtent2D in,VkExtent2D out,const char*dest,const char*camera)
         :ctx(ctx),cfg(cfg),input(in),rt(cfg.flags&VERA_ENABLE_RT),sparse(cfg.flags&VERA_SPARSE_RT),
          compact(ctx.enabled&VERA_CAP_INDIRECT_COUNT),sampling(input,cfg.flags){
@@ -486,7 +495,12 @@ struct Stage::Impl {
         u.eye=vec4(eye,f.seconds);u.sun=vec4(sun,0);u.power=vec4(m.power,0);
         u.size={input.width,input.height,skyWidth,skyHeight};
         auto useCount=compact&&s.clusters<=ctx.props.limits.maxDrawIndirectCount;
-        u.state={s.clusters,useCount?1u:0u,f.effects,frame};
+        const uint32_t effectiveEffects =
+            ((f.effects & VERA_SHADOW) && rtQuality[0] ? uint32_t(VERA_SHADOW) : 0u) |
+            ((f.effects & VERA_REFLECTION) && rtQuality[1] ? uint32_t(VERA_REFLECTION) : 0u) |
+            ((f.effects & VERA_AO) && rtQuality[2] ? uint32_t(VERA_AO) : 0u) |
+            ((f.effects & VERA_GI) && rtQuality[3] ? uint32_t(VERA_GI) : 0u);
+        u.state={s.clusters,useCount?1u:0u,packControls(effectiveEffects),frame};
         if(sparse)sampling.update(f.budget_ms,last,traceTime,cut);
         auto grid=sparse?sampling.active():SparseGrid{{1,1},input};
         auto off=grid.offset(frame);
@@ -510,7 +524,7 @@ struct Stage::Impl {
                 start+=n;
             }
         };
-        if(!(f.effects&VERA_SHADOW)){
+        if(!(effectiveEffects&VERA_SHADOW)){
             beginPass(cmd,nullptr,shadow);
             viewport(cmd,shadow.extent);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,shadowPass);
@@ -527,7 +541,7 @@ struct Stage::Impl {
         vkCmdEndRendering(cmd);
         surface.barrier(cmd,colorLayout,readOnly);depth.barrier(cmd,depthLayout,readOnly);
         stamp(3);
-        if(f.effects){
+        if(effectiveEffects){
             barrier(cmd,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,trace);
             vkCmdDispatch(cmd,(grid.extent.width+7)/8,(grid.extent.height+7)/8,1);
@@ -568,6 +582,8 @@ void Stage::record(VkCommandBuffer c,VkQueryPool q,uint32_t i,Image&color,Image&
 }
 VeraCamera Stage::camera(uint32_t i)const{return impl->cache->snapshot()->manifest->cameras.at(i);}
 void Stage::select(const char*n){impl->select(n);}
+void Stage::setRTQuality(const uint32_t quality[4]){for(int i=0;i<4;i++)impl->rtQuality[i]=quality[i];}
+void Stage::getRTQuality(uint32_t quality[4]) const noexcept{for(int i=0;i<4;i++)quality[i]=impl->rtQuality[i];}
 void Stage::control(bool paused,bool evict){impl->cache->control(paused,evict);}
 VeraSceneStatus Stage::status()const{
     auto snap=impl->cache->snapshot();auto&m=*snap->manifest;

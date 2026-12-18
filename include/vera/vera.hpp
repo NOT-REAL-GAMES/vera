@@ -1,5 +1,6 @@
 #pragma once
 #include <vera/vera.h>
+#include <array>
 #include <stdexcept>
 #include <memory>
 #include <span>
@@ -82,6 +83,33 @@ class Renderer {
     void setRestirDI(bool enabled) {
         if (!vera_set_restir_di(get(), enabled))
             throw std::runtime_error(vera_error());
+    }
+    void setRTQuality(const std::array<uint32_t, 4> &quality) {
+        if (!vera_set_rt_quality(get(), quality.data()))
+            throw std::runtime_error(vera_error());
+    }
+    std::array<uint32_t, 4> rtQuality() const noexcept {
+        std::array<uint32_t, 4> q{VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
+        vera_rt_quality(get(), q.data());
+        return q;
+    }
+    void setVoxelGenerator(const VeraVoxelGenerator *gen) {
+        if (!vera_set_voxel_generator(get(), gen))
+            throw std::runtime_error(vera_error());
+    }
+    void rebuildVoxelWorld() {
+        if (!vera_rebuild_voxel_world(get()))
+            throw std::runtime_error(vera_error());
+    }
+    void setVoxelPalette(std::span<const VeraVoxelMaterial> materials) {
+        if (!vera_set_voxel_palette(get(), materials.empty() ? nullptr : materials.data(),
+                                    uint32_t(materials.size())))
+            throw std::runtime_error(vera_error());
+    }
+    std::array<VeraVoxelMaterial, VERA_VOXEL_PALETTE_SIZE> voxelPalette() const noexcept {
+        std::array<VeraVoxelMaterial, VERA_VOXEL_PALETTE_SIZE> out{};
+        vera_get_voxel_palette(get(), out.data(), uint32_t(out.size()));
+        return out;
     }
     VeraTicket render(const VeraFrame &frame) {
         VeraTicket t{};

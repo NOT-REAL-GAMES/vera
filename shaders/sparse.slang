@@ -121,7 +121,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint2 step = uint2(scene.indirect.yz);
     uint2 pixel = min(cell*step+scene.sparseOffsets.xy, camera.controls.zw-1);
     uint primitive = visibilityBuffer.Load(int3(pixel,0));
+#if VERA_VOXELS
+    if (primitive == 0xffffffffu || primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+#else
     if (primitive == 0xffffffffu) {
+#endif
         field[start+cell] = 0;
 #if VERA_POINT_LIGHTS
         field[lampRecord(start+cell)] = 0;
@@ -140,55 +144,19 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float3 r = reflect(-v,n);
     float3 reflDir = safeNormal(lerp(r,packetCosine(n,t,base,pixel,stratum,1),sq(s.specular_roughness)),r);
     float3 giDir = packetCosine(n,t,base,pixel,stratum,3);
-#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
-    // Faint moonlight takes its visibility from the shadow map in the resolve.
-    bool blocked = false;
-#else
-    bool blocked = true;
-    if (dot(n,sunDirection())>0)
-        blocked = occludedGI(origin,sunDirection(),500);
-#endif
-    Hit refl = traceScene(origin,reflDir,250,false,seed);
-    Hit gi = traceScene(origin,giDir,250,false,seed);
-    float3 specular = shadeRay(origin,reflDir,refl);
-    float ao = nearVisibility(gi.distance);
+    uint shQ = rtQuality(0), rfQ = rtQuality(1), aoQ = rtQuality(2), giQ = rtQuality(3);
+    bool checkerTrace = ((cell.x ^ cell.y ^ camera.controls.y) & 1u) == 0u;
 #if VERA_POINT_LIGHTS
-    // Connect a finite diffuse hit to one lamp, as the full-rate kernel does.
-    float3 hitNormal, hitDiffuse;
-    float3 irradiance = shadeRay(origin,giDir,gi,hitNormal,hitDiffuse);
-    // Optionally test the connection at every Nth hit. The history clamp then loses some light.
-    const uint every = VERA_NIGHT_BOUNCE_EVERY;
-    if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
-#if VERA_ACTORS
-        float3 geometric = hitGeometricNormalFor(gi.primitive);
-#else
-        float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
-#endif
-        if (dot(geometric,giDir)>0) geometric = -geometric;
-        irradiance += float(every)*hitDiffuse*
-                      bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
-    }
-    irradiance *= ao;
     uint2 lampList = lightCell(a.world);
     uint4 priorLamps = 0;
     bool reuseLamps = false;
-#else
-    float3 irradiance = shadeRay(origin,giDir,gi)*ao;
-#endif
-
-    // On a turn, newly visible sites have no history. Seed them with a
-    // sky/ground estimate so a single colored hit cannot light a whole cell.
-    // A rough reflection already samples a second direction for local AO.
-    float visibility = lerp(ao,nearVisibility(refl.distance),.42*s.specular_roughness);
-    float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5))*nightTint();
-    float3 diffuseBase = ambient*gain(camera.extras.w)*visibility;
-    float3 reflectionBase = lerp(.42*sky(r),diffuseBase,s.specular_roughness);
-    float support = 0;
-#if VERA_POINT_LIGHTS
     float3 lampHistory = 0;
 #endif
-    // Reproject the fresh ray origin into the preceding sparse lattice.
-    // Keep the shadow test current. Limit history for view-dependent lobes.
+    // Reproject into the preceding sparse lattice first so Low quality tiers
+    // can safely skip alternating checkerboard rays when history has support.
+    float support = 0;
+    float3 reprojLight = 0, reprojGloss = 0;
+    float reprojSun = 0;
     if (scene.reuse.x!=0) {
 #if VERA_ACTORS
         ReceiverReprojection rr = reprojectReceiver(pixel,a.world);
@@ -208,18 +176,21 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             float2 f = frac(q);
             float total = 0;
             float3 light = 0, gloss = 0;
+            float sunAcc = 0;
             [unroll] for (int i=0;i<4;i++) {
                 int2 delta = int2(i&1, i>>1);
                 uint2 prior = uint2(clamp(baseCell+delta,0,int2(scene.sparseExtents.zw)-1));
                 prior.y += scene.reuse.y-start.y;
                 uint4 data = field[prior];
-                float oldZ = abs(unpackPair(data.w&65535u).x);
+                float signedZ = unpackPair(data.w&65535u).x;
+                float oldZ = abs(signedZ);
                 float relative = abs(oldZ-prevW)/prevW;
                 float2 xy = lerp(1-f,f,float2(delta));
                 float weight = xy.x*xy.y*saturate(1-18*relative)*saturate(5*dot(n,normalDI(data.w>>16))-4);
                 float2 pair = unpackPair(data.y);
                 light += float3(unpackPair(data.x),pair.x)*weight;
                 gloss += float3(pair.y,unpackPair(data.z))*weight;
+                sunAcc += signedZ > 0 ? weight : 0;
 #if VERA_POINT_LIGHTS
                 uint4 lit = field[lampHistoryRecord(prior)];
                 lampHistory += float3(unpackPair(lit.x),unpackPair(lit.y).x)*weight;
@@ -229,8 +200,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             // Low coverage reduces trust instead of amplifying one weak tap.
             support = saturate(total/.24);
             float norm = rcp(max(.0001,total));
-            diffuseBase = lerp(diffuseBase,light*norm,support);
-            reflectionBase = lerp(reflectionBase,gloss*norm,support);
+            reprojLight = light*norm;
+            reprojGloss = gloss*norm;
+            reprojSun = sunAcc*norm;
 #if VERA_POINT_LIGHTS
             lampHistory *= norm;
             // The nearest earlier site offers its lamps to the new reservoirs.
@@ -244,6 +216,139 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             }
 #endif
         }
+    }
+
+#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
+    // Faint moonlight takes its visibility from the shadow map in the resolve.
+    bool blocked = false;
+#else
+    bool blocked = false;
+    if (shQ > 0u) {
+        blocked = true;
+        if (dot(n,sunDirection())>0) {
+            if (shQ == 2u) {
+                blocked = occludedGI(origin,sunDirection(),500);
+            } else if (shQ == 1u) {
+                if (checkerTrace || support < 0.25)
+                    blocked = occludedGI(origin,sunDirection(),64);
+                else
+                    blocked = reprojSun < 0.5;
+            } else {
+                uint shSeed = hash32(seed + camera.controls.y * 0x9e3779b9u);
+                bool b0 = occludedGI(origin,jitterSunDirection(sunDirection(), shSeed + 101u),500);
+                bool b1 = occludedGI(origin,jitterSunDirection(sunDirection(), shSeed + 211u),500);
+                blocked = (b0 == b1) ? b0 : ((shSeed & 1u) != 0u);
+            }
+        }
+    }
+#endif
+
+    float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5))*nightTint();
+    Hit refl = {-1.0, 0u, float2(0)};
+    bool tracedRefl = false;
+    float3 specular = 0;
+    if (rfQ == 2u) {
+        refl = traceScene(origin,reflDir,250,false,seed);
+        specular = shadeRay(origin,reflDir,refl);
+        tracedRefl = true;
+    } else if (rfQ == 1u && s.specular_roughness < 0.45) {
+        refl = traceScene(origin,reflDir,48,false,seed);
+        specular = shadeRay(origin,reflDir,refl);
+        tracedRefl = true;
+    } else if (rfQ == 3u) {
+        refl = traceScene(origin,reflDir,500,false,seed);
+        specular = shadeRay(origin,reflDir,refl);
+        if (s.specular_roughness > 0.08) {
+            float3 reflDir2 = safeNormal(lerp(r,cosineSample(n,t,hash32(seed+camera.controls.y*0x45d9f3bu)+19u),sq(s.specular_roughness)),r);
+            Hit refl2 = traceScene(origin,reflDir2,500,false,seed+5u);
+            specular = 0.5 * (specular + shadeRay(origin,reflDir2,refl2));
+        }
+        tracedRefl = true;
+    }
+
+    Hit gi = {-1.0, 0u, float2(0)};
+    bool tracedGI = false;
+    float3 giRadiance = 0;
+    if (giQ == 2u) {
+        gi = traceScene(origin,giDir,250,false,seed);
+        tracedGI = true;
+    } else if (giQ == 1u && (checkerTrace || support < 0.25)) {
+        gi = traceScene(origin,giDir,32,false,seed);
+        tracedGI = true;
+    } else if (giQ == 3u) {
+        gi = traceScene(origin,giDir,250,false,seed);
+        tracedGI = true;
+    }
+
+    float ao = 1.0;
+    if (aoQ == 2u) {
+        if (tracedGI)
+            ao = nearVisibility(gi.distance);
+        else
+            ao = nearVisibility(traceScene(origin,giDir,1.3,false,seed).distance);
+    } else if (aoQ == 1u) {
+        float d = tracedGI ? gi.distance : traceScene(origin,giDir,0.8,false,seed).distance;
+        ao = d < 0 ? 1.0 : lerp(.35, 1.0, saturate(d / 0.8));
+    } else if (aoQ == 3u) {
+        uint aoSeed = hash32(seed + camera.controls.y * 0x85ebca6bu);
+        float d1 = traceScene(origin,cosineSample(n,t,aoSeed+31u),2.0,false,seed+3u).distance;
+        float d2 = traceScene(origin,cosineSample(n,t,aoSeed+71u),2.0,false,seed+7u).distance;
+        float a1 = d1 < 0 ? 1.0 : lerp(.18, 1.0, saturate(d1 / 2.0));
+        float a2 = d2 < 0 ? 1.0 : lerp(.18, 1.0, saturate(d2 / 2.0));
+        if (tracedGI) {
+            float a0 = gi.distance < 0 ? 1.0 : lerp(.18, 1.0, saturate(gi.distance / 2.0));
+            ao = (a0 + a1 + a2) * (1.0 / 3.0);
+        } else {
+            ao = 0.5 * (a1 + a2);
+        }
+    }
+
+    float3 irradiance;
+    if (tracedGI) {
+#if VERA_POINT_LIGHTS
+        // Connect a finite diffuse hit to one lamp, as the full-rate kernel does.
+        float3 hitNormal, hitDiffuse;
+        giRadiance = shadeRay(origin,giDir,gi,hitNormal,hitDiffuse);
+        // Optionally test the connection at every Nth hit. The history clamp then loses some light.
+        const uint every = VERA_NIGHT_BOUNCE_EVERY;
+        if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
+#if VERA_ACTORS
+            float3 geometric = hitGeometricNormalFor(gi.primitive);
+#else
+            float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
+#endif
+            if (dot(geometric,giDir)>0) geometric = -geometric;
+            giRadiance += float(every)*hitDiffuse*
+                          bounceLighting(origin+giDir*gi.distance,hitNormal,geometric,seed);
+        }
+#else
+        giRadiance = shadeRay(origin,giDir,gi);
+#endif
+        if (giQ == 3u) {
+            float3 giDir2 = cosineSample(n,t,hash32(seed+camera.controls.y*0x27d4eb2du)+53u);
+            Hit gi2 = traceScene(origin,giDir2,250,false,seed+11u);
+            giRadiance = 0.5 * (giRadiance + shadeRay(origin,giDir2,gi2));
+        }
+        irradiance = giRadiance * ao;
+    } else if (giQ == 1u) {
+        irradiance = reprojLight;
+    } else {
+        irradiance = ambient * gain(camera.extras.w) * ao;
+    }
+
+    if (!tracedRefl)
+        specular = lerp(.42*sky(r), ambient*gain(camera.extras.w)*ao, s.specular_roughness);
+
+    // On a turn, newly visible sites have no history. Seed them with a
+    // sky/ground estimate so a single colored hit cannot light a whole cell.
+    // A rough reflection already samples a second direction for local AO.
+    float reflVis = tracedRefl ? nearVisibility(refl.distance) : ao;
+    float visibility = aoQ == 0u ? 1.0 : lerp(ao,reflVis,.42*s.specular_roughness);
+    float3 diffuseBase = ambient*gain(camera.extras.w)*visibility;
+    float3 reflectionBase = lerp(.42*sky(r),diffuseBase,s.specular_roughness);
+    if (support > 0) {
+        diffuseBase = lerp(diffuseBase,reprojLight,support);
+        reflectionBase = lerp(reflectionBase,reprojGloss,support);
     }
     // Limit bright excursions with one scale for RGB. Consistent hits can
     // build up over time as the accepted lighting raises the threshold.
@@ -337,10 +442,19 @@ void csFull(uint3 id : SV_DispatchThreadID) {
 #endif
         return;
     }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+        targetColor[pixel] = kruSource(shadeVoxelHorizonRadiance(int2(pixel)), 0, 0);
+        return;
+    }
+#endif
     float3 n,t,b;
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
     Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+#if VERA_VOXELS
+    voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
     n = s.geometry_normal;
 
     uint2 extent = scene.sparseExtents.xy;
@@ -406,9 +520,13 @@ void csFull(uint3 id : SV_DispatchThreadID) {
 #if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
         shadow = mapSun;
 #else
-        float raySun = (sun+mapSun*max(0,.25-weight))/max(.25,weight);
-        float disagreement = 4*raySun*(1-raySun);
-        shadow = lerp(raySun,mapSun,mapSun<raySun ? 1 : .95*disagreement);
+        if (rtQuality(0) == 0u) {
+            shadow = mapSun;
+        } else {
+            float raySun = (sun+mapSun*max(0,.25-weight))/max(.25,weight);
+            float disagreement = 4*raySun*(1-raySun);
+            shadow = lerp(raySun,mapSun,mapSun<raySun ? 1 : .95*disagreement);
+        }
 #endif
     }
     // Below half coverage, fill only the missing indirect light. The
@@ -416,7 +534,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     // dim it, and smooth surfaces retain a directional reflection.
     float fill = max(0,.5-weight);
     float total = max(.5,weight);
-    float ao = 1-.75*enclosure;
+    float ao = rtQuality(2) == 0u ? 1.0 : (1-.75*enclosure);
     float hemi = saturate(n.y*.5+.5);
     float3 ambient = lerp(float3(.034,.029,.026),float3(.12,.167,.23),hemi)*nightTint()*gain(camera.extras.w);
     irradiance += ambient*(ao*fill);
@@ -443,6 +561,10 @@ void csFull(uint3 id : SV_DispatchThreadID) {
     local = lerp(local,local*ratio,trust) + diffuse*missing*(invPi*trust);
     result += local;
     noise = min(1,noise+.3*kruLuma(local)/(.01+kruLuma(result)));
+#endif
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        result = voxelApplyHorizonHaze(a.world, result);
 #endif
     targetColor[pixel] = kruSource(result,kruReactivity(s,f),noise);
 }

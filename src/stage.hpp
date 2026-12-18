@@ -12,6 +12,8 @@ public:
     VeraCamera camera(uint32_t) const;
     void select(const char*);
     void control(bool,bool);
+    void setRTQuality(const uint32_t quality[4]);
+    void getRTQuality(uint32_t quality[4]) const noexcept;
     VeraSceneStatus status() const;
 };
 }

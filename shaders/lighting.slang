@@ -1,3 +1,12 @@
+#ifndef VERA_VOXELS
+#define VERA_VOXELS 0
+#endif
+#ifndef VERA_VOXELS_ONLY
+#define VERA_VOXELS_ONLY 0
+#endif
+#if VERA_VOXELS
+#include "voxel_trace.slang"
+#endif
 #ifndef VERA_POINT_LIGHTS
 #define VERA_POINT_LIGHTS 0
 #endif
@@ -51,6 +60,72 @@ float3 sky(float3 d) {
     return ambient * gain(camera.extras.w);
 }
 
+#if VERA_VOXELS && !defined(VERA_VOXEL_PRIMARY_PASS)
+float3 voxelApplyHorizonHaze(float3 hitPos, float3 lit) {
+    float3 toEye = camera.eyeTime.xyz - hitPos;
+    float dist = length(toEye);
+    if (dist <= 480.0)
+        return lit;
+    float3 v = toEye / max(dist, 1e-4);
+    float3 sunDir = sunDirection();
+    float3 horizonSky = sceneColor(float3(0.63, 0.76, 0.89));
+    float dFog = dist - 480.0;
+    float heightAtten = exp(-max(0.0, hitPos.y + 10.0) * 0.008);
+    float fog = 1.0 - exp(-dFog * 0.00022 * (0.55 + 0.45 * heightAtten));
+    float edgeFade = smoothstep(voxelUniforms.horizonMaxDist * 0.50, voxelUniforms.horizonMaxDist * 0.90, dist);
+    fog = saturate(max(fog, edgeFade));
+
+    float sunScatter = pow(saturate(dot(-v, sunDir)), 6.0) * (1.0 - edgeFade);
+    float3 hazeColor = lerp(horizonSky, horizonSky * float3(1.08, 1.04, 0.96) + sunlight() * 0.025, sunScatter);
+    return lerp(lit, hazeColor, fog);
+}
+
+void voxelApplyL4SkirtAlbedo(float3 worldPos, float3 n, uint mat, inout float3 baseColor) {
+    float skirt = voxelL4SkirtBlend(worldPos);
+    if (skirt > 0.0) {
+        float3 horColor = voxelHorizonSampleColor(0u, worldPos.xz, n, mat);
+        baseColor = lerp(baseColor, horColor, skirt * 0.65);
+    }
+}
+
+float3 shadeVoxelHorizonRadiance(int2 pixel) {
+    uint4 rec = voxelSurface.Load(int3(pixel, 0));
+    float3 hitPos = asfloat(rec.xyz);
+    uint mat = rec.w & 255u;
+    uint ring = min((rec.w >> 8) & 15u, VOXEL_HORIZON_RINGS - 1u);
+    float3 n = voxelUnpackOct16(rec.w >> 16);
+
+    float3 baseColor = voxelHorizonSampleColor(ring, hitPos.xz, n, mat);
+
+    VoxelMaterial vm = voxelPalette[min(mat, 23u)];
+    float3 emission = vm.emitMetal.rgb;
+
+    float3 toEye = camera.eyeTime.xyz - hitPos;
+    float dist = length(toEye);
+    float3 v = toEye / max(dist, 1e-4);
+    float3 sunDir = sunDirection();
+    float ndl = saturate(dot(n, sunDir));
+    float vis = (ndl > 0.0) ? voxelHorizonSunShadow(hitPos, sunDir, ring) : 0.0;
+
+    float3 lit = emission + baseColor * (sky(n) + invPi * sunlight() * ndl * vis);
+
+    // Fresnel sky reflection & sun glint on distant water (mat 20) and glacier ice (mat 10)
+    if (mat == 20u || mat == 10u) {
+        float nv = saturate(dot(n, v));
+        float f0 = (mat == 20u) ? 0.025 : 0.04;
+        float fresnel = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0);
+        float3 reflSky = sky(reflect(-v, n));
+        lit = lerp(lit, reflSky, fresnel * 0.75);
+        float3 h = normalize(sunDir + v);
+        float ndh = saturate(dot(n, h));
+        float specPow = (mat == 20u) ? 96.0 : 32.0;
+        lit += sunlight() * (pow(ndh, specPow) * (mat == 20u ? 0.35 : 0.12) * vis);
+    }
+
+    return voxelApplyHorizonHaze(hitPos, lit);
+}
+#endif
+
 float3 environment(float3 p, float3 d) {
 #if VERA_PROBE && !VERA_DAY_FULL
     // Parallax correction inside an axis-aligned probe box.
@@ -71,7 +146,9 @@ float3 environment(float3 p, float3 d) {
 }
 
 float sunVisibility(float3 p) {
-#if VERA_SHADOW_MAP
+#if VERA_VOXELS_ONLY
+    return 1.0;
+#elif VERA_SHADOW_MAP
     float4 clip = mul(scene.shadowVP,float4(p,1));
     float3 ndc = clip.xyz / max(clip.w,1e-5);
     float2 uv = ndc.xy*0.5+0.5;
@@ -110,7 +187,9 @@ uint3 triangleOffsets(uint primitive) {
     return uint3(indices[i],indices[i+1],indices[i+2]) * 36;
 }
 #if VERA_RT
+#if !VERA_VOXELS_ONLY
 [[vk::binding(3,0)]] RaytracingAccelerationStructure world;
+#endif
 
 // Cluster ID stores the first word of this cluster's source primitive map.
 // The primitive index is local to the cluster. Resolve it before any material,
@@ -293,7 +372,39 @@ bool hitPlainBaseFor(uint prim) {
 #endif
 #endif
 struct Hit { float distance; uint primitive; float2 bary; };
+#if VERA_VOXELS
+float3 shadeVoxelRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
+    uint faceIdx = (hit.primitive >> 16) & 7u;
+    uint matId = hit.primitive & 0x7fffu;
+    float3 n = voxelFaceNormal(faceIdx);
+    if (dot(n, direction) > 0.0) n = -n;
+    VoxelMaterial m = voxelPalette[matId];
+    float3 c = m.baseRough.rgb;
+    float3 emission = m.emitMetal.rgb;
+    diffuse = c * (1.0 - saturate(m.emitMetal.w));
+    normal = n;
+    float ndl = saturate(dot(n, sunDirection()));
+    float vis = 0.0;
+    if (ndl > 0.0) {
+        float3 hitPos = origin + direction * hit.distance;
+        vis = voxelTrace(hitPos + n * 0.005, sunDirection(), 0.001, 500.0, 0.004, true).distance < 0.0 ? 1.0 : 0.0;
+    }
+    return emission + c * (sky(n) + invPi * sunlight() * ndl * vis);
+}
+#endif
 Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uint seed) {
+#if VERA_VOXELS
+    float cone = visibilityOnly ? 0.003 : 0.012;
+    VoxelHit vh = voxelTrace(p, direction, 0.001, max(0.002, limit), cone, visibilityOnly);
+    Hit vhit = { vh.distance, vh.distance >= 0.0 ? packVoxelHitPrimitive(vh.face, vh.material) : 0u, float2(float(vh.lod), 0.0) };
+#if VERA_VOXELS_ONLY
+    return vhit;
+#else
+    if (visibilityOnly && vhit.distance >= 0.0) return vhit;
+    if (vhit.distance >= 0.0) limit = min(limit, vhit.distance);
+#endif
+#endif
+#if !VERA_VOXELS_ONLY
     RayDesc ray;
     ray.Origin = p;
     ray.Direction = direction;
@@ -364,7 +475,11 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
         hit.primitive = committedSource(q);
         hit.bary = q.CommittedTriangleBarycentrics();
     }
+#if VERA_VOXELS
+    if (hit.distance < 0.0) return vhit;
+#endif
     return hit;
+#endif
 }
 
 // The diffuse bounce can reuse the decoded surface without another texture fetch.
@@ -377,6 +492,10 @@ struct SecondaryMaterial { float4 base; float4 emission; };
 float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
     normal = diffuse = 0;
     if (hit.distance < 0) return sky(direction);
+#if VERA_VOXELS
+    if (voxelPrimitive(hit.primitive))
+        return shadeVoxelRay(origin, direction, hit, normal, diffuse);
+#endif
     uint id;
     float2 uv;
     float3 n;
@@ -426,6 +545,10 @@ float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out
 float3 shadeRay(float3 origin, float3 direction, Hit hit, out float3 normal, out float3 diffuse) {
     normal = diffuse = 0;
     if (hit.distance < 0) return sky(direction);
+#if VERA_VOXELS
+    if (voxelPrimitive(hit.primitive))
+        return shadeVoxelRay(origin, direction, hit, normal, diffuse);
+#endif
 #if VERA_COMPACT_HITS
     HitRecord rec = attributes[hit.primitive];
     uint id = rec.prefix.w & materialMask;
@@ -500,6 +623,20 @@ float3 cosineSample(float3 n, float3 t, uint seed) {
     float r2 = random(seed);
     float phi = 6.28318531*random(seed+17u);
     return sqrt(r2)*(cos(phi)*t+sin(phi)*cross(n,t)) + sqrt(1.0-r2)*n;
+}
+// Per-effect RT quality tiers packed into camera.controls.x bits 4..11 (bit 12 marks packed):
+// 0 = Off, 1 = Low, 2 = Medium (default), 3 = High.
+uint rtQuality(uint effect) {
+    if ((camera.controls.x & 0x1000u) == 0u) return 2u;
+    return (camera.controls.x >> (4u + effect * 2u)) & 3u;
+}
+float3 jitterSunDirection(float3 sunDir, uint seed) {
+    float3 up = abs(sunDir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 sx = normalize(cross(up, sunDir));
+    float3 sy = cross(sunDir, sx);
+    float rad = 0.014 * sqrt(random(seed));
+    float ang = 6.28318531 * random(seed + 13u);
+    return normalize(sunDir + rad * (cos(ang) * sx + sin(ang) * sy));
 }
 
 // Rotate a permutation of lanes in each screen tile. The requested fraction
@@ -658,9 +795,19 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
 #endif
     float3 reflection = lerp(environment(p,r),diffuse,s.specular_roughness*s.specular_roughness);
 #if VERA_RT
+    uint shQ = rtQuality(0), rfQ = rtQuality(1), aoQ = rtQuality(2), giQ = rtQuality(3);
     float3 origin = p + s.offsetNormal * 0.003;
-    if (schedule(pixel,0,2)) {
-        visibility = traceScene(origin,sunDirection(),500.0,true,seed).distance < 0 ? 1 : 0;
+    if (shQ > 0u && schedule(pixel,0,2)) {
+        if (shQ == 3u) {
+            float3 s0 = jitterSunDirection(sunDirection(), frameSeed + 101u);
+            float3 s1 = jitterSunDirection(sunDirection(), frameSeed + 211u);
+            float v0 = traceScene(origin, s0, 500.0, true, seed).distance < 0 ? 1.0 : 0.0;
+            float v1 = traceScene(origin, s1, 500.0, true, seed + 1u).distance < 0 ? 1.0 : 0.0;
+            visibility = 0.5 * (v0 + v1);
+        } else {
+            float shDist = shQ == 1u ? 64.0 : 500.0;
+            visibility = traceScene(origin,sunDirection(),shDist,true,seed).distance < 0 ? 1 : 0;
+        }
         if (any(lamp.radiance>0)) {
             localVisibility = traceScene(origin,lamp.direction,lamp.distance,true,seed+3).distance < 0 ? 1 : 0;
         }
@@ -674,19 +821,44 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
 #endif
     }
 #if VERA_RT
-    if (schedule(pixel,1,2)) {
-        float3 rough = cosineSample(n,s.geometry_tangent,frameSeed+7u);
-        float3 direction = safeNormal(lerp(r,rough,sq(s.specular_roughness)),r);
-        reflection = bounce(origin,direction,seed);
+    if (rfQ > 0u && schedule(pixel,1,2)) {
+        if (rfQ > 1u || s.specular_roughness < 0.45) {
+            float rfDist = rfQ == 1u ? 48.0 : (rfQ == 3u ? 500.0 : 250.0);
+            float3 rough = cosineSample(n,s.geometry_tangent,frameSeed+7u);
+            float3 direction = safeNormal(lerp(r,rough,sq(s.specular_roughness)),r);
+            reflection = shadeRay(origin,direction,traceScene(origin,direction,rfDist,false,seed));
+            if (rfQ == 3u && s.specular_roughness > 0.08) {
+                float3 rough2 = cosineSample(n,s.geometry_tangent,frameSeed+47u);
+                float3 dir2 = safeNormal(lerp(r,rough2,sq(s.specular_roughness)),r);
+                reflection = 0.5 * (reflection + shadeRay(origin,dir2,traceScene(origin,dir2,rfDist,false,seed+5u)));
+            }
+        }
     }
-    if (schedule(pixel,2,4)) {
-        float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+31u);
-        Hit h = traceScene(origin,direction,1.3,false,seed);
-        occlusion = h.distance < 0 ? 1.0 : lerp(0.22,1.0,h.distance/1.3);
+    if (aoQ > 0u && schedule(pixel,2,4)) {
+        if (aoQ == 3u) {
+            float3 d0 = cosineSample(n,s.geometry_tangent,frameSeed+31u);
+            float3 d1 = cosineSample(n,s.geometry_tangent,frameSeed+71u);
+            Hit h0 = traceScene(origin,d0,2.0,false,seed);
+            Hit h1 = traceScene(origin,d1,2.0,false,seed+7u);
+            float a0 = h0.distance < 0 ? 1.0 : lerp(0.18,1.0,h0.distance/2.0);
+            float a1 = h1.distance < 0 ? 1.0 : lerp(0.18,1.0,h1.distance/2.0);
+            occlusion = 0.5 * (a0 + a1);
+        } else {
+            float aoDist = aoQ == 1u ? 0.8 : 1.3;
+            float aoMin = aoQ == 1u ? 0.35 : 0.22;
+            float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+31u);
+            Hit h = traceScene(origin,direction,aoDist,false,seed);
+            occlusion = h.distance < 0 ? 1.0 : lerp(aoMin,1.0,h.distance/aoDist);
+        }
     }
-    if (schedule(pixel,3,4)) {
+    if (giQ > 0u && schedule(pixel,3,4)) {
+        float giDist = giQ == 1u ? 32.0 : 250.0;
         float3 direction = cosineSample(n,s.geometry_tangent,frameSeed+83u);
-        diffuse = bounce(origin,direction,seed);
+        diffuse = shadeRay(origin,direction,traceScene(origin,direction,giDist,false,seed));
+        if (giQ == 3u) {
+            float3 dir2 = cosineSample(n,s.geometry_tangent,frameSeed+131u);
+            diffuse = 0.5 * (diffuse + shadeRay(origin,dir2,traceScene(origin,dir2,giDist,false,seed+11u)));
+        }
     }
 #endif
     float3 f = indirectFresnel(s,nv);

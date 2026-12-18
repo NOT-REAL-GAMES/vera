@@ -256,10 +256,27 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #endif
         return;
     }
+#if VERA_VOXELS
+    if (primitive == VOXEL_HORIZON_VISIBILITY_ID) {
+#if VERA_RESTIR_GI
+        if (writesGI(pixel)) nextGI[giIndex(pixel)] = (PackedGI)0;
+#endif
+        float3 radiance = shadeVoxelHorizonRadiance(int2(pixel));
+#if VERA_KRU
+        targetColor[pixel] = kruSource(radiance, 0, 0);
+#else
+        targetColor[pixel] = float4(displayColor(radiance), 1);
+#endif
+        return;
+    }
+#endif
     float3 n,t,b;
     Varying a = reconstructSurface(primitive,float4(float2(pixel)+0.5,0,1),n,t,b);
     float3 v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
     Surface s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+#if VERA_VOXELS
+    voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
     n = s.geometry_normal;
     t = s.geometry_tangent;
     float3 origin = a.world+s.offsetNormal*0.003;
@@ -295,22 +312,38 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float directNoise = 0;
 #endif
 #endif
+    uint shQ = rtQuality(0), rfQ = rtQuality(1), aoQ = rtQuality(2), giQ = rtQuality(3);
     float3 diffuse = (1-f)*(s.base_weight*s.base_color)*(1-s.base_metalness);
     float3 lit = direct(s,v,sunDirection())*sunlight();
     float3 emission = s.emission_color*s.emission_luminance;
 #if VERA_NIGHT_COMPUTE && VERA_OPT_MOON
-    if (moonBlocked) lit = 0;
+    if (shQ > 0u && moonBlocked) lit = 0;
 #else
-    if (dot(n,sunDirection())>0) {
+    if (shQ > 0u && dot(n,sunDirection())>0) {
 #if VERA_NIGHT_COMPUTE
         rayCount(2);
 #endif
+        if (shQ == 3u) {
+            uint shSeed = hash32(seed + camera.controls.y * 0x9e3779b9u);
+            float3 s0 = jitterSunDirection(sunDirection(), shSeed + 101u);
+            float3 s1 = jitterSunDirection(sunDirection(), shSeed + 211u);
 #if VERA_RESTIR_FAST || VERA_POINT_LIGHTS
-        if (occludedGI(origin,sunDirection(),500))
+            float v0 = occludedGI(origin,s0,500) ? 0.0 : 1.0;
+            float v1 = occludedGI(origin,s1,500) ? 0.0 : 1.0;
 #else
-        if (traceScene(origin,sunDirection(),500,true,seed).distance>=0)
+            float v0 = traceScene(origin,s0,500,true,seed).distance >= 0 ? 0.0 : 1.0;
+            float v1 = traceScene(origin,s1,500,true,seed+1u).distance >= 0 ? 0.0 : 1.0;
 #endif
-            lit = 0;
+            lit *= 0.5 * (v0 + v1);
+        } else {
+            float shDist = shQ == 1u ? 64.0 : 500.0;
+#if VERA_RESTIR_FAST || VERA_POINT_LIGHTS
+            if (occludedGI(origin,sunDirection(),shDist))
+#else
+            if (traceScene(origin,sunDirection(),shDist,true,seed).distance>=0)
+#endif
+                lit = 0;
+        }
     }
 #endif
     lit += emission;
@@ -318,8 +351,19 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     lit += local;
 #endif
 #if VERA_INDEPENDENT_AO
-    Hit ao = traceScene(origin,aoDir,1.3,false,seed);
-    diffuse *= ao.distance<0 ? 1 : lerp(0.22,1.0,ao.distance/1.3);
+    if (aoQ == 2u) {
+        Hit ao = traceScene(origin,aoDir,1.3,false,seed);
+        diffuse *= ao.distance<0 ? 1 : lerp(0.22,1.0,ao.distance/1.3);
+    } else if (aoQ == 1u) {
+        Hit ao = traceScene(origin,aoDir,0.8,false,seed);
+        diffuse *= ao.distance<0 ? 1 : lerp(0.35,1.0,ao.distance/0.8);
+    } else if (aoQ == 3u) {
+        Hit a0 = traceScene(origin,aoDir,2.0,false,seed);
+        Hit a1 = traceScene(origin,cosineSample(n,t,hash32(seed+camera.controls.y*0x85ebca6bu)+71u),2.0,false,seed+7u);
+        float v0 = a0.distance<0 ? 1.0 : lerp(0.18,1.0,a0.distance/2.0);
+        float v1 = a1.distance<0 ? 1.0 : lerp(0.18,1.0,a1.distance/2.0);
+        diffuse *= 0.5 * (v0 + v1);
+    }
 #endif
 
     // Finish both closest-hit queries before fetching either hit's materials.
@@ -327,33 +371,43 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     // Group by octant before the first secondary traversal.
     ReorderThread(uint(reflDir.x<0) | (uint(reflDir.y<0)<<1) | (uint(reflDir.z<0)<<2),3u);
 #endif
+    float3 ambientFallback = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5))*gain(camera.extras.w);
 #if !(VERA_NIGHT_COMPUTE && VERA_OPT_ROUGH)
-#if VERA_NIGHT_COMPUTE && VERA_OPT_ZERO
     Hit reflHit = {-1.0,0u,float2(0)};
-    if (any(f != 0)) {
+    bool tracedRefl = false;
+#if VERA_NIGHT_COMPUTE && VERA_OPT_ZERO
+    if (rfQ > 0u && any(f != 0) && (rfQ > 1u || s.specular_roughness < 0.45)) {
         rayCount(0);
-        reflHit = traceScene(origin,reflDir,250,false,seed);
+        float rfDist = rfQ == 1u ? 48.0 : (rfQ == 3u ? 500.0 : 250.0);
+        reflHit = traceScene(origin,reflDir,rfDist,false,seed);
+        tracedRefl = true;
     } else rayCount(5);
 #else
+    if (rfQ > 0u && (rfQ > 1u || s.specular_roughness < 0.45)) {
 #if VERA_NIGHT_COMPUTE
-    rayCount(0);
+        rayCount(0);
 #endif
-    Hit reflHit = traceScene(origin,reflDir,250,false,seed);
+        float rfDist = rfQ == 1u ? 48.0 : (rfQ == 3u ? 500.0 : 250.0);
+        reflHit = traceScene(origin,reflDir,rfDist,false,seed);
+        tracedRefl = true;
+    }
 #endif
 #endif
+    Hit giHit = {-1.0,0u,float2(0)};
 #if VERA_NIGHT_COMPUTE && VERA_OPT_ZERO
     // Skipped pixels still contribute to DI but cannot affect GI history.
-    bool traceDiffuse = writesGI(pixel) || any(diffuse != 0);
-    Hit giHit = {-1.0,0u,float2(0)};
+    bool traceDiffuse = (giQ > 0u) && (writesGI(pixel) || any(diffuse != 0));
     if (traceDiffuse) {
         rayCount(1);
-        giHit = traceScene(origin,giDir,250,false,seed);
+        giHit = traceScene(origin,giDir,giQ == 1u ? 32.0 : 250.0,false,seed);
     } else rayCount(6);
 #else
+    if (giQ > 0u) {
 #if VERA_NIGHT_COMPUTE
-    rayCount(1);
+        rayCount(1);
 #endif
-    Hit giHit = traceScene(origin,giDir,250,false,seed);
+        giHit = traceScene(origin,giDir,giQ == 1u ? 32.0 : 250.0,false,seed);
+    }
 #endif
 #if VERA_SER_MODE == 2
 #if VERA_ACTORS
@@ -366,10 +420,20 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     ReorderThread(uint(reflHit.distance>=0) | (uint(giHit.distance>=0)<<1),2u);
 #endif
 #if !(VERA_NIGHT_COMPUTE && VERA_OPT_ROUGH)
-    float3 reflection = shadeRay(origin,reflDir,reflHit);
+    float3 reflection;
+    if (tracedRefl) {
+        reflection = shadeRay(origin,reflDir,reflHit);
+        if (rfQ == 3u && s.specular_roughness > 0.08) {
+            float3 reflDir2 = safeNormal(lerp(r,cosineSample(n,t,hash32(seed+camera.controls.y*0x45d9f3bu)+19u),sq(s.specular_roughness)),r);
+            Hit refl2 = traceScene(origin,reflDir2,500,false,seed+5u);
+            reflection = 0.5 * (reflection + shadeRay(origin,reflDir2,refl2));
+        }
+    } else {
+        reflection = lerp(.42*sky(r),ambientFallback,s.specular_roughness);
+    }
 #endif
 #if VERA_NIGHT_COMPUTE && VERA_OPT_ZERO
-    if (!traceDiffuse) {
+    if (!traceDiffuse && giQ > 0u) {
 #if VERA_KRU
         storeRayGuide(pixel,stochasticLocal+roughWeight*reflection*f,s.base_color,n,a.material,a.world);
         targetColor[pixel] = kruSource(reflection*f+lit,reactive,directNoise);
@@ -379,6 +443,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         return;
     }
 #endif
+    float3 gi;
 #if VERA_POINT_LIGHTS
 #if VERA_SER_MODE == 7
     // Finish reflection first. Only the combined base crosses the GI reorder.
@@ -390,55 +455,119 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #endif
     ReorderThread(giClass,2u);
 #endif
-    float3 hitNormal, hitDiffuse;
-    float3 gi = shadeRay(origin,giDir,giHit,hitNormal,hitDiffuse);
-    // Connect only a finite diffuse hit to a lamp. Store the resulting
-    // incident radiance in the ordinary GI path, before AO or tone mapping.
     float3 bounced = 0;
 #if VERA_NIGHT_COMPUTE && VERA_OPT_BOUNCE
     DeferredShadow shadow = (DeferredShadow)0;
 #endif
-    if (giHit.distance>=0 && any(diffuse*hitDiffuse>0)) {
+    if (giQ > 0u) {
+        float3 hitNormal, hitDiffuse;
+        gi = shadeRay(origin,giDir,giHit,hitNormal,hitDiffuse);
+        // Connect only a finite diffuse hit to a lamp. Store the resulting
+        // incident radiance in the ordinary GI path, before AO or tone mapping.
+        if (giHit.distance>=0 && any(diffuse*hitDiffuse>0)) {
 #if VERA_ACTORS
-        float3 geometric = hitGeometricNormalFor(giHit.primitive);
+            float3 geometric = hitGeometricNormalFor(giHit.primitive);
 #else
-        float3 geometric = unpackOct(attributes[giHit.primitive].normals.w);
+            float3 geometric = unpackOct(attributes[giHit.primitive].normals.w);
 #endif
-        if (dot(geometric,giDir)>0) geometric = -geometric;
+            if (dot(geometric,giDir)>0) geometric = -geometric;
 #if VERA_NIGHT_COMPUTE && VERA_OPT_BOUNCE
-        bounced = hitDiffuse * bounceLighting(origin+giDir*giHit.distance,hitNormal,geometric,seed,shadow);
+            bounced = hitDiffuse * bounceLighting(origin+giDir*giHit.distance,hitNormal,geometric,seed,shadow);
 #else
-        bounced = hitDiffuse * bounceLighting(origin+giDir*giHit.distance,hitNormal,geometric,seed);
-        gi += bounced;
+            bounced = hitDiffuse * bounceLighting(origin+giDir*giHit.distance,hitNormal,geometric,seed);
+            gi += bounced;
 #endif
+        }
+        if (giQ == 3u) {
+            float3 giDir2 = cosineSample(n,t,hash32(seed+camera.controls.y*0x27d4eb2du)+53u);
+            Hit gi2 = traceScene(origin,giDir2,250,false,seed+11u);
+            gi = 0.5 * (gi + shadeRay(origin,giDir2,gi2));
+        }
+    } else {
+        gi = ambientFallback;
     }
 #else
-    float3 gi = shadeRay(origin,giDir,giHit);
+    if (giQ > 0u) {
+        gi = shadeRay(origin,giDir,giHit);
+        if (giQ == 3u) {
+            float3 giDir2 = cosineSample(n,t,hash32(seed+camera.controls.y*0x27d4eb2du)+53u);
+            Hit gi2 = traceScene(origin,giDir2,250,false,seed+11u);
+            gi = 0.5 * (gi + shadeRay(origin,giDir2,gi2));
+        }
+    } else {
+        gi = ambientFallback;
+    }
 #endif
 #if VERA_RESTIR_GI
-    float giNoise;
+    float giNoise = 0;
+    float3 result;
+    if (giQ > 0u) {
 #if VERA_SER_MODE == 7
-    float3 result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,primary,diffuse,giNoise,a.material);
+        result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,primary,diffuse,giNoise,a.material);
 #elif VERA_NIGHT_COMPUTE && VERA_OPT_BOUNCE
-    float3 result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,reflection*f+lit,diffuse,
-                               giNoise,a.material,shadow,bounced);
+        result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,reflection*f+lit,diffuse,
+                            giNoise,a.material,shadow,bounced);
 #else
-    float3 result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,reflection*f+lit,diffuse,
-                               giNoise,a.material);
+        result = resampleGI(pixel,a.world,origin,n,giDir,giHit,gi,seed,reflection*f+lit,diffuse,
+                            giNoise,a.material);
 #endif
+    } else {
+        if (aoQ == 1u) {
+            float d = traceScene(origin,giDir,0.8,false,seed).distance;
+            diffuse *= d < 0 ? 1.0 : lerp(0.35,1.0,saturate(d/0.8));
+        } else if (aoQ == 2u) {
+            float d = traceScene(origin,giDir,1.3,false,seed).distance;
+            diffuse *= d < 0 ? 1.0 : lerp(0.22,1.0,saturate(d/1.3));
+        } else if (aoQ == 3u) {
+            uint aoSeed = hash32(seed + camera.controls.y * 0x85ebca6bu);
+            float d1 = traceScene(origin,cosineSample(n,t,aoSeed+31u),2.0,false,seed+3u).distance;
+            float d2 = traceScene(origin,cosineSample(n,t,aoSeed+71u),2.0,false,seed+7u).distance;
+            float a1 = d1 < 0 ? 1.0 : lerp(0.18,1.0,saturate(d1/2.0));
+            float a2 = d2 < 0 ? 1.0 : lerp(0.18,1.0,saturate(d2/2.0));
+            diffuse *= 0.5 * (a1 + a2);
+        }
+        result = diffuse*gi+reflection*f+lit;
+    }
 #if !VERA_KRU
-    targetColor[pixel] = float4(result,1);
+    targetColor[pixel] = float4(giQ > 0u ? result : displayColor(result),1);
 #endif
 #else
 #if !VERA_INDEPENDENT_AO
     // AO measures the first 1.3 m along the same cosine-weighted diffuse ray.
-    diffuse *= giHit.distance < 0 ? 1 : lerp(0.22,1.0,saturate(giHit.distance/1.3));
+    if (aoQ == 2u) {
+        float d = giQ > 0u ? giHit.distance : traceScene(origin,giDir,1.3,false,seed).distance;
+        diffuse *= d < 0 ? 1 : lerp(0.22,1.0,saturate(d/1.3));
+    } else if (aoQ == 1u) {
+        float d = giQ > 0u ? giHit.distance : traceScene(origin,giDir,0.8,false,seed).distance;
+        diffuse *= d < 0 ? 1 : lerp(0.35,1.0,saturate(d/0.8));
+    } else if (aoQ == 3u) {
+        uint aoSeed = hash32(seed + camera.controls.y * 0x85ebca6bu);
+        float d1 = traceScene(origin,cosineSample(n,t,aoSeed+31u),2.0,false,seed+3u).distance;
+        float d2 = traceScene(origin,cosineSample(n,t,aoSeed+71u),2.0,false,seed+7u).distance;
+        float a1 = d1 < 0 ? 1.0 : lerp(0.18,1.0,saturate(d1/2.0));
+        float a2 = d2 < 0 ? 1.0 : lerp(0.18,1.0,saturate(d2/2.0));
+        if (giQ > 0u) {
+            float a0 = giHit.distance < 0 ? 1.0 : lerp(0.18,1.0,saturate(giHit.distance/2.0));
+            diffuse *= (a0 + a1 + a2) * (1.0 / 3.0);
+        } else {
+            diffuse *= 0.5 * (a1 + a2);
+        }
+    }
 #endif
 #if VERA_KRU
     float3 result = diffuse*gi+reflection*f+lit;
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        result = voxelApplyHorizonHaze(a.world, result);
+#endif
     float giNoise = .8*kruLuma(diffuse*gi)/(.01+kruLuma(result));
 #else
-    targetColor[pixel] = float4(displayColor(diffuse*gi+reflection*f+lit),1);
+    float3 coherentOut = diffuse*gi+reflection*f+lit;
+#if VERA_VOXELS
+    if (voxelLodFadeEnabled() && voxelUniforms.horizonEnabled != 0u)
+        coherentOut = voxelApplyHorizonHaze(a.world, coherentOut);
+#endif
+    targetColor[pixel] = float4(displayColor(coherentOut),1);
 #endif
 #endif
 #if VERA_KRU

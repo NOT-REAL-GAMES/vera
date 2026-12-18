@@ -245,26 +245,38 @@ void stageTrace(uint3 id:SV_DispatchThreadID){
         float3 p=world(px,z);
         float3 v=normalize(f.eye.xyz-p),n=norm(surf,p,v);
         float3 start=p+n*.007;
-        if(((f.state.z&1)!=0)&&dot(n,f.sun.xyz)>0){
-            RayDesc r={start,.002,f.sun.xyz,3000.};
+        uint shQ=(f.state.z>>4u)&3u, rfQ=(f.state.z>>6u)&3u, aoQ=(f.state.z>>8u)&3u, giQ=(f.state.z>>10u)&3u;
+        if(((f.state.z&1)!=0)&&shQ>0u&&dot(n,f.sun.xyz)>0){
+            float shMax = shQ==1u ? 120. : 3000.;
+            RayDesc r={start,.002,f.sun.xyz,shMax};
             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
             q.TraceRayInline(scene,0,255,r);
             STAGE_PROCEED(q)
             light.bounce.w=q.CommittedStatus()==COMMITTED_TRIANGLE_HIT?0.:1.;
         }
-        if((f.state.z&12)!=0){
+        if(((f.state.z&12)!=0)&&(aoQ>0u||giQ>0u)){
             float a=frac(52.982*frac(dot(float2(px),float2(.06711056,.00583715)))+f.state.w*.618034);
             float t=frac(7.39*a)*.88;
             float3 x=normalize(cross(n,abs(n.y)>.92?float3(1,0,0):float3(0,1,0)));
             float3 d=normalize(n*sqrt(1.-t)+sqrt(t)*(cos(a*6.283)*x+sin(a*6.283)*cross(n,x)));
+            float maxD = giQ==0u ? (aoQ==1u ? 0.8 : (aoQ==3u ? 2.0 : 1.3)) : (giQ==1u ? 8. : 20.);
             float dist;
-            float3 incoming=trace(start,d,20,dist);
-            if((f.state.z&8)!=0)light.bounce.rgb=.21*min(incoming,1.2);
-            if((f.state.z&4)!=0)light.reflected.w=.48+.52*saturate(dist*1.25);
+            float3 incoming=trace(start,d,maxD,dist);
+            if(((f.state.z&8)!=0)&&giQ>0u){
+                if(giQ==3u){
+                    float a2=frac(a+.5), t2=frac(7.39*a2)*.88;
+                    float3 d2=normalize(n*sqrt(1.-t2)+sqrt(t2)*(cos(a2*6.283)*x+sin(a2*6.283)*cross(n,x)));
+                    float dist2;
+                    incoming=.5*(incoming+trace(start,d2,20.,dist2));
+                }
+                light.bounce.rgb=.21*min(incoming,1.2);
+            }
+            if(((f.state.z&4)!=0)&&aoQ>0u)light.reflected.w=.48+.52*saturate(dist*1.25);
         }
-        if((f.state.z&2)!=0){
+        if(((f.state.z&2)!=0)&&rfQ>0u){
             float dist;
-            light.reflected.rgb=trace(start,reflect(-v,n),500,dist);
+            float rfMax = rfQ==1u ? 80. : (rfQ==3u ? 800. : 500.);
+            light.reflected.rgb=trace(start,reflect(-v,n),rfMax,dist);
             if((surf.z&1)!=0){
                 float3 ground=trace(p-.018*n,refract(-v,n,.75),32,dist);
                 light.bounce.rgb=lerp(float3(.012,.29,.28),ground,exp(-dist*float3(.72,.29,.22)));
