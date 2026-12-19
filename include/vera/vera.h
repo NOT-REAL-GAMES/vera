@@ -131,6 +131,8 @@ typedef struct VeraFrame {
     VkImage destination; // optional transfer destination, same queue family and resolution
     VkImageLayout initial_layout, final_layout;
     VkSemaphore wait_binary, signal_binary;
+    double eye64[3], target64[3];
+    uint32_t has_camera64; // non-zero selects eye64/target64 for floating-origin precision
 } VeraFrame;
 typedef struct VeraTicket {
     uint64_t value;

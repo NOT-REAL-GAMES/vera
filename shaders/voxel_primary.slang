@@ -45,7 +45,7 @@ VoxelPrimaryOut fsVoxelPrimary(float4 coord : SV_Position) {
 
     // Compute L4 clipmap AABB entry/exit (dithered inward across a 48 m XZ skirt for seamless horizon handoff)
     VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
-    float3 outerMin = float3(outer.originBrick) * outer.brickSize;
+    float3 outerMin = outer.originRel;
     float3 outerMax = outerMin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * outer.brickSize;
     float3 handoffMin = outerMin;
     float3 handoffMax = outerMax;

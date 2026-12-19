@@ -70,7 +70,7 @@ float3 voxelApplyHorizonHaze(float3 hitPos, float3 lit) {
     float3 sunDir = sunDirection();
     float3 horizonSky = sceneColor(float3(0.63, 0.76, 0.89));
     float dFog = dist - 480.0;
-    float heightAtten = exp(-max(0.0, hitPos.y + 10.0) * 0.008);
+    float heightAtten = exp(-max(0.0, hitPos.y + voxelUniforms.originY + 10.0) * 0.008);
     float fog = 1.0 - exp(-dFog * 0.00022 * (0.55 + 0.45 * heightAtten));
     float edgeFade = smoothstep(voxelUniforms.horizonMaxDist * 0.50, voxelUniforms.horizonMaxDist * 0.90, dist);
     fog = saturate(max(fog, edgeFade));

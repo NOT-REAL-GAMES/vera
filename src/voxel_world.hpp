@@ -45,8 +45,10 @@ struct VoxelLevelInfo {
     float invBrickSize = 1.0f;
     uint32_t dirOffset = 0;
     uint32_t pad = 0;
+    float originRel[3]{};
+    float pad2 = 0.0f;
 };
-static_assert(sizeof(VoxelLevelInfo) == 32);
+static_assert(sizeof(VoxelLevelInfo) == 48);
 
 struct VoxelHorizonRing {
     int32_t originCell[2]{};
@@ -56,8 +58,10 @@ struct VoxelHorizonRing {
     uint32_t baseOffset = 0;
     uint32_t mipOffset = 0;
     uint32_t pad = 0;
+    float originRelXZ[2]{};
+    float pad2[2]{};
 };
-static_assert(sizeof(VoxelHorizonRing) == 32);
+static_assert(sizeof(VoxelHorizonRing) == 48);
 
 struct VoxelUniforms {
     VoxelLevelInfo levels[VOXEL_LEVELS]{};
@@ -71,8 +75,10 @@ struct VoxelUniforms {
     float horizonMaxHeight = 160.0f;
     float horizonWaterLevel = -2.25f;
     uint32_t horizonEnabled = 1u;
+    float originMod[3]{}; // camera origin mod 256 for world-locked UVs
+    float originY = 0.0f; // camera origin world Y for heightfield/haze
 };
-static_assert(sizeof(VoxelUniforms) == 1664);
+static_assert(sizeof(VoxelUniforms) == 1856);
 
 struct VoxelMaterial {
     float baseRough[4]{}; // rgb = linear base color, a = roughness
@@ -196,8 +202,9 @@ struct VoxelWorldGPU {
     // Advance live toroidal clipmap & horizon ring streaming around camera position eye,
     // recording any GPU staging uploads + pipeline barriers onto cmd for frame slot.
     // Returns true if any GPU copies were recorded.
-    bool updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, vec3 eye, bool cameraCut);
+    bool updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, glm::dvec3 eye, bool cameraCut);
     void updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
+                        glm::dvec3 cameraOrigin = glm::dvec3(0.0),
                         bool prepassEnabled = false, bool horizonEnabled = true,
                         uint32_t lodFadeFlags = 1u);
     bool setGenerator(const VeraVoxelGenerator *gen);

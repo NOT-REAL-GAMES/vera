@@ -38,6 +38,8 @@ struct VoxelLevelInfo {
     float invBrickSize;
     uint dirOffset;
     uint pad;
+    float3 originRel;
+    float pad2;
 };
 
 struct VoxelHorizonRing {
@@ -48,6 +50,8 @@ struct VoxelHorizonRing {
     uint baseOffset;
     uint mipOffset;
     uint pad;
+    float2 originRelXZ;
+    float2 pad2;
 };
 
 struct VoxelUniforms {
@@ -62,6 +66,8 @@ struct VoxelUniforms {
     float horizonMaxHeight;
     float horizonWaterLevel;
     uint horizonEnabled;
+    float3 originMod;
+    float originY;
 };
 
 struct VoxelMaterial {
@@ -112,12 +118,13 @@ float3 voxelFaceNormal(uint face) {
 }
 
 void voxelFaceBasis(uint face, float3 worldPos, out float3 t, out float3 b, out float2 uv) {
-    if (face == 0u)      { t = float3(0,0,-1); b = float3(0,1,0); uv = worldPos.zy; }
-    else if (face == 1u) { t = float3(0,0, 1); b = float3(0,1,0); uv = worldPos.zy; }
-    else if (face == 2u) { t = float3(1,0, 0); b = float3(0,0,1); uv = worldPos.xz; }
-    else if (face == 3u) { t = float3(1,0, 0); b = float3(0,0,-1); uv = worldPos.xz; }
-    else if (face == 4u) { t = float3(1,0, 0); b = float3(0,1,0); uv = worldPos.xy; }
-    else                 { t = float3(-1,0,0); b = float3(0,1,0); uv = worldPos.xy; }
+    float3 p = worldPos + voxelUniforms.originMod;
+    if (face == 0u)      { t = float3(0,0,-1); b = float3(0,1,0); uv = p.zy; }
+    else if (face == 1u) { t = float3(0,0, 1); b = float3(0,1,0); uv = p.zy; }
+    else if (face == 2u) { t = float3(1,0, 0); b = float3(0,0,1); uv = p.xz; }
+    else if (face == 3u) { t = float3(1,0, 0); b = float3(0,0,-1); uv = p.xz; }
+    else if (face == 4u) { t = float3(1,0, 0); b = float3(0,1,0); uv = p.xy; }
+    else                 { t = float3(-1,0,0); b = float3(0,1,0); uv = p.xy; }
 }
 
 float3 voxelSafeInvDir(float3 d) {
@@ -192,7 +199,7 @@ uint voxelDesiredLodDithered(float t, float coneSpread, float coneFactor) {
 uint voxelFindContainingLod(float3 p, uint minLod) {
     for (uint l = minLod; l < voxelUniforms.numLevels; ++l) {
         VoxelLevelInfo lv = voxelUniforms.levels[l];
-        float3 bmin = float3(lv.originBrick) * lv.brickSize;
+        float3 bmin = lv.originRel;
         float3 bmax = bmin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
         if (all(p >= bmin) && all(p < bmax)) return l;
     }
@@ -202,7 +209,7 @@ uint voxelFindContainingLod(float3 p, uint minLod) {
 uint voxelFindContainingLodDithered(float3 p, uint minLod, float uBox) {
     for (uint l = minLod; l < voxelUniforms.numLevels; ++l) {
         VoxelLevelInfo lv = voxelUniforms.levels[l];
-        float3 bmin = float3(lv.originBrick) * lv.brickSize;
+        float3 bmin = lv.originRel;
         float3 bmax = bmin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * lv.brickSize;
         if (l + 1u < voxelUniforms.numLevels && uBox > 0.0) {
             float3 margin = float3(VOXEL_BOX_SKIRT_XZ, VOXEL_BOX_SKIRT_Y, VOXEL_BOX_SKIRT_XZ) * (uBox * lv.brickSize);
@@ -379,7 +386,7 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     int3 stepPos = max(step, int3(0));
 
     VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
-    float3 outerMin = float3(outer.originBrick) * outer.brickSize;
+    float3 outerMin = outer.originRel;
     float3 outerMax = outerMin + float3(VOXEL_GRID_X, VOXEL_GRID_Y, VOXEL_GRID_Z) * outer.brickSize;
     float tOuter0, tOuter1;
     uint outerFace;
@@ -403,7 +410,7 @@ VoxelHit voxelTrace(float3 origin, float3 dir, float tMin, float tMax, float con
     for (int lodIter = 0; lodIter < 8 && lod < voxelUniforms.numLevels && t < tEnd; ++lodIter) {
         bool promoted = false;
         VoxelLevelInfo lv = voxelUniforms.levels[lod];
-        float3 lvMin = float3(lv.originBrick) * lv.brickSize;
+        float3 lvMin = lv.originRel;
         float3 tDelta = voxelDeltaT(lv.brickSize, dir, invDir);
         float lodPromoteT = (coneSpread > 0.0 && lod + 1u < voxelUniforms.numLevels)
                             ? (lv.voxelSize * 2.0 * coneFactor / coneSpread) : 1e30;
@@ -603,7 +610,7 @@ uint voxelHorizonMipOffset(uint mip) {
 uint voxelHorizonSelectRing(float2 xz) {
     [unroll] for (uint r = 0u; r < VOXEL_HORIZON_RINGS; ++r) {
         VoxelHorizonRing rg = voxelUniforms.horizonRings[r];
-        float2 center = (float2(rg.originCell) + float(VOXEL_HORIZON_SIZE / 2u)) * rg.cellSize;
+        float2 center = rg.originRelXZ + float(VOXEL_HORIZON_SIZE / 2u) * rg.cellSize;
         float2 d = abs(xz - center);
         if (max(d.x, d.y) < rg.halfExtent)
             return r;
@@ -613,7 +620,7 @@ uint voxelHorizonSelectRing(float2 xz) {
 
 float voxelHorizonSampleHeight(uint ring, float2 xz, out uint outMat) {
     VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
-    float2 f = xz * rg.invCellSize - float2(rg.originCell);
+    float2 f = (xz - rg.originRelXZ) * rg.invCellSize;
     f = clamp(f, float2(0.0), float2(float(VOXEL_HORIZON_SIZE - 2) + 0.999));
     int2 c = int2(floor(f));
     float2 uv = f - float2(c);
@@ -654,12 +661,14 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
     if (voxelUniforms.horizonEnabled == 0u || tMin >= tMax)
         return miss;
 
+    float originY = voxelUniforms.originY;
+    float maxHRel = voxelUniforms.horizonMaxHeight - originY;
     float t = tMin;
     float yStart = origin.y + dir.y * t;
-    if (yStart > voxelUniforms.horizonMaxHeight) {
+    if (yStart > maxHRel) {
         if (dir.y >= -1e-6)
             return miss; // Above all terrain and heading up/flat -> instant sky!
-        t = max(t, (voxelUniforms.horizonMaxHeight - origin.y) / dir.y);
+        t = max(t, (maxHRel - origin.y) / dir.y);
         if (t >= tMax)
             return miss;
     }
@@ -676,7 +685,7 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
         if (t >= tMax)
             break;
         float3 p = origin + dir * t;
-        if (p.y > voxelUniforms.horizonMaxHeight && dir.y >= 0.0)
+        if (p.y > maxHRel && dir.y >= 0.0)
             break;
 
         uint r = voxelHorizonSelectRing(p.xz);
@@ -689,12 +698,12 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
 
         VoxelHorizonRing rg = voxelUniforms.horizonRings[r];
         float s = rg.cellSize;
-        float2 f = p.xz * rg.invCellSize - float2(rg.originCell);
+        float2 f = (p.xz - rg.originRelXZ) * rg.invCellSize;
         int2 c = clamp(int2(floor(f)), int2(0), int2(int(VOXEL_HORIZON_SIZE) - 2));
 
         uint mipCells = 1u << mip;
         int2 mc = c >> int(mip);
-        float2 cellMin = float2(rg.originCell + (mc << int(mip))) * s;
+        float2 cellMin = rg.originRelXZ + float2(mc << int(mip)) * s;
         float2 cellMax = cellMin + float(mipCells) * s;
 
         float tx = (dir.x > 1e-7) ? ((cellMax.x - origin.x) * invDirXZ.x)
@@ -704,8 +713,8 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
         float tExit = min(min(tx, tz), tMax);
         float tNext = max(tExit, t + max(1e-3, s * 1e-4));
 
-        float y0 = origin.y + dir.y * t;
-        float y1 = origin.y + dir.y * tNext;
+        float y0 = origin.y + dir.y * t + originY;
+        float y1 = origin.y + dir.y * tNext + originY;
         float yMin = min(y0, y1);
 
         if (mip > 0u) {
@@ -750,11 +759,11 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
             float tMid = 0.5 * (t + tNext);
             float3 pMid = origin + dir * tMid;
             float2 uvM = saturate((pMid.xz - cellMin) * rg.invCellSize);
-            float fM = pMid.y - lerp(lerp(h00, h10, uvM.x), lerp(h01, h11, uvM.x), uvM.y);
+            float fM = (pMid.y + originY) - lerp(lerp(h00, h10, uvM.x), lerp(h01, h11, uvM.x), uvM.y);
 
             float3 p1 = origin + dir * tNext;
             float2 uv1 = saturate((p1.xz - cellMin) * rg.invCellSize);
-            float f1 = p1.y - lerp(lerp(h00, h10, uv1.x), lerp(h01, h11, uv1.x), uv1.y);
+            float f1 = (p1.y + originY) - lerp(lerp(h00, h10, uv1.x), lerp(h01, h11, uv1.x), uv1.y);
 
             if (fM <= 0.0 || f1 <= 0.0) {
                 float ta = (fM <= 0.0) ? t : tMid;
@@ -763,7 +772,7 @@ VoxelHorizonHit voxelTraceHorizon(float3 origin, float3 dir, float tMin, float t
                     float tc = 0.5 * (ta + tb);
                     float3 pc = origin + dir * tc;
                     float2 uvc = saturate((pc.xz - cellMin) * rg.invCellSize);
-                    float fc = pc.y - lerp(lerp(h00, h10, uvc.x), lerp(h01, h11, uvc.x), uvc.y);
+                    float fc = (pc.y + originY) - lerp(lerp(h00, h10, uvc.x), lerp(h01, h11, uvc.x), uvc.y);
                     if (fc <= 0.0) tb = tc; else ta = tc;
                 }
                 float tHit = 0.5 * (ta + tb);
@@ -793,14 +802,15 @@ float voxelHorizonSunShadow(float3 hitPos, float3 sunDir, uint startRing) {
     float t = baseStep;
     [unroll] for (uint i = 0u; i < 10u; ++i) {
         float3 sp = hitPos + sunDir * t;
-        if (sp.y > voxelUniforms.horizonMaxHeight)
+        float spWorldY = sp.y + voxelUniforms.originY;
+        if (spWorldY > voxelUniforms.horizonMaxHeight)
             break;
         uint r = voxelHorizonSelectRing(sp.xz);
         if (r >= VOXEL_HORIZON_RINGS)
             break;
         uint mDummy;
         float h = voxelHorizonSampleHeight(r, sp.xz, mDummy);
-        float diff = sp.y - h;
+        float diff = spWorldY - h;
         vis = min(vis, saturate(0.5 + diff / max(t * 0.08, 1.0)));
         if (vis <= 0.02)
             return 0.0;
@@ -813,7 +823,7 @@ float voxelL4SkirtBlend(float3 worldPos) {
     if (!voxelLodFadeEnabled() || voxelUniforms.horizonEnabled == 0u)
         return 0.0;
     VoxelLevelInfo outer = voxelUniforms.levels[voxelUniforms.numLevels - 1u];
-    float2 outerMinXZ = float2(outer.originBrick.xz) * outer.brickSize;
+    float2 outerMinXZ = outer.originRel.xz;
     float2 outerMaxXZ = outerMinXZ + float2(VOXEL_GRID_X, VOXEL_GRID_Z) * outer.brickSize;
     float2 dEdge = min(worldPos.xz - outerMinXZ, outerMaxXZ - worldPos.xz);
     float edgeDist = min(dEdge.x, dEdge.y);
@@ -822,7 +832,7 @@ float voxelL4SkirtBlend(float3 worldPos) {
 
 float3 voxelHorizonSampleColor(uint ring, float2 xz, float3 n, uint mat) {
     VoxelHorizonRing rg = voxelUniforms.horizonRings[ring];
-    float2 f = xz * rg.invCellSize - float2(rg.originCell);
+    float2 f = (xz - rg.originRelXZ) * rg.invCellSize;
     f = clamp(f, float2(0.0), float2(float(VOXEL_HORIZON_SIZE - 2) + 0.999));
     int2 c = int2(floor(f));
     float2 uv = f - float2(c);

@@ -405,16 +405,39 @@ inline uint32_t horizonToroidalIndex(int32_t cx, int32_t cz) noexcept {
     return (tz << 8) | tx;
 }
 
-inline void computeIdealOriginBrick(vec3 eye, float invBrickSize, int32_t out[3]) noexcept {
+inline void computeIdealOriginBrick(glm::dvec3 eye, double invBrickSize, int32_t out[3]) noexcept {
     // Snap to 4-brick macro-cell boundaries so toroidal 4x4x4 macroOcc cells never alias across clipmap edges
     out[0] = (int32_t(std::floor(eye.x * invBrickSize)) - int32_t(VOXEL_GRID_X / 2)) & ~3;
     out[1] = (int32_t(std::floor(eye.y * invBrickSize)) - int32_t(VOXEL_GRID_Y / 2)) & ~3;
     out[2] = (int32_t(std::floor(eye.z * invBrickSize)) - int32_t(VOXEL_GRID_Z / 2)) & ~3;
 }
 
-inline void computeIdealHorizonOrigin(vec3 eye, float invCellSize, int32_t out[2]) noexcept {
+inline void computeIdealHorizonOrigin(glm::dvec3 eye, double invCellSize, int32_t out[2]) noexcept {
     out[0] = int32_t(std::floor(eye.x * invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
     out[1] = int32_t(std::floor(eye.z * invCellSize)) - int32_t(VOXEL_HORIZON_SIZE / 2);
+}
+
+inline void updateVoxelRelativeOrigins(VoxelUniforms &u, glm::dvec3 origin64) noexcept {
+    for (uint32_t l = 0; l < VOXEL_LEVELS; ++l) {
+        auto &lv = u.levels[l];
+        const double bs = double(lv.brickSize);
+        lv.originRel[0] = float(double(lv.originBrick[0]) * bs - origin64.x);
+        lv.originRel[1] = float(double(lv.originBrick[1]) * bs - origin64.y);
+        lv.originRel[2] = float(double(lv.originBrick[2]) * bs - origin64.z);
+    }
+    for (uint32_t r = 0; r < VOXEL_HORIZON_RINGS; ++r) {
+        auto &rg = u.horizonRings[r];
+        const double cs = double(rg.cellSize);
+        rg.originRelXZ[0] = float(double(rg.originCell[0]) * cs - origin64.x);
+        rg.originRelXZ[1] = float(double(rg.originCell[1]) * cs - origin64.z);
+    }
+    auto wrap256 = [](double v) -> float {
+        return float(v - std::floor(v * (1.0 / 256.0)) * 256.0);
+    };
+    u.originMod[0] = wrap256(origin64.x);
+    u.originMod[1] = wrap256(origin64.y);
+    u.originMod[2] = wrap256(origin64.z);
+    u.originY = float(origin64.y);
 }
 
 inline uint32_t sampleHorizonCell(const TerrainParams &tp, uint32_t r, float cellSize,
@@ -1050,6 +1073,7 @@ static VoxelWorldData generateProceduralVoxelWorldImpl(uint64_t seed, bool custo
 
     rebuildVoxelMacroOccupancy(data);
     generateHorizonRingsAt(tp, data, customCenter, center);
+    updateVoxelRelativeOrigins(data.uniforms, glm::dvec3(0.0));
 
     float eyeX = -tp.archCx * 1.4f + 16.0f;
     float eyeZ = -tp.archCz * 1.4f + 22.0f;
@@ -1172,6 +1196,7 @@ VoxelWorldData buildTestVoxelWorld() {
     setBrick(4, 20, 0, 0, occ, mats);
 
     rebuildVoxelMacroOccupancy(data);
+    updateVoxelRelativeOrigins(data.uniforms, glm::dvec3(0.0));
     data.uniforms.horizonEnabled = 0u;
     data.defaultEye = {0.5f, 3.0f, 6.0f};
     data.defaultTarget = {0.5f, 0.5f, 0.0f};
@@ -1935,7 +1960,7 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
     cpu.stats.vramBytes = vramBytes;
 }
 
-bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, vec3 eye, bool cameraCut) {
+bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t slot, glm::dvec3 eye, bool cameraCut) {
     if (!stream || !stream->enabled)
         return false;
 
@@ -2289,13 +2314,15 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
 }
 
 void VoxelWorldGPU::updateUniforms(uint32_t slot, float pixelAngle, float lodScale, float farPlane,
-                                   bool prepassEnabled, bool horizonEnabled, uint32_t lodFadeFlags) {
+                                   glm::dvec3 cameraOrigin, bool prepassEnabled, bool horizonEnabled,
+                                   uint32_t lodFadeFlags) {
     cpu.uniforms.pixelAngle = pixelAngle;
     cpu.uniforms.lodScale = lodScale;
     cpu.uniforms.farPlane = farPlane;
     cpu.uniforms.levels[0].pad = prepassEnabled ? 1u : 0u;
     cpu.uniforms.levels[1].pad = lodFadeFlags;
     cpu.uniforms.horizonEnabled = (horizonEnabled && cpu.horizonBase.size() >= VOXEL_HORIZON_TEXELS) ? 1u : 0u;
+    updateVoxelRelativeOrigins(cpu.uniforms, cameraOrigin);
     std::memcpy(uniformBuf[slot].mapped, &cpu.uniforms, sizeof(VoxelUniforms));
 }
 
