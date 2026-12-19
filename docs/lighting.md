@@ -83,7 +83,11 @@ Identical images are possible, but differences can occur at equal depth. Forward
 
 ## Clustered night lighting
 
-Use a scene with the NVIDIA coherent compute path, compact hit records, no transmissive surfaces or live graphs, resident assets, deferred shading and fixed full-rate RT. Unsupported configurations return an error. Existing daytime and route presets keep their defaults. The C++ interface accepts a span. The C functions are `vera_set_point_lights` and `vera_set_restir_di`.
+Use resident assets, deferred shading and ray tracing, at fixed full rate or with sparse RT. Scenes with compact hit records (no transmissive surfaces or live graphs) shade lamps in the compute kernels, with every variant below. Other scenes, such as `route.vera`, shade them in the fragment path at fixed full rate: one lamp per pixel chosen from its grid cell, with a shadow ray, and no lamp sample at the diffuse hit. That path excludes sparse RT, `VERA_RESTIR_DI`, `VERA_DI_REFERENCE` and `VERA_RESTIR_FAST`. Unsupported configurations return an error.
+
+Voxel worlds (`"voxels:<seed>"`) accept `VERA_POINT_LIGHTS` at full rate and with sparse RT, without the DI and GI resampling variants. Lamp positions are world coordinates in metres; the grid is anchored near the lamps so they stay precise far from the origin.
+
+`vera_set_daylight(v, 1)` keeps the sun and the day sky and adds the lamps to them; `vera_set_daylight(v, 0)` selects night exposure, sky and moonlight. It switches at a frame boundary without recompilation and cuts temporal history. Packs start at night and voxel worlds start in daylight. Calling `vera_set_point_lights` without the creation flag returns an error on every scene kind. Existing daytime and route presets keep their defaults. The C++ interface accepts a span. The C functions are `vera_set_point_lights` and `vera_set_restir_di`.
 
 ```cpp
 auto cfg = vera_default_config();
@@ -109,7 +113,7 @@ auto second = renderer.render(frame);
 renderer.wait(second.value);
 ```
 
-`VERA_POINT_LIGHTS` selects night exposure, sky and moonlight. Add `VERA_RESTIR_DI` at creation to allocate two 16-byte records per input pixel and prebuild both direct-light pipelines. Toggle at frame boundaries without recompilation. Disabling reuse at runtime keeps that allocation. Omit the flag at creation for the smaller memory footprint. `VERA_RESTIR_FAST` optionally resamples the shared diffuse bounce in either sampled mode. `VERA_DI_REFERENCE` requires shared GI and excludes `VERA_RESTIR_DI`.
+`VERA_POINT_LIGHTS` enables the lamps and, on packs, starts with night exposure, sky and moonlight. Add `VERA_RESTIR_DI` at creation to allocate two 16-byte records per input pixel and prebuild both direct-light pipelines. Toggle at frame boundaries without recompilation. Disabling reuse at runtime keeps that allocation. Omit the flag at creation for the smaller memory footprint. `VERA_RESTIR_FAST` optionally resamples the shared diffuse bounce in either sampled mode. `VERA_DI_REFERENCE` requires shared GI and excludes `VERA_RESTIR_DI`.
 
 Supply 0–65,535 lights in world metres. Each light has a center, positive finite radius and nonnegative linear RGB intensities. The tool format uses seven whitespace-separated numbers per line, with optional # comments. The integer light ID is the list index. A replacement copies the data, builds a new grid and retains earlier buffers for pending frames. Replacing the list, switching DI or cutting the camera resets history. The grid is intended for static rigs and occasional edits. Large or dense rigs can grow the 2 m cells to fit the memory budget. Every cell keeps all intersecting sources. The importance table assigns 10% of the probability to a uniform distribution to preserve support near cell boundaries.
 

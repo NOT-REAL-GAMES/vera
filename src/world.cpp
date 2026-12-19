@@ -127,6 +127,14 @@
 #include "fsMainRTActors.hpp"
 #include "fsGlassRT.hpp"
 #include "fsGlassRTActors.hpp"
+#include "fsDeferredRTLit.hpp"
+#include "fsDeferredRTActorsLit.hpp"
+#include "fsDayRTLit.hpp"
+#include "fsDayRTActorsLit.hpp"
+#include "fsArrayRTLit.hpp"
+#include "fsArrayAdaptiveLit.hpp"
+#include "fsGlassRTLit.hpp"
+#include "fsGlassRTActorsLit.hpp"
 #include "reconstructCS.hpp"
 #include "motionCS.hpp"
 #include "denoiseCS.hpp"
@@ -918,10 +926,13 @@ struct World::Impl {
         if (cfg.flags & VERA_SPARSE_RT)
             require(coarse->compactHits, "sparse RT requires a scene compatible with compact ray hits");
         // Report the lighting mode before the filter that depends on it.
-        if (cfg.flags & VERA_POINT_LIGHTS)
+        // Scenes without compact ray hits shade point lights in the fragment
+        // path: one lamp per pixel with a shadow ray, no resampling variants.
+        if ((cfg.flags & VERA_POINT_LIGHTS) &&
+            (cfg.flags & (VERA_RESTIR_FAST | VERA_RESTIR_DI | VERA_DI_REFERENCE | raygenFlags)))
             require(coarse->compactHits,
-                    "night lighting needs compact ray hits: a scene without transmission, coat, fuzz, "
-                    "thin film, subsurface or material graphs that fits the VRAM budget");
+                    "point-light DI and GI variants need compact ray hits: a scene without transmission, "
+                    "coat, fuzz, thin film, subsurface or material graphs that fits the VRAM budget");
         if (cfg.flags & VERA_DENOISE_RT)
             require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
         if (coarse->compactHits && cfg.temporal) {
@@ -1118,7 +1129,9 @@ struct World::Impl {
                 {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
         }
         if (lightGrid)
-            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                coarse->compactHits ? VK_SHADER_STAGE_COMPUTE_BIT
+                                                    : VK_SHADER_STAGE_FRAGMENT_BIT});
         if (directHistory)
             for (auto i : {21u, 22u})
                 bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
@@ -1335,6 +1348,7 @@ struct World::Impl {
     }
     void setupPipelines() {
         const auto targetFormat = config.temporal ? hdrFormat : colorFormat;
+        using Blob = std::span<const uint32_t>;
         VkVertexInputBindingDescription binding{0, sizeof(assets::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
         VkVertexInputAttributeDescription attrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
                                                      {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
@@ -1355,6 +1369,12 @@ struct World::Impl {
                 opaqueFragment = spv::fsArrayAdaptive;
             else if (rt)
                 opaqueFragment = spv::fsDeferredRT;
+            // Without compact hits the fragment shaders carry the point lights.
+            const bool lit = lightGrid && !coarse->compactHits;
+            if (lit)
+                opaqueFragment = hasActors() ? Blob(spv::fsDeferredRTActorsLit)
+                                 : texArray  ? Blob(spv::fsArrayAdaptiveLit)
+                                             : Blob(spv::fsDeferredRTLit);
             graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"},
                      {opaqueFragment, "fsDeferred"}, false, nullptr, false, true);
             if (coarse->compactHits)
@@ -1365,6 +1385,10 @@ struct World::Impl {
                     dayFragment = spv::fsDayRTActors;
                 else if (texArray)
                     dayFragment = spv::fsArrayRT;
+                if (lit)
+                    dayFragment = hasActors() ? Blob(spv::fsDayRTActorsLit)
+                                  : texArray  ? Blob(spv::fsArrayRTLit)
+                                              : Blob(spv::fsDayRTLit);
                 graphics(ctx, fullDay, layout, targetFormat, {spv::vsFull, "vsFull"},
                          {dayFragment, "fsDeferred"}, false, nullptr, false, true);
             }
@@ -1421,6 +1445,8 @@ struct World::Impl {
                 glassFragment = spv::fsGlassActors;
         } else if (rt)
             glassFragment = spv::fsGlassRT;
+        if (lightGrid && !coarse->compactHits)
+            glassFragment = hasActors() ? Blob(spv::fsGlassRTActorsLit) : Blob(spv::fsGlassRTLit);
         graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"}, {glassFragment, "fsGlass"}, false,
                  &vi);
         std::span<const uint32_t> probeFragment = spv::fsProbe;
@@ -2981,6 +3007,14 @@ struct World::Impl {
                 a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 a.clearValue.color = skyClear(!lamps, bool(filter));
+                if (lightGrid && !daylight) {
+                    // The night backdrop of the compute kernels, at mid elevation.
+                    const float night[3] = {.05f, .08f, .16f};
+                    for (int i = 0; i < 3; ++i) {
+                        const float x = std::pow(night[i], 2.2f);
+                        a.clearValue.color.float32[i] = filter ? x / (1.f - x) : night[i];
+                    }
+                }
                 auto z = a;
                 z.imageView = depth.view;
                 z.imageLayout = depthAttachment;

@@ -1,5 +1,7 @@
 // Point lights in a voxel world: no crash, visible light at the lamp, and the
-// day/night switch. Usage: vera-voxel-lights-test [gpu index] [image prefix]
+// day/night switch. With --pack FILE the same checks run on a mesh pack that
+// has no compact ray hits, where the fragment shaders carry the lights.
+// Usage: vera-voxel-lights-test [--pack FILE] [gpu index] [image prefix]
 #include <vera/vera.hpp>
 #include <charconv>
 #include <cmath>
@@ -95,6 +97,7 @@ double mean(const Image &image) {
     return sum / (3.0 * image.size());
 }
 
+bool pack = false;
 void run(VeraConfig cfg, const char *name, unsigned frames) {
     auto renderer = create(cfg);
     auto *v = renderer.get();
@@ -102,7 +105,13 @@ void run(VeraConfig cfg, const char *name, unsigned frames) {
     check(vera_route_camera(v, 0, &camera), vera_error());
     check(camera.vertical_fov == 68 && std::isfinite(camera.eye[0] + camera.target[0]) &&
               (camera.eye[0] != camera.target[0] || camera.eye[2] != camera.target[2]),
-          "invalid voxel route camera");
+          "invalid route camera");
+    if (pack) {
+        // Look at the white back wall of the test room, away from the glass.
+        const float eye[3] = {.5f, 1.6f, 4.5f}, target[3] = {.5f, 1.8f, -3};
+        std::copy_n(eye, 3, camera.eye);
+        std::copy_n(target, 3, camera.target);
+    }
 
     // Find the surface in the middle of the view and hang a red lamp in front of it.
     check(vera_set_daylight(v, 0), vera_error());
@@ -121,8 +130,9 @@ void run(VeraConfig cfg, const char *name, unsigned frames) {
     for (int i = 0; i < 3; ++i)
         lamp.position[i] = float(camera.eye[i] + forward[i] / length * std::max(.5, distance - 1.5));
     lamp.radius = 14;
-    lamp.intensity[0] = 220;
-    lamp.intensity[1] = lamp.intensity[2] = 8;
+    // The room's white wall saturates under the lamp that suits dark terrain.
+    lamp.intensity[0] = pack ? 30 : 220;
+    lamp.intensity[1] = lamp.intensity[2] = pack ? 1 : 8;
 
     check(vera_set_point_lights(v, &lamp, 1), vera_error());
     const auto lit = render(v, camera, frames);
@@ -158,6 +168,12 @@ int main(int argc, char **argv) try {
     cfg.width = width;
     cfg.height = height;
     cfg.scene = "voxels:1337";
+    if (argc > 2 && !std::strcmp(argv[1], "--pack")) {
+        pack = true;
+        cfg.scene = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc > 1) {
         auto end = argv[1] + std::strlen(argv[1]);
         auto result = std::from_chars(argv[1], end, cfg.gpu);
@@ -181,7 +197,8 @@ int main(int argc, char **argv) try {
         auto invalid = cfg;
         invalid.flags = base | VERA_POINT_LIGHTS | VERA_RESTIR_DI;
         Renderer refused(vera_create(&invalid), vera_destroy);
-        check(!refused && std::strstr(vera_error(), "voxel worlds"), "voxel DI variant accepted");
+        check(!refused && std::strstr(vera_error(), pack ? "compact ray hits" : "voxel worlds"),
+              "unsupported DI variant accepted");
     }
 
     auto full = cfg;
@@ -190,6 +207,16 @@ int main(int argc, char **argv) try {
     full.temporal = 4;
     full.jitter = 1;
     run(full, "full-kru", 12);
+    if (pack) {
+        // Sparse RT itself needs compact hits, so this proves the pack took the fragment path.
+        auto sparse = cfg;
+        sparse.flags = base | VERA_POINT_LIGHTS | VERA_SPARSE_RT;
+        sparse.temporal = 2;
+        Renderer refused(vera_create(&sparse), vera_destroy);
+        check(!refused && std::strstr(vera_error(), "compact ray hits"), "the pack has compact ray hits");
+        std::puts("fragment-lights passed");
+        return 0;
+    }
 
     auto sparse = cfg;
     sparse.flags = base | VERA_POINT_LIGHTS | VERA_SPARSE_RT;
