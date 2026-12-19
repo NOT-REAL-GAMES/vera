@@ -29,7 +29,7 @@ uint2 lampRecord(uint2 site) { return site+uint2(0,2u*scene.reuse.y); }
 // A third record per site keeps the shadowed lamp irradiance at the site,
 // accumulated over frames (RGB, then the fresh frame's RGB).
 uint2 lampHistoryRecord(uint2 site) { return site+uint2(0,4u*scene.reuse.y); }
-float3 nightTint() { return float3(.45,.69,1.0); }
+float3 nightTint() { return skyTint(); }
 #if VERA_TRACE_FIELD
 // Choose the lamp for one slot without testing it. The packed word and the
 // unshadowed weight are returned for the caller's single shadow query.
@@ -90,6 +90,16 @@ bool carriesLamp(uint2 list,uint slot,uint2 prior) {
 #else
 float3 nightTint() { return 1; }
 #endif
+// Night takes the faint moon's visibility from the shadow map. Daylight with
+// point lights uses the modules built with VERA_NIGHT_MOON_RAY, and voxel
+// worlds (which have no shadow map) trace the sun at every ray site.
+bool tracesSun() {
+#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY && !VERA_VOXELS_ONLY
+    return false;
+#else
+    return true;
+#endif
+}
 
 [[vk::binding(28,0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> field;
 [[vk::binding(17,0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> targetColor;
@@ -218,12 +228,8 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         }
     }
 
-#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
-    // Faint moonlight takes its visibility from the shadow map in the resolve.
     bool blocked = false;
-#else
-    bool blocked = false;
-    if (shQ > 0u) {
+    if (tracesSun() && shQ > 0u) {
         blocked = true;
         if (dot(n,sunDirection())>0) {
             if (shQ == 2u) {
@@ -241,7 +247,6 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             }
         }
     }
-#endif
 
     float3 ambient = lerp(float3(.037,.031,.026),float3(.145,.171,.221),saturate(n.y*.5+.5))*nightTint();
     Hit refl = {-1.0, 0u, float2(0)};
@@ -312,7 +317,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         // Optionally test the connection at every Nth hit. The history clamp then loses some light.
         const uint every = VERA_NIGHT_BOUNCE_EVERY;
         if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
-#if VERA_ACTORS
+#if VERA_VOXELS_ONLY
+            float3 geometric = hitNormal;
+#elif VERA_ACTORS
             float3 geometric = hitGeometricNormalFor(gi.primitive);
 #else
             float3 geometric = unpackOct(attributes[gi.primitive].normals.w);
@@ -435,8 +442,7 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         float2 ndc = (float2(pixel)+.5)*2/float2(camera.controls.zw)-1;
         float4 farPoint = mul(scene.inverseVP,float4(ndc,1,1));
         float3 dir = normalize(farPoint.xyz-camera.eyeTime.xyz*farPoint.w);
-        float3 horizon = lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65));
-        targetColor[pixel] = kruSource(sceneColor(horizon),0,0);
+        targetColor[pixel] = kruSource(sceneColor(backdrop(dir)),0,0);
 #else
         targetColor[pixel] = kruSource(sceneColor(float3(.63,.76,.89)),0,0);
 #endif
@@ -517,17 +523,13 @@ void csFull(uint3 id : SV_DispatchThreadID) {
         // A quarter of a cell's support is sufficient for direct visibility.
         // Preserve thin blockers in the map. Trust a consistent ray shadow
         // when the map misses a caster or lies outside its coverage.
-#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY
-        shadow = mapSun;
-#else
-        if (rtQuality(0) == 0u) {
+        if (!tracesSun() || rtQuality(0) == 0u) {
             shadow = mapSun;
         } else {
             float raySun = (sun+mapSun*max(0,.25-weight))/max(.25,weight);
             float disagreement = 4*raySun*(1-raySun);
             shadow = lerp(raySun,mapSun,mapSun<raySun ? 1 : .95*disagreement);
         }
-#endif
     }
     // Below half coverage, fill only the missing indirect light. The
     // rasterized normal picks a ground/sky gradient, nearby occluders

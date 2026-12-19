@@ -8,6 +8,10 @@
 #include "csFullVoxelsHDR.hpp"
 #include "csSparseTraceVoxels.hpp"
 #include "csSparseResolveVoxels.hpp"
+#include "csLightsVoxels.hpp"
+#include "csLightsVoxelsHDR.hpp"
+#include "csSparseLightsTraceVoxels.hpp"
+#include "csSparseLightsResolveVoxels.hpp"
 #include <iostream>
 #include "sparse_sampling.hpp"
 #include "pose.hpp"
@@ -123,6 +127,14 @@
 #include "fsMainRTActors.hpp"
 #include "fsGlassRT.hpp"
 #include "fsGlassRTActors.hpp"
+#include "fsDeferredRTLit.hpp"
+#include "fsDeferredRTActorsLit.hpp"
+#include "fsDayRTLit.hpp"
+#include "fsDayRTActorsLit.hpp"
+#include "fsArrayRTLit.hpp"
+#include "fsArrayAdaptiveLit.hpp"
+#include "fsGlassRTLit.hpp"
+#include "fsGlassRTActorsLit.hpp"
 #include "reconstructCS.hpp"
 #include "motionCS.hpp"
 #include "denoiseCS.hpp"
@@ -136,9 +148,14 @@
 #include "csSparseResolve.hpp"
 #include "csSparseResolveActors.hpp"
 #include "csSparseNightTrace.hpp"
+#include "csSparseSunlitTrace.hpp"
+#include "csSparseSunlitTraceActors.hpp"
+#include "csSparseSunlitResolve.hpp"
+#include "csSparseSunlitResolveActors.hpp"
 #include "csSparseNightTraceActors.hpp"
 #if VERA_AUTO_MESHLETS
 #include "csSparseNightMeshletTrace.hpp"
+#include "csSparseSunlitMeshletTrace.hpp"
 #endif
 #include "csSparseNightResolve.hpp"
 #include "csSparseNightResolveActors.hpp"
@@ -689,6 +706,8 @@ struct World::Impl {
     Buffer resolvedDI;
     SparseSampling sampling;
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
+    // Sparse point lights in daylight: the same passes with a traced sun.
+    Pipeline sunlitTrace, sunlitResolve;
     Image rayGuide;
     std::unique_ptr<VoxelWorldGPU> voxelWorld;
     Image voxelSurface, voxelPrepass;
@@ -713,6 +732,14 @@ struct World::Impl {
     std::unique_ptr<Reservoirs> reservoirs, directHistory;
     std::shared_ptr<Buffer> lightGrid, lightSlots[VERA_IN_FLIGHT];
     bool lightsChanged = false;
+    // Environment of a point-light renderer. Mesh scenes start at night, as
+    // before; voxel worlds have always been daylit.
+    bool daylight = false;
+    bool voxelLit = false;
+    glm::dvec3 lightAnchor{0.0};
+    vec4 lightExtras() const {
+        return daylight ? vec4(1.8f, -2.f, 1.65f, 1.f) : vec4(1.8f, -1.f, .043f, .065f);
+    }
     uint32_t extraBuffers = 0;
     uint64_t extraBytes = 0, guideBytes = 0;
 #if VERA_OPT_MATERIALS
@@ -750,6 +777,27 @@ struct World::Impl {
         return bytes;
     }
     void setLights(std::span<const VeraPointLight> lights) {
+        if (voxelWorld) {
+            require(voxelLit, "point lights on a voxel world need VERA_POINT_LIGHTS with ray tracing");
+            // Voxel worlds shade relative to the camera. Anchor the grid at
+            // its lamps so they stay precise far from the world origin.
+            glm::dvec3 anchor(0.0);
+            if (!lights.empty()) {
+                anchor = glm::dvec3(std::numeric_limits<double>::max());
+                for (const auto &l : lights)
+                    anchor = glm::min(anchor, glm::dvec3(l.position[0], l.position[1], l.position[2]));
+                anchor = glm::floor(anchor);
+                require(std::isfinite(anchor.x + anchor.y + anchor.z), "invalid point light position or intensity");
+            }
+            const auto limit = std::min<uint64_t>(ctx.props.limits.maxStorageBufferRange, 64ull << 20);
+            auto data = LightGrid::build(lights, limit, LightGrid::packAliases, anchor);
+            auto next = std::make_shared<Buffer>();
+            next->init(ctx, data.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, data.data());
+            lightGrid = std::move(next);
+            lightAnchor = anchor;
+            lightsChanged = true;
+            return;
+        }
         auto used = sceneBytes() + gridBytes();
         require(used < budget.vram, "light grid exceeds scene budget");
         auto data = LightGrid::build(
@@ -885,10 +933,13 @@ struct World::Impl {
         if (cfg.flags & VERA_SPARSE_RT)
             require(coarse->compactHits, "sparse RT requires a scene compatible with compact ray hits");
         // Report the lighting mode before the filter that depends on it.
-        if (cfg.flags & VERA_POINT_LIGHTS)
+        // Scenes without compact ray hits shade point lights in the fragment
+        // path: one lamp per pixel with a shadow ray, no resampling variants.
+        if ((cfg.flags & VERA_POINT_LIGHTS) &&
+            (cfg.flags & (VERA_RESTIR_FAST | VERA_RESTIR_DI | VERA_DI_REFERENCE | raygenFlags)))
             require(coarse->compactHits,
-                    "night lighting needs compact ray hits: a scene without transmission, coat, fuzz, "
-                    "thin film, subsurface or material graphs that fits the VRAM budget");
+                    "point-light DI and GI variants need compact ray hits: a scene without transmission, "
+                    "coat, fuzz, thin film, subsurface or material graphs that fits the VRAM budget");
         if (cfg.flags & VERA_DENOISE_RT)
             require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
         if (coarse->compactHits && cfg.temporal) {
@@ -1085,7 +1136,9 @@ struct World::Impl {
                 {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
         }
         if (lightGrid)
-            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
+            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                coarse->compactHits ? VK_SHADER_STAGE_COMPUTE_BIT
+                                                    : VK_SHADER_STAGE_FRAGMENT_BIT});
         if (directHistory)
             for (auto i : {21u, 22u})
                 bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT});
@@ -1173,6 +1226,10 @@ struct World::Impl {
                 createCompute(coherentPass, trace);
                 createCompute(sparseResolve,
                               night ? Blob(spv::csSparseNightResolveActors) : Blob(spv::csSparseResolveActors));
+                if (night) {
+                    createCompute(sunlitTrace, spv::csSparseSunlitTraceActors);
+                    createCompute(sunlitResolve, spv::csSparseSunlitResolveActors);
+                }
                 return;
             }
             Blob trace = night ? Blob(spv::csSparseNightTrace) : Blob(spv::csSparseTrace);
@@ -1186,6 +1243,15 @@ struct World::Impl {
             createCompute(coherentPass, trace);
             createCompute(sparseResolve,
                           night ? Blob(spv::csSparseNightResolve) : Blob(spv::csSparseResolve));
+            if (night) {
+                Blob sunlit = spv::csSparseSunlitTrace;
+#if VERA_AUTO_MESHLETS
+                if (coarse->meshletHits)
+                    sunlit = spv::csSparseSunlitMeshletTrace;
+#endif
+                createCompute(sunlitTrace, sunlit);
+                createCompute(sunlitResolve, spv::csSparseSunlitResolve);
+            }
             return;
         }
         if (config.flags & VERA_DENOISE_RT)
@@ -1302,6 +1368,7 @@ struct World::Impl {
     }
     void setupPipelines() {
         const auto targetFormat = config.temporal ? hdrFormat : colorFormat;
+        using Blob = std::span<const uint32_t>;
         VkVertexInputBindingDescription binding{0, sizeof(assets::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
         VkVertexInputAttributeDescription attrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
                                                      {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
@@ -1322,6 +1389,12 @@ struct World::Impl {
                 opaqueFragment = spv::fsArrayAdaptive;
             else if (rt)
                 opaqueFragment = spv::fsDeferredRT;
+            // Without compact hits the fragment shaders carry the point lights.
+            const bool lit = lightGrid && !coarse->compactHits;
+            if (lit)
+                opaqueFragment = hasActors() ? Blob(spv::fsDeferredRTActorsLit)
+                                 : texArray  ? Blob(spv::fsArrayAdaptiveLit)
+                                             : Blob(spv::fsDeferredRTLit);
             graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"},
                      {opaqueFragment, "fsDeferred"}, false, nullptr, false, true);
             if (coarse->compactHits)
@@ -1332,6 +1405,10 @@ struct World::Impl {
                     dayFragment = spv::fsDayRTActors;
                 else if (texArray)
                     dayFragment = spv::fsArrayRT;
+                if (lit)
+                    dayFragment = hasActors() ? Blob(spv::fsDayRTActorsLit)
+                                  : texArray  ? Blob(spv::fsArrayRTLit)
+                                              : Blob(spv::fsDayRTLit);
                 graphics(ctx, fullDay, layout, targetFormat, {spv::vsFull, "vsFull"},
                          {dayFragment, "fsDeferred"}, false, nullptr, false, true);
             }
@@ -1388,6 +1465,8 @@ struct World::Impl {
                 glassFragment = spv::fsGlassActors;
         } else if (rt)
             glassFragment = spv::fsGlassRT;
+        if (lightGrid && !coarse->compactHits)
+            glassFragment = hasActors() ? Blob(spv::fsGlassRTActorsLit) : Blob(spv::fsGlassRTLit);
         graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"}, {glassFragment, "fsGlass"}, false,
                  &vi);
         std::span<const uint32_t> probeFragment = spv::fsProbe;
@@ -1999,7 +2078,9 @@ struct World::Impl {
         }
         color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          directHistory && !reuseDirect ? freshPass.h : coherentPass.h);
+                          directHistory && !reuseDirect ? freshPass.h
+                          : sunlitTrace.h && daylight   ? sunlitTrace.h
+                                                        : coherentPass.h);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
                                 nullptr);
         vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
@@ -2038,7 +2119,9 @@ struct World::Impl {
             dep.pMemoryBarriers = &ready;
             vkCmdPipelineBarrier2(cmd, &dep);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              sparseResolve.h ? sparseResolve.h : denoisePass.h);
+                              sunlitResolve.h && daylight ? sunlitResolve.h
+                              : sparseResolve.h           ? sparseResolve.h
+                                                          : denoisePass.h);
             vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 7) / 8, 1);
         }
         // Unfiltered readback expects the same final layout as raster.
@@ -2229,6 +2312,11 @@ struct World::Impl {
                      double(st.horizonVramBytes) / (1024.0 * 1024.0), st.horizonGenMs, st.generateMs);
 
         const bool wantCoherent = wantsCoherentRT(ctx, config);
+        daylight = true;
+        voxelLit = rt && (config.flags & VERA_POINT_LIGHTS);
+        if (voxelLit)
+            require(!(config.flags & (VERA_RESTIR_DI | VERA_DI_REFERENCE | VERA_RESTIR_FAST | raygenFlags)),
+                    "voxel worlds support point lights without DI or GI resampling variants");
         visibility.init(ctx, input, VK_FORMAT_R32_UINT,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         {
@@ -2301,6 +2389,8 @@ struct World::Impl {
             bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
             bindings.push_back({28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
         }
+        if (voxelLit)
+            bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages});
         {
             const auto &limits = ctx.props.limits;
             uint32_t ssbo = 0;
@@ -2422,16 +2512,34 @@ struct World::Impl {
         graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"}, {defFrag, "fsDeferred"}, false,
                  nullptr, false, true);
         if (wantCoherent) {
+            using Blob = std::span<const uint32_t>;
             if (config.flags & VERA_SPARSE_RT) {
-                createCompute(coherentPass, spv::csSparseTraceVoxels);
-                createCompute(sparseResolve, spv::csSparseResolveVoxels);
+                createCompute(coherentPass,
+                              voxelLit ? Blob(spv::csSparseLightsTraceVoxels) : Blob(spv::csSparseTraceVoxels));
+                createCompute(sparseResolve, voxelLit ? Blob(spv::csSparseLightsResolveVoxels)
+                                                      : Blob(spv::csSparseResolveVoxels));
             } else {
-                createCompute(coherentPass, config.temporal ? std::span<const uint32_t>(spv::csFullVoxelsHDR)
-                                                            : std::span<const uint32_t>(spv::csFullVoxels));
+                Blob full = config.temporal ? Blob(spv::csFullVoxelsHDR) : Blob(spv::csFullVoxels);
+                if (voxelLit)
+                    full = config.temporal ? Blob(spv::csLightsVoxelsHDR) : Blob(spv::csLightsVoxels);
+                createCompute(coherentPass, full);
                 if (config.flags & VERA_DENOISE_RT)
                     createCompute(denoisePass, spv::denoiseCS);
             }
         }
+        if (voxelLit)
+            setLights({});
+    }
+    // Scenic flyover orbit around the central valley and arch.
+    void voxelRoute(float seconds, glm::dvec3 &eye, glm::dvec3 &target) const {
+        const glm::dvec3 baseEye(voxelWorld->cpu.defaultEye);
+        const glm::dvec3 baseTarget(voxelWorld->cpu.defaultTarget);
+        const double angle = double(seconds) * 0.14;
+        const double ca = std::cos(angle), sa = std::sin(angle);
+        const glm::dvec3 rel = baseEye - baseTarget;
+        eye = baseTarget + glm::dvec3(rel.x * ca - rel.z * sa, rel.y + std::sin(double(seconds) * 0.25) * 2.5,
+                                      rel.x * sa + rel.z * ca);
+        target = baseTarget;
     }
     void renderVoxels(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
                       Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
@@ -2464,21 +2572,14 @@ struct World::Impl {
                 target64 = glm::dvec3(f.target[0], f.target[1], f.target[2]);
             }
         } else {
-            // Scenic flyover orbit around the central valley & arch
-            const glm::dvec3 baseEye(voxelWorld->cpu.defaultEye);
-            const glm::dvec3 baseTarget(voxelWorld->cpu.defaultTarget);
-            const double angle = double(f.seconds) * 0.14;
-            const double ca = std::cos(angle), sa = std::sin(angle);
-            const glm::dvec3 rel = baseEye - baseTarget;
-            pos64 = baseTarget + glm::dvec3(rel.x * ca - rel.z * sa,
-                                            rel.y + std::sin(double(f.seconds) * 0.25) * 2.5,
-                                            rel.x * sa + rel.z * ca);
-            target64 = baseTarget;
+            voxelRoute(f.seconds, pos64, target64);
         }
         const glm::dvec3 dir64 = glm::normalize(target64 - pos64);
         require(std::isfinite(dir64.x + dir64.y + dir64.z), "invalid camera");
-        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || glm::distance(pos64, lastPos64) > 25.0;
+        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || lightsChanged ||
+                         glm::distance(pos64, lastPos64) > 25.0;
         voxelGeneratorDirty = false;
+        lightsChanged = false;
 
         // Camera-relative floating-origin projection: camera sits at (0,0,0) in render space,
         // eliminating float32 translation precision loss at arbitrarily large world coordinates.
@@ -2502,7 +2603,7 @@ struct World::Impl {
                    vec4(0.f, 0.f, 0.f, f.seconds),
                    {packControls(f.effects), frame, input.width, input.height},
                    quality(f, gpu),
-                   vec4(1.8f, -1.f, 1.65f, 1.f)};
+                   voxelLit ? lightExtras() : vec4(1.8f, -1.f, 1.65f, 1.f)};
         std::memcpy(metrics.rates, &cam.rates, 16);
 
         const bool allRays = f.effects == 15 && cam.rates == vec4(1);
@@ -2523,8 +2624,8 @@ struct World::Impl {
             const auto priorPhase = priorGrid.offset(frame - 1);
             u.indirect.y = float(grid.step.width);
             u.indirect.z = float(grid.step.height);
-            u.reuse = {uint32_t(!cut && !motion), rayGuide.extent.height / 2, priorGrid.step.width,
-                       priorGrid.step.height};
+            u.reuse = {uint32_t(!cut && !motion), rayGuide.extent.height / (voxelLit ? 6 : 2),
+                       priorGrid.step.width, priorGrid.step.height};
             u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
                                priorGrid.extent.height};
             u.sparseOffsets = {phase.x, phase.y, priorPhase.x, priorPhase.y};
@@ -2537,6 +2638,20 @@ struct World::Impl {
         voxelWorld->updateStreaming(ctx, cmd, slot, pos64, cut);
         voxelWorld->uploadPaletteIfDirty(cmd, slot);
         const uint32_t lodFadeFlags = voxelLodFadeEnabled ? (1u | (config.temporal ? 2u : 0u)) : 0u;
+        if (voxelLit) {
+            const vec3 shift(pos64 - lightAnchor);
+            std::memcpy(voxelWorld->cpu.uniforms.lightShift, &shift, sizeof(shift));
+            // Each slot keeps the grid it was recorded with until it is reused.
+            lightSlots[slot] = lightGrid;
+            VkDescriptorBufferInfo grid{lightGrid->buffer, 0, lightGrid->size};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = sets[slot];
+            w.dstBinding = 20;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &grid;
+            vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        }
         voxelWorld->updateUniforms(slot, pixelAngle, 1.0f, voxelFarPlane, pos64, voxelPrepassEnabled,
                                    voxelHorizonEnabled, lodFadeFlags);
 
@@ -2652,7 +2767,8 @@ struct World::Impl {
         metrics.missing_pages = 0;
         metrics.vram_bytes = voxelWorld->vramBytes +
                              uint64_t(input.width) * input.height * (4 + 16) +
-                             uint64_t(voxelPrepass.extent.width) * voxelPrepass.extent.height * 4 + guideBytes;
+                             uint64_t(voxelPrepass.extent.width) * voxelPrepass.extent.height * 4 + guideBytes +
+                             gridBytes();
         metrics.ray_bytes = 0;
         lastTime = f.seconds;
         lastPos64 = pos64;
@@ -2755,7 +2871,7 @@ struct World::Impl {
                    {}};
         const bool lamps = !(config.flags & VERA_DAYLIGHT);
         if (lightGrid)
-            cam.extras = vec4(1.8f, -1.f, .043f, .065f);
+            cam.extras = lightExtras();
         else if (!lamps)
             cam.extras = vec4(1.8f, -1.f, 1.65f, 1.f);
         std::memcpy(metrics.rates, &cam.rates, 16);
@@ -2915,6 +3031,14 @@ struct World::Impl {
                 a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 a.clearValue.color = skyClear(!lamps, bool(filter));
+                if (lightGrid && !daylight) {
+                    // The night backdrop of the compute kernels, at mid elevation.
+                    const float night[3] = {.05f, .08f, .16f};
+                    for (int i = 0; i < 3; ++i) {
+                        const float x = std::pow(night[i], 2.2f);
+                        a.clearValue.color.float32[i] = filter ? x / (1.f - x) : night[i];
+                    }
+                }
                 auto z = a;
                 z.imageView = depth.view;
                 z.imageLayout = depthAttachment;
@@ -3033,6 +3157,36 @@ void World::getRTQuality(uint32_t quality[4]) const noexcept {
         quality[i] = impl->rtQuality[i];
 }
 void World::setPointLights(std::span<const VeraPointLight> lights) { impl->setLights(lights); }
+void World::setDaylight(bool enabled) {
+    require(impl->lightGrid != nullptr, "daylight control needs a point-light renderer");
+    if (impl->daylight != enabled) {
+        impl->daylight = enabled;
+        impl->lightsChanged = true;
+    }
+}
+VeraCamera World::routeCamera(float seconds) const {
+    require(std::isfinite(seconds), "invalid route time");
+    VeraCamera c{};
+    std::snprintf(c.name, sizeof(c.name), "route");
+    c.up[1] = 1;
+    c.vertical_fov = 68;
+    c.near_plane = .06f;
+    if (impl->voxelWorld) {
+        glm::dvec3 eye, target;
+        impl->voxelRoute(seconds, eye, target);
+        for (int i = 0; i < 3; ++i) {
+            c.eye[i] = float(eye[i]);
+            c.target[i] = float(target[i]);
+        }
+        c.far_plane = impl->voxelHorizonEnabled ? 35000.f : 1200.f;
+    } else {
+        const auto route = impl->stream->camera(seconds);
+        std::copy_n(route.eye, 3, c.eye);
+        std::copy_n(route.target, 3, c.target);
+        c.far_plane = 1000;
+    }
+    return c;
+}
 void World::setVoxelGenerator(const VeraVoxelGenerator *gen) {
     require(impl->voxelWorld != nullptr, "voxel scene required");
     if (gen)

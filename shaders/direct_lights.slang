@@ -1,32 +1,11 @@
 // Clustered local lights for the full-rate kernel. See src/light_grid.hpp.
 // Mode 0 = fresh RIS, 1 = spatiotemporal ReSTIR DI, 2 = exhaustive reference.
-[[vk::binding(20,0)]] ByteAddressBuffer lights;
+#include "light_grid.slang"
 #if VERA_DI_MODE == 1
 // Linear clip W, material + octahedral normal, light ID + M + age, normalization.
 [[vk::binding(21,0)]] StructuredBuffer<uint4> previousDI;
 [[vk::binding(22,0)]] RWStructuredBuffer<uint4> nextDI;
 #endif
-
-uint2 lightCell(float3 p) {
-    float4 bounds = asfloat(lights.Load4(0));
-    uint4 grid = lights.Load4(16);
-    int3 c = int3(floor((p - bounds.xyz)*bounds.w));
-    if (any(c < 0) || any(c >= int3(grid.xyz))) return 0;
-    uint index = c.x + grid.x*(c.y + grid.y*c.z);
-    return lights.Load2(grid.w + index*8);
-}
-
-Light evaluateLamp(float3 p, float3 n, uint id, out float target) {
-    float4 data = asfloat(lights.Load4(32+id*32));
-    float4 color = asfloat(lights.Load4(48+id*32));
-    float3 delta = data.xyz - p;
-    float d2 = max(1e-8,dot(delta,delta));
-    float3 dir = delta * rsqrt(d2);
-    float falloff = sq(saturate(1-sq(d2*data.w))) / (d2+.16);
-    target = color.w * falloff * saturate(dot(n,dir));
-    Light light = {dir,sqrt(d2),color.xyz*falloff,id};
-    return light;
-}
 
 #if VERA_OPT_LEAN
 struct Candidate {
@@ -39,7 +18,7 @@ struct Candidate {
 Candidate scoreLamp(float3 p,float3 n,uint id,out float target) {
     float4 data = asfloat(lights.Load4(32+id*32));
     float4 color = asfloat(lights.Load4(48+id*32));
-    float3 delta = data.xyz - p;
+    float3 delta = data.xyz - lampSpace(p);
     float d2 = max(1e-8,dot(delta,delta));
     float3 dir = delta * rsqrt(d2);
     float falloff = sq(saturate(1-sq(d2*data.w))) / (d2+.16);
@@ -111,29 +90,6 @@ bool lampVisible(float3 p, float3 origin, Light lamp) {
     float3 d = p-origin + lamp.direction*lamp.distance;
     float len = max(.001,length(d));
     return !occludedGI(origin,d/len,len-.002);
-}
-
-uint sampleLamp(uint2 cell,uint seed,out float invPdf) {
-    float u = random(seed)*float(cell.y);
-    uint k = min(uint(u),cell.y-1);
-    uint4 a = lights.Load4(cell.x+16*k);
-#if VERA_OPT_ALIAS
-    bool primary = frac(u) < asfloat(a.y);
-    invPdf = asfloat(primary ? a.w : a.z);
-    return primary ? a.x & 65535u : a.x >> 16;
-#else
-    uint4 b = frac(u)<asfloat(a.y) ? a : lights.Load4(cell.x+16*a.z);
-    invPdf = asfloat(b.w);
-    return b.x;
-#endif
-}
-
-uint lampAt(uint2 cell,uint j) {
-    uint id = lights.Load(cell.x+16*j);
-#if VERA_OPT_ALIAS
-    id &= 65535u;
-#endif
-    return id;
 }
 
 // Next-event estimation at the diffuse hit. Its world-space cell can be

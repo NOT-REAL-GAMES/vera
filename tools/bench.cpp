@@ -47,6 +47,7 @@ struct Options {
     bool verify = false, gate = false, allEffects = false, teleport = false, fixed = false, calibrate = false;
     bool manual = false;
     bool rtQualitySet = false;
+    int daylight = -1; // with --lights: 1 keeps the sun and sky, 0 forces night
     array<uint32_t, 4> rtQuality{VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
     array<float, 3> eye{}, target{}, dolly{};
     float yawDegrees = 0;
@@ -91,6 +92,8 @@ void usage() {
       --independent-ao and both experimental ReSTIR modes apply to that path only.
   --lights FILE [--restir-di | --di-reference] (night, requires --resident --deferred --fixed --rt 15,
       or --sparse-rt for the sparse night path without the DI variants)
+  --sunlit | --moonlit (with --lights: keep the sun and sky, or force night; packs default
+      to night and --voxels to day)
   --ser compute|raygen|direction|material|bounce|validation|hits|stratum|surface
       Requires -DVERA_SER=ON for raygen modes, night DI + Fast GI.
   --resident (pin finest LOD) --daylight (omit synthetic street lamps)
@@ -183,7 +186,11 @@ Options parse(int argc, char **argv) {
         } else if (k == "--lights") {
             o.lights = next();
             c.flags |= VERA_POINT_LIGHTS;
-        } else if (k == "--restir-di")
+        } else if (k == "--sunlit")
+            o.daylight = 1;
+        else if (k == "--moonlit")
+            o.daylight = 0;
+        else if (k == "--restir-di")
             c.flags |= VERA_RESTIR_DI;
         else if (k == "--di-reference")
             c.flags |= VERA_DI_REFERENCE;
@@ -792,6 +799,11 @@ int main(int argc, char **argv) try {
     auto lights = o.lights.empty() ? vector<VeraPointLight>{} : readPointLights(o.lights.c_str());
     if (!lights.empty())
         v.setPointLights(lights);
+    if (o.daylight >= 0) {
+        if (lights.empty())
+            throw runtime_error("--sunlit and --moonlit require --lights");
+        v.setDaylight(o.daylight != 0);
+    }
     if (o.rtQualitySet)
         v.setRTQuality(o.rtQuality);
     auto backend = v.backend();

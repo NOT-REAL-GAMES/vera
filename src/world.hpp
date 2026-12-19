@@ -14,6 +14,8 @@ class World {
     void setRTQuality(const uint32_t quality[4]);
     void getRTQuality(uint32_t quality[4]) const noexcept;
     void setPointLights(std::span<const VeraPointLight> lights);
+    void setDaylight(bool enabled);
+    VeraCamera routeCamera(float seconds) const;
     void setVoxelGenerator(const VeraVoxelGenerator *gen);
     void rebuildVoxelWorld();
     void setVoxelPalette(const VeraVoxelMaterial *materials, uint32_t count);

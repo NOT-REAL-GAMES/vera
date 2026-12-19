@@ -13,12 +13,18 @@
 #ifndef VERA_COMPACT_HITS
 #define VERA_COMPACT_HITS 0
 #endif
+// Fragment shaders take point lights through VERA_GRID_LIGHTS. Both kinds of
+// point-light shader pick day or night at run time.
+#ifndef VERA_GRID_LIGHTS
+#define VERA_GRID_LIGHTS 0
+#endif
+#define VERA_LIT (VERA_POINT_LIGHTS || VERA_GRID_LIGHTS)
 // Instrumented builds are for counting only. Use separate timing runs.
-#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS
+#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS && !VERA_VOXELS_ONLY
 [[vk::binding(25,0)]] RWStructuredBuffer<uint> rayTotals;
 #endif
 void rayCount(uint slot) {
-#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS
+#if VERA_OPT_COUNTERS && VERA_POINT_LIGHTS && !VERA_VOXELS_ONLY
     InterlockedAdd(rayTotals[slot],1u);
 #endif
 }
@@ -26,9 +32,21 @@ float3 sunDirection() {
     return normalize(float3(camera.extras.y < 0 ? -0.48 : 0.48,0.83,0.29));
 }
 float gain(float x) { return x == 0 ? 1 : max(0.0,x); }
+#if VERA_LIT
+// Point-light kernels pick their environment at run time. The local-light
+// term stays negative (no route lamps): -1 is night, -2 is daylight, which
+// keeps the full sun and sky and adds the point lights to them.
+bool daylit() { return camera.extras.y < -1.5; }
+float3 skyTint() { return daylit() ? float3(1) : float3(.45,.69,1.0); }
+// Display-encoded sky behind the scene.
+float3 backdrop(float3 dir) {
+    return daylit() ? float3(.63,.76,.89)
+                    : lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65));
+}
+#endif
 float3 sunlight() {
-#if VERA_POINT_LIGHTS
-    return float3(1.3,2.1,3.5)*camera.extras.z;
+#if VERA_LIT
+    return daylit() ? float3(3.2,2.92,2.56)*gain(camera.extras.z) : float3(1.3,2.1,3.5)*camera.extras.z;
 #else
     return float3(3.2,2.92,2.56)*gain(camera.extras.z);
 #endif
@@ -54,8 +72,8 @@ float3 sceneColor(float3 encoded) {
 float3 sky(float3 d) {
     float3 top = lerp(float3(0.64,0.73,0.84),float3(0.12,0.32,0.66),saturate(d.y));
     float3 ambient = lerp(float3(0.13,0.105,0.09),top,saturate(3.0*d.y+0.5));
-#if VERA_POINT_LIGHTS
-    ambient *= float3(.45,.69,1.0);
+#if VERA_LIT
+    ambient *= skyTint();
 #endif
     return ambient * gain(camera.extras.w);
 }
@@ -68,7 +86,11 @@ float3 voxelApplyHorizonHaze(float3 hitPos, float3 lit) {
         return lit;
     float3 v = toEye / max(dist, 1e-4);
     float3 sunDir = sunDirection();
+#if VERA_LIT
+    float3 horizonSky = sceneColor(backdrop(-v));
+#else
     float3 horizonSky = sceneColor(float3(0.63, 0.76, 0.89));
+#endif
     float dFog = dist - 480.0;
     float heightAtten = exp(-max(0.0, hitPos.y + voxelUniforms.originY + 10.0) * 0.008);
     float fog = 1.0 - exp(-dFog * 0.00022 * (0.55 + 0.45 * heightAtten));
@@ -664,6 +686,40 @@ bool selectLocal(inout float total, float weight, uint seed) {
     return random(seed) * total < weight;
 }
 
+#if VERA_GRID_LIGHTS
+#include "light_grid.slang"
+// One lamp of the receiver's cell, chosen in proportion to its unshadowed
+// contribution. The caller traces its shadow ray. Short lists are enumerated
+// as strata, longer ones draw from the cell's alias table.
+Light gridLamp(float3 p, float3 n, uint seed) {
+    Light choice = {float3(0,1,0),1.0,float3(0),0};
+    uint2 cell = lightCell(p);
+    if (cell.y == 0) return choice;
+    const uint taps = 4;
+    uint count = min(taps,cell.y);
+    float total = 0, selected = 0;
+    [unroll] for (uint j=0;j<taps;++j) {
+        if (j>=count) break;
+        uint id;
+        float invPdf;
+        if (cell.y<=taps) {
+            id = lampAt(cell,j);
+            invPdf = float(cell.y);
+        } else {
+            id = sampleLamp(cell,seed+j*2u+401u,invPdf);
+        }
+        float target;
+        Light lamp = evaluateLamp(p,n,id,target);
+        if (selectLocal(total,target*invPdf,seed+j*2u+402u)) {
+            choice = lamp;
+            selected = target;
+        }
+    }
+    choice.radiance *= selected>0 ? total/(selected*float(count)) : 0;
+    return choice;
+}
+#endif
+
 Light sampleLocal(float3 p, float3 n, uint seed) {
     Light choice = {float3(0,1,0),1.0,float3(0),0};
     if (camera.extras.y < 0) return choice;
@@ -776,7 +832,9 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
     float3 r = reflect(-v,n);
     float nv = saturate(dot(n,v));
     uint frameSeed = hash32(seed + camera.controls.y);
-#if VERA_DAY_FULL
+#if VERA_GRID_LIGHTS
+    Light lamp = gridLamp(p,n,frameSeed);
+#elif VERA_DAY_FULL
     Light lamp = {float3(0,1,0),1.0,float3(0),0};
 #else
     Light lamp = sampleLocal(p,n,frameSeed);
@@ -816,7 +874,7 @@ float3 illuminate(Surface s, float3 p, float3 v, uint2 pixel, uint seed) {
 #endif
     {
         visibility = sunVisibility(p)*contact;
-#if VERA_VIRTUAL_SHADOWS
+#if VERA_VIRTUAL_SHADOWS && !VERA_GRID_LIGHTS
         if (any(lamp.radiance > 0)) localVisibility = localShadow(lamp,p,n);
 #endif
     }

@@ -36,6 +36,7 @@ All five are public. Recent pull requests are listed newest first; all are merge
 
 | PR | What it did |
 |---|---|
+| 13 | Point lights on voxel worlds (`csLightsVoxels`, `csSparseLights*Voxels`; the old call segfaulted) and on packs without compact ray hits (fragment `*Lit` shaders, full rate only). `vera_set_daylight` switches day and night at run time with the lamps kept; `vera_route_camera` returns the built-in route pose. Tests `voxel-lights` and `fragment-lights`. |
 | 8 | `--night` and `--lights` use sparse RT by default in the viewer. `--no-sparse-rt` or `--rt --night` gives full rate. |
 | 7 | Point lights work with sparse RT (`VERA_SPARSE_RT \| VERA_POINT_LIGHTS`, `csSparseNight*` shaders, two lamp slots per ray site, per-pixel BRDF in the resolve). Full-rate night now starts on any RT-capable GPU; it used to be allow-listed. |
 | 6 | glTF import reads `MSFT_lod` and `EXT_mesh_gpu_instancing`. New `tools/gltf_stream.py` writes the streamed cache format; `vera-stream prepare x.glb` and `--scene x.glb` use it. Docs in `docs/assets.md`; test `gltf-stream`. |

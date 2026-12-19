@@ -16,7 +16,7 @@ Use `--eye X Y Z --target X Y Z` together to start in fly mode at a benchmark po
 
 For [Bistro at night](bistro.md#night-lighting), run `./vera-viewer --scene bistro/exterior.vera --rt --night` from `build/`. The viewer reads `night.lights` beside the scene unless you pass `--lights FILE`. The preset enables resident deferred rendering, compact indirect draws, all four ray effects at full rate, ReSTIR DI and Fast ReSTIR GI. Bistro opens at the café at 3440 × 1440 with native temporal filtering and jitter. Explicit dimensions, preset and camera settings take precedence. The [Linux RTX 4080 profile](experiments.md) also enables automatic BLAS compaction on eligible scenes.
 
-For manual configuration, use `--lights FILE --resident --deferred --rt 15` and optionally add `--restir-di` or `--restir-fast`. Point lights require the coherent compute path and a fixed full ray budget. **R** and **1–4** remain disabled while point lights are active. See [nighttime captures and timings](../results/night/README.md).
+For manual configuration, use `--lights FILE --resident --deferred --rt 15` and optionally add `--restir-di` or `--restir-fast`. Point lights require a fixed full ray budget or sparse RT. In `vera-bench`, `--sunlit` keeps the sun and sky with the lamps and `--moonlit` forces night; `--voxels --lights FILE` lights a voxel world. **R** and **1–4** remain disabled while point lights are active. See [nighttime captures and timings](../results/night/README.md).
 
 ## Sparse RT
 

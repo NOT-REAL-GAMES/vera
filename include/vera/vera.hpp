@@ -80,6 +80,17 @@ class Renderer {
         if (!vera_set_point_lights(get(), lights.data(), uint32_t(lights.size())))
             throw std::runtime_error(vera_error());
     }
+    // Night (false) or full sun and sky (true) on a point-light renderer.
+    void setDaylight(bool enabled) {
+        if (!vera_set_daylight(get(), enabled))
+            throw std::runtime_error(vera_error());
+    }
+    VeraCamera routeCamera(float seconds) const {
+        VeraCamera camera{};
+        if (!vera_route_camera(get(), seconds, &camera))
+            throw std::runtime_error(vera_error());
+        return camera;
+    }
     void setRestirDI(bool enabled) {
         if (!vera_set_restir_di(get(), enabled))
             throw std::runtime_error(vera_error());
