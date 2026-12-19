@@ -50,7 +50,7 @@ typedef enum VeraFlags {
     VERA_INDEPENDENT_AO = 4096, /* trace a separate AO ray on the coherent path */
     VERA_RESTIR_GI = 8192,      /* experimental GI resampling on the coherent path */
     VERA_RESTIR_FAST = 16384,   /* experimental fast GI resampling on the coherent path */
-    VERA_POINT_LIGHTS = 32768,  /* direct and one-bounce diffuse lighting, resident deferred RT at full rate or with VERA_SPARSE_RT */
+    VERA_POINT_LIGHTS = 32768,  /* direct and one-bounce diffuse lighting, resident deferred RT at full rate or with VERA_SPARSE_RT; see vera_set_daylight */
     VERA_RESTIR_DI = 65536,     /* temporal and spatial resampling of point lights */
     VERA_DI_REFERENCE = 131072, /* enumerate primary point lights, retain sampled diffuse bounce */
     /* Optional night experiments (-DVERA_SER=ON). Choose one with POINT_LIGHTS, RESTIR_DI and RESTIR_FAST.
@@ -210,7 +210,16 @@ VERA_API const char *vera_error(void); // thread local
 VERA_API VeraBackend vera_backend(Vera *);
 VERA_API VeraFullRateGI vera_full_rate_gi(Vera *);
 // Copies up to 65535 lights. Replace between frames to invalidate lighting and color history.
+// Needs VERA_POINT_LIGHTS at creation, on a pack or a "voxels" world.
 VERA_API int vera_set_point_lights(Vera *, const VeraPointLight *, uint32_t count);
+// Environment of a VERA_POINT_LIGHTS renderer. enabled=0 is night: a faint moon and a
+// dim sky, so the point lights dominate. enabled=1 keeps the full sun and sky and adds
+// the point lights to them. Packs start at night and voxel worlds in daylight. Switch
+// between frames; it invalidates lighting and color history like a new light list.
+VERA_API int vera_set_daylight(Vera *, uint32_t enabled);
+// The pose a pack's route or a voxel world's orbit uses at frame.seconds when
+// manual_camera is 0, with the fixed 68 degree lens. Stage scenes use vera_camera.
+VERA_API int vera_route_camera(Vera *, float seconds, VeraCamera *);
 // Toggle between the two prebuilt estimators on a VERA_RESTIR_DI renderer.
 VERA_API int vera_set_restir_di(Vera *, uint32_t enabled);
 // Per-effect RT quality tiers for [shadow, reflection, AO, GI] (0=Off, 1=Low, 2=Medium default, 3=High).

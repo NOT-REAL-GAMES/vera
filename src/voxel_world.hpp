@@ -77,8 +77,10 @@ struct VoxelUniforms {
     uint32_t horizonEnabled = 1u;
     float originMod[3]{}; // camera origin mod 256 for world-locked UVs
     float originY = 0.0f; // camera origin world Y for heightfield/haze
+    float lightShift[3]{}; // camera origin relative to the point-light grid anchor
+    float pad3 = 0.0f;
 };
-static_assert(sizeof(VoxelUniforms) == 1856);
+static_assert(sizeof(VoxelUniforms) == 1872);
 
 struct VoxelMaterial {
     float baseRough[4]{}; // rgb = linear base color, a = roughness

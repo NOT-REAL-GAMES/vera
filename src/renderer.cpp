@@ -388,6 +388,31 @@ VeraFullRateGI vera_full_rate_gi(Vera *v) {
     return VERA_GI_NONE;
 }
 uint32_t vera_validation_errors(Vera *v) { return v ? v->ctx.errors.load() : 0; }
+int vera_set_daylight(Vera *v, uint32_t enabled) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world && (v->cfg.flags & VERA_POINT_LIGHTS), "point lights not enabled");
+    v->world->setDaylight(enabled != 0);
+    return 1;
+#else
+    (void)v;
+    (void)enabled;
+    throw std::runtime_error("scene required");
+#endif
+}
+CATCH(0)
+int vera_route_camera(Vera *v, float seconds, VeraCamera *result) try {
+#ifdef VERA_HAS_WORLD
+    require(v && v->world && result, "expected a route or voxel scene and a camera");
+    *result = v->world->routeCamera(seconds);
+    return 1;
+#else
+    (void)v;
+    (void)seconds;
+    (void)result;
+    throw std::runtime_error("scene required");
+#endif
+}
+CATCH(0)
 int vera_set_point_lights(Vera *v, const VeraPointLight *lights, uint32_t count) try {
 #ifdef VERA_HAS_WORLD
     require(v && v->world && (v->cfg.flags & VERA_POINT_LIGHTS), "point lights not enabled");

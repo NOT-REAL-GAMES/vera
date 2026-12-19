@@ -7,7 +7,18 @@
 [[vk::binding(22,0)]] RWStructuredBuffer<uint4> nextDI;
 #endif
 
+// The grid and its lamps live in world space. Voxel worlds shade relative to
+// the camera, so their grid is anchored near the lamps and shifted per frame.
+float3 lampSpace(float3 p) {
+#if VERA_VOXELS_ONLY
+    return p + voxelUniforms.lightShift;
+#else
+    return p;
+#endif
+}
+
 uint2 lightCell(float3 p) {
+    p = lampSpace(p);
     float4 bounds = asfloat(lights.Load4(0));
     uint4 grid = lights.Load4(16);
     int3 c = int3(floor((p - bounds.xyz)*bounds.w));
@@ -19,7 +30,7 @@ uint2 lightCell(float3 p) {
 Light evaluateLamp(float3 p, float3 n, uint id, out float target) {
     float4 data = asfloat(lights.Load4(32+id*32));
     float4 color = asfloat(lights.Load4(48+id*32));
-    float3 delta = data.xyz - p;
+    float3 delta = data.xyz - lampSpace(p);
     float d2 = max(1e-8,dot(delta,delta));
     float3 dir = delta * rsqrt(d2);
     float falloff = sq(saturate(1-sq(d2*data.w))) / (d2+.16);
@@ -39,7 +50,7 @@ struct Candidate {
 Candidate scoreLamp(float3 p,float3 n,uint id,out float target) {
     float4 data = asfloat(lights.Load4(32+id*32));
     float4 color = asfloat(lights.Load4(48+id*32));
-    float3 delta = data.xyz - p;
+    float3 delta = data.xyz - lampSpace(p);
     float d2 = max(1e-8,dot(delta,delta));
     float3 dir = delta * rsqrt(d2);
     float falloff = sq(saturate(1-sq(d2*data.w))) / (d2+.16);

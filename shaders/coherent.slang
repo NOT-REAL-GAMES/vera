@@ -164,6 +164,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_POINT_LIGHTS
     bool inside = all(pixel < camera.controls.zw);
     uint primitive = inside ? visibilityBuffer.Load(int3(min(pixel,camera.controls.zw-1),0)) : 0xffffffffu;
+#if VERA_VOXELS
+    // The far heightfield is shaded on its own and takes no part in the tile exchange.
+    bool horizonPixel = primitive == VOXEL_HORIZON_VISIBILITY_ID;
+    if (horizonPixel) primitive = 0xffffffffu;
+#endif
     uint seed = pixelSeed(pixel);
     float3 n = 0, t = 0, b = 0, v = 0, origin = 0;
     Varying a = (Varying)0;
@@ -182,6 +187,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         a = reconstructSurface(primitive,float4(float2(pixel)+0.5,0,1),n,t,b);
         v = safeNormal(camera.eyeTime.xyz-a.world,float3(0,0,1));
         s = shadedMaterial(a,baseTexture(a.material,a.uv),n,t,b,v);
+#if VERA_VOXELS
+        voxelApplyL4SkirtAlbedo(a.world, s.geometry_normal, a.material, s.base_color);
+#endif
         n = s.geometry_normal;
         t = s.geometry_tangent;
         origin = a.world+s.offsetNormal*0.003;
@@ -234,10 +242,22 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 #if VERA_DI_MODE == 1 && !VERA_RAYGEN
         nextDI[pixel.y*camera.controls.z+pixel.x] = 0;
 #endif
+#if VERA_VOXELS
+        if (horizonPixel) {
+            float3 radiance = shadeVoxelHorizonRadiance(int2(pixel));
+#if VERA_KRU
+            if (scene.indirect.w >= 2) rayGuide[pixel] = 0;
+            targetColor[pixel] = kruSource(radiance, 0, 0);
+#else
+            targetColor[pixel] = float4(displayColor(radiance), 1);
+#endif
+            return;
+        }
+#endif
         float2 ndc = (float2(pixel)+.5)*2/float2(camera.controls.zw)-1;
         float4 farPoint = mul(scene.inverseVP,float4(ndc,1,1));
         float3 dir = normalize(farPoint.xyz - camera.eyeTime.xyz * farPoint.w);
-        targetColor[pixel] = encodeSky(pixel,lerp(float3(.085,.13,.22),float3(.018,.034,.096),saturate(dir.y*1.65)));
+        targetColor[pixel] = encodeSky(pixel,backdrop(dir));
 
         return;
     }
@@ -465,7 +485,9 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         // Connect only a finite diffuse hit to a lamp. Store the resulting
         // incident radiance in the ordinary GI path, before AO or tone mapping.
         if (giHit.distance>=0 && any(diffuse*hitDiffuse>0)) {
-#if VERA_ACTORS
+#if VERA_VOXELS_ONLY
+            float3 geometric = hitNormal;
+#elif VERA_ACTORS
             float3 geometric = hitGeometricNormalFor(giHit.primitive);
 #else
             float3 geometric = unpackOct(attributes[giHit.primitive].normals.w);

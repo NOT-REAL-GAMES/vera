@@ -18,16 +18,22 @@ struct LightGrid {
 #else
     static constexpr bool packAliases = false;
 #endif
+    // Positions are stored relative to anchor. A scene whose shading space is
+    // not the world (camera-relative voxel worlds) keeps its lights precise by
+    // anchoring near them and adding the per-frame offset in the shader.
     static std::vector<Word> build(std::span<const VeraPointLight> lights, uint64_t maxBytes,
-                                   bool packed = packAliases) {
+                                   bool packed = packAliases, glm::dvec3 anchor = glm::dvec3(0)) {
         require(lights.size() <= 65535, "too many lights");
+        const auto place = [&](const VeraPointLight &l) {
+            return Vec(glm::dvec3(l.position[0], l.position[1], l.position[2]) - anchor);
+        };
         Vec low(1e20f), high(-1e20f);
         for (auto &l : lights) {
             for (int i = 0; i < 3; ++i)
                 require(std::abs(l.position[i]) <= 1e7f && l.intensity[i] >= 0 && l.intensity[i] <= 1e10f,
                         "invalid point light position or intensity");
             require(l.radius >= .001f && l.radius <= 1e6f, "invalid light radius");
-            Vec p = glm::make_vec3(l.position);
+            Vec p = place(l);
             low = glm::min(low, p - l.radius);
             high = glm::max(high, p + l.radius);
         }
@@ -53,7 +59,7 @@ struct LightGrid {
             const size_t limit = std::min<size_t>(capacity, 16u << 20);
             for (Word i = 0; i < lights.size() && words <= limit; ++i) {
                 auto &l = lights[i];
-                Vec p = glm::make_vec3(l.position) - low;
+                Vec p = place(l) - low;
                 Cell a = glm::clamp(Cell(glm::floor((p - l.radius) / step)), Cell(0), dim - 1);
                 Cell b = glm::clamp(Cell(glm::floor((p + l.radius) / step)), Cell(0), dim - 1);
                 for (int z = a.z; z <= b.z; ++z)
@@ -77,9 +83,9 @@ struct LightGrid {
         for (auto &l : lights) {
             auto rgb = glm::make_vec3(l.intensity);
             float power = glm::dot(rgb, Vec(.2126f, .7152f, .0722f));
-            out.insert(out.end(),
-                       {bits(l.position[0]), bits(l.position[1]), bits(l.position[2]),
-                        bits(1 / (l.radius * l.radius)), bits(rgb.x), bits(rgb.y), bits(rgb.z), bits(power)});
+            const Vec p = place(l);
+            out.insert(out.end(), {bits(p.x), bits(p.y), bits(p.z), bits(1 / (l.radius * l.radius)), bits(rgb.x),
+                                   bits(rgb.y), bits(rgb.z), bits(power)});
         }
         out.resize(first + buckets.size() * 2);
         std::vector<double> weights;
@@ -98,7 +104,7 @@ struct LightGrid {
             large.clear();
             for (auto i : list) {
                 auto &l = lights[i];
-                Vec d = center - glm::make_vec3(l.position);
+                Vec d = center - place(l);
                 float d2 = glm::dot(d, d), t = d2 / (l.radius * l.radius);
                 float falloff = std::max(.1f, 1 - t * t);
                 float power = std::bit_cast<float>(out[8 + 8 * i + 7]);

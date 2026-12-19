@@ -68,6 +68,10 @@ struct VoxelUniforms {
     uint horizonEnabled;
     float3 originMod;
     float originY;
+#if defined(VERA_POINT_LIGHTS) && VERA_POINT_LIGHTS
+    float3 lightShift; // camera origin relative to the point-light grid anchor
+    float pad3;
+#endif
 };
 
 struct VoxelMaterial {
