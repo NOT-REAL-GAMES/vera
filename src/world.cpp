@@ -148,9 +148,14 @@
 #include "csSparseResolve.hpp"
 #include "csSparseResolveActors.hpp"
 #include "csSparseNightTrace.hpp"
+#include "csSparseSunlitTrace.hpp"
+#include "csSparseSunlitTraceActors.hpp"
+#include "csSparseSunlitResolve.hpp"
+#include "csSparseSunlitResolveActors.hpp"
 #include "csSparseNightTraceActors.hpp"
 #if VERA_AUTO_MESHLETS
 #include "csSparseNightMeshletTrace.hpp"
+#include "csSparseSunlitMeshletTrace.hpp"
 #endif
 #include "csSparseNightResolve.hpp"
 #include "csSparseNightResolveActors.hpp"
@@ -701,6 +706,8 @@ struct World::Impl {
     Buffer resolvedDI;
     SparseSampling sampling;
     Pipeline coherentPass, freshPass, denoisePass, sparseResolve;
+    // Sparse point lights in daylight: the same passes with a traced sun.
+    Pipeline sunlitTrace, sunlitResolve;
     Image rayGuide;
     std::unique_ptr<VoxelWorldGPU> voxelWorld;
     Image voxelSurface, voxelPrepass;
@@ -1219,6 +1226,10 @@ struct World::Impl {
                 createCompute(coherentPass, trace);
                 createCompute(sparseResolve,
                               night ? Blob(spv::csSparseNightResolveActors) : Blob(spv::csSparseResolveActors));
+                if (night) {
+                    createCompute(sunlitTrace, spv::csSparseSunlitTraceActors);
+                    createCompute(sunlitResolve, spv::csSparseSunlitResolveActors);
+                }
                 return;
             }
             Blob trace = night ? Blob(spv::csSparseNightTrace) : Blob(spv::csSparseTrace);
@@ -1232,6 +1243,15 @@ struct World::Impl {
             createCompute(coherentPass, trace);
             createCompute(sparseResolve,
                           night ? Blob(spv::csSparseNightResolve) : Blob(spv::csSparseResolve));
+            if (night) {
+                Blob sunlit = spv::csSparseSunlitTrace;
+#if VERA_AUTO_MESHLETS
+                if (coarse->meshletHits)
+                    sunlit = spv::csSparseSunlitMeshletTrace;
+#endif
+                createCompute(sunlitTrace, sunlit);
+                createCompute(sunlitResolve, spv::csSparseSunlitResolve);
+            }
             return;
         }
         if (config.flags & VERA_DENOISE_RT)
@@ -2058,7 +2078,9 @@ struct World::Impl {
         }
         color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          directHistory && !reuseDirect ? freshPass.h : coherentPass.h);
+                          directHistory && !reuseDirect ? freshPass.h
+                          : sunlitTrace.h && daylight   ? sunlitTrace.h
+                                                        : coherentPass.h);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
                                 nullptr);
         vkCmdPushConstants(cmd, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cam), &cam);
@@ -2097,7 +2119,9 @@ struct World::Impl {
             dep.pMemoryBarriers = &ready;
             vkCmdPipelineBarrier2(cmd, &dep);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              sparseResolve.h ? sparseResolve.h : denoisePass.h);
+                              sunlitResolve.h && daylight ? sunlitResolve.h
+                              : sparseResolve.h           ? sparseResolve.h
+                                                          : denoisePass.h);
             vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 7) / 8, 1);
         }
         // Unfiltered readback expects the same final layout as raster.

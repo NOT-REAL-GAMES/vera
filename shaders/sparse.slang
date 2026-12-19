@@ -90,11 +90,12 @@ bool carriesLamp(uint2 list,uint slot,uint2 prior) {
 #else
 float3 nightTint() { return 1; }
 #endif
-// Night takes the faint moon's visibility from the shadow map. Daylight, and
-// voxel worlds (which have no shadow map), trace the sun at every ray site.
+// Night takes the faint moon's visibility from the shadow map. Daylight with
+// point lights uses the modules built with VERA_NIGHT_MOON_RAY, and voxel
+// worlds (which have no shadow map) trace the sun at every ray site.
 bool tracesSun() {
 #if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY && !VERA_VOXELS_ONLY
-    return daylit();
+    return false;
 #else
     return true;
 #endif
