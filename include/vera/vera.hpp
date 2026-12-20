@@ -19,6 +19,12 @@ class Renderer {
         if (!handle)
             throw std::runtime_error(vera_error());
     }
+    // Load a different scene cache on the same device, without recreating the Vulkan
+    // device, swapchain or presentation surface. Waits for in-flight frames first.
+    void setScene(const char *cache, const char *camera = nullptr) {
+        if (!vera_set_scene(get(), cache, camera))
+            throw std::runtime_error(vera_error());
+    }
     VeraSceneStatus sceneStatus() const {
         VeraSceneStatus result{};
         if (!vera_scene_status(get(), &result))

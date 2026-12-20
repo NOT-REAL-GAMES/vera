@@ -169,6 +169,11 @@ typedef struct VeraActorInfo {
     uint32_t joint_count, target_count, clip_count;
 } VeraActorInfo;
 VERA_API Vera *vera_create_scene(const VeraConfig *, const char *scene_cache, const char *camera);
+// Load a different scene cache into an existing Vera on the same Vulkan device, without
+// recreating the device, swapchain or presentation surface. Waits for in-flight frames to
+// finish first, so the old scene's acceleration structures can be released safely. The
+// scene cache must be a resident pack or a v3 cache; pass a null camera to keep the old one.
+VERA_API int vera_set_scene(Vera *, const char *scene_cache, const char *camera);
 VERA_API int vera_scene_status(Vera *, VeraSceneStatus *);
 VERA_API int vera_camera(Vera *, uint32_t index, VeraCamera *);
 VERA_API int vera_select_camera(Vera *, const char *name);
