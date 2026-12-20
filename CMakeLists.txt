@@ -386,6 +386,12 @@ if(BUILD_TESTING)
   add_dependencies(vera-quality-test vera_route)
   add_test(NAME adaptive-quality COMMAND vera-quality-test "${CMAKE_BINARY_DIR}/route.vera")
   set_tests_properties(adaptive-quality PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(scene-reload-test tests/scene_reload.cpp)
+  target_link_libraries(scene-reload-test PRIVATE vera)
+  add_dependencies(scene-reload-test vera_route)
+  add_test(NAME scene-reload COMMAND scene-reload-test "${CMAKE_BINARY_DIR}/route.vera"
+           "${CMAKE_BINARY_DIR}/restir-room.vera")
+  set_tests_properties(scene-reload PROPERTIES FIXTURES_REQUIRED restir_scene SKIP_RETURN_CODE 77)
 endif()
 install(PROGRAMS tools/assets.py DESTINATION bin RENAME vera-pack)
 install(FILES tools/assets.py tools/asset_graph.py tools/asset_import.py tools/asset_pack.py

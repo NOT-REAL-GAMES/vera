@@ -74,6 +74,45 @@ struct Vera {
     Handle<VkSemaphore, vkDestroySemaphore> timeline;
     uint64_t serial{};
     uint32_t rtQuality[4] = {VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM, VERA_RT_MEDIUM};
+    std::string scenePath_; // owns cfg.scene, so a reloaded cache path outlives the scene
+    uint32_t baseFlags{};   // flags as configured, before per-scene adjustments
+    // Destroy the current scene (grid/world/stage) and load `scene` on the same device.
+    // `dest` is the optional converted-cache output directory for streamed scenes.
+    // Keeps ctx, the slots and the timeline: used by vera_create_scene and vera_set_scene.
+    void loadScene(const char *scene, const char *dest, const char *camera) {
+        grid.reset();
+#ifdef VERA_HAS_WORLD
+        world.reset();
+        stageScene.reset();
+        // Tickets up to serial died with the old scene, so their build inputs are
+        // already gone. Counting from serial keeps collect() from replaying them
+        // against the fresh world's slots.
+        releasedThrough = serial;
+#endif
+        scenePath_.assign(scene ? scene : "");
+        // An empty path means "no scene": cfg.scene must be null, not a pointer to "".
+        cfg.scene = scenePath_.empty() ? nullptr : scenePath_.c_str();
+        const bool streamed = cfg.scene && stage::isStage(cfg.scene);
+        // A reload sees the flags a fresh create with the same config would; the
+        // streamed RESIDENT clear must not leak into a later pack scene.
+        cfg.flags = baseFlags;
+        if (streamed)
+            cfg.flags &= ~VERA_RESIDENT;
+        if (!cfg.scene) {
+            grid = std::make_unique<Grid>(ctx);
+            grid->init(cfg.flags & VERA_CHECK_IDS, cfg.flags & VERA_ENABLE_OBJECTS);
+            calibration.init(ctx, cfg);
+        } else {
+#ifdef VERA_HAS_WORLD
+            if (streamed)
+                stageScene = std::make_unique<Stage>(ctx, cfg, input, out, dest, camera);
+            else
+                world = std::make_unique<World>(ctx, cfg, input, out);
+#else
+            throw std::runtime_error("scene support unavailable");
+#endif
+        }
+    }
     void init(const VeraConfig &config, const char *cache, const char *camera) {
         cfg = config;
         bool streamed = cfg.scene && stage::isStage(cfg.scene);
@@ -142,18 +181,8 @@ struct Vera {
         VK(vkCreateSemaphore(ctx.device, &si, nullptr, timeline.put(ctx.device)));
         for (auto &slot : slots)
             slot.init(ctx, input, out, cfg.flags & VERA_CHECK_IDS, cfg.temporal, wantsCoherentRT(ctx, cfg));
-        if (!cfg.scene) {
-            grid = std::make_unique<Grid>(ctx);
-            grid->init(cfg.flags & VERA_CHECK_IDS, cfg.flags & VERA_ENABLE_OBJECTS);
-            calibration.init(ctx, cfg);
-        } else {
-#ifdef VERA_HAS_WORLD
-            if (streamed) stageScene = std::make_unique<Stage>(ctx,cfg,input,out,cache,camera);
-            else world = std::make_unique<World>(ctx, cfg, input, out);
-#else
-            throw std::runtime_error("scene support unavailable");
-#endif
-        }
+        baseFlags = cfg.flags;
+        loadScene(cfg.scene, cache, camera);
     }
     VkResult sync(uint64_t v) const {
         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &timeline.h, &v};
@@ -362,6 +391,15 @@ Vera *vera_create_scene(const VeraConfig *config,const char*cache,const char*cam
     return v.release();
 }
 CATCH(nullptr)
+int vera_set_scene(Vera *v, const char *cache, const char *camera) try {
+    require(v && cache && *cache, "scene reload requires a scene cache path");
+    require(stage::isStage(cache) || (!camera || !*camera), "camera requires a USD or VERAAS03 scene");
+    // Wait for every in-flight frame so no GPU work still references the old scene
+    // before its acceleration structures and buffers are destroyed and rebuilt.
+    v->sync(v->serial);
+    v->loadScene(cache, nullptr, camera);
+    return 1;
+} CATCH(0)
 int vera_scene_status(Vera *v,VeraSceneStatus *status) try {
     require(v && v->stageScene && status,"expected a v3 scene and status");
     *status=v->stageScene->status();
