@@ -80,6 +80,47 @@ struct Vera {
     // `dest` is the optional converted-cache output directory for streamed scenes.
     // Keeps ctx, the slots and the timeline: used by vera_create_scene and vera_set_scene.
     void loadScene(const char *scene, const char *dest, const char *camera) {
+        // Build the replacement before tearing the current scene down: a rejected
+        // pack (corrupt file, truncated cache, bad sky) then leaves the old scene
+        // intact instead of a renderer with nothing loaded. The two scenes briefly
+        // coexist, which doubles scene memory until the commit below.
+        const std::string previous = scenePath_;
+        const uint32_t previousFlags = cfg.flags;
+        scenePath_.assign(scene ? scene : "");
+        // An empty path means "no scene": cfg.scene must be null, not a pointer to "".
+        cfg.scene = scenePath_.empty() ? nullptr : scenePath_.c_str();
+        // A reload sees the flags a fresh create with the same config would; the
+        // streamed RESIDENT clear must not leak into a later pack scene.
+        cfg.flags = baseFlags;
+        const bool streamed = cfg.scene && stage::isStage(cfg.scene);
+        if (streamed)
+            cfg.flags &= ~VERA_RESIDENT;
+        std::unique_ptr<Grid> freshGrid;
+#ifdef VERA_HAS_WORLD
+        std::unique_ptr<World> freshWorld;
+        std::unique_ptr<Stage> freshStage;
+#endif
+        try {
+            if (!cfg.scene) {
+                freshGrid = std::make_unique<Grid>(ctx);
+                freshGrid->init(cfg.flags & VERA_CHECK_IDS, cfg.flags & VERA_ENABLE_OBJECTS);
+            } else {
+#ifdef VERA_HAS_WORLD
+                if (streamed)
+                    freshStage = std::make_unique<Stage>(ctx, cfg, input, out, dest, camera);
+                else
+                    freshWorld = std::make_unique<World>(ctx, cfg, input, out);
+#else
+                throw std::runtime_error("scene support unavailable");
+#endif
+            }
+        } catch (...) {
+            scenePath_ = previous;
+            cfg.scene = scenePath_.empty() ? nullptr : scenePath_.c_str();
+            cfg.flags = previousFlags;
+            throw;
+        }
+        // Commit: the old scene and its in-flight tickets die with the swap.
         grid.reset();
 #ifdef VERA_HAS_WORLD
         world.reset();
@@ -89,29 +130,13 @@ struct Vera {
         // against the fresh world's slots.
         releasedThrough = serial;
 #endif
-        scenePath_.assign(scene ? scene : "");
-        // An empty path means "no scene": cfg.scene must be null, not a pointer to "".
-        cfg.scene = scenePath_.empty() ? nullptr : scenePath_.c_str();
-        const bool streamed = cfg.scene && stage::isStage(cfg.scene);
-        // A reload sees the flags a fresh create with the same config would; the
-        // streamed RESIDENT clear must not leak into a later pack scene.
-        cfg.flags = baseFlags;
-        if (streamed)
-            cfg.flags &= ~VERA_RESIDENT;
-        if (!cfg.scene) {
-            grid = std::make_unique<Grid>(ctx);
-            grid->init(cfg.flags & VERA_CHECK_IDS, cfg.flags & VERA_ENABLE_OBJECTS);
-            calibration.init(ctx, cfg);
-        } else {
+        grid = std::move(freshGrid);
 #ifdef VERA_HAS_WORLD
-            if (streamed)
-                stageScene = std::make_unique<Stage>(ctx, cfg, input, out, dest, camera);
-            else
-                world = std::make_unique<World>(ctx, cfg, input, out);
-#else
-            throw std::runtime_error("scene support unavailable");
+        world = std::move(freshWorld);
+        stageScene = std::move(freshStage);
 #endif
-        }
+        if (grid)
+            calibration.init(ctx, cfg);
     }
     void init(const VeraConfig &config, const char *cache, const char *camera) {
         cfg = config;
