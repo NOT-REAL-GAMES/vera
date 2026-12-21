@@ -12,7 +12,7 @@ def scalar_or_tuple(v):
     return list(v)
 
 
-def materialx_surfaces(path):
+def materialx_surfaces(path, preview=False):
     import MaterialX as mx
     doc = mx.createDocument()
     mx.readFromXmlFile(doc,str(path))
@@ -40,6 +40,11 @@ def materialx_surfaces(path):
     for sh in doc.getNodes():
         if sh.getCategory()!='open_pbr_surface':
             continue
+        if preview:
+            color = sh.getInput('base_color')
+            value = color.getValue() if color else None
+            yield Appearance(material(color=list(value) if value is not None else (.8, .8, .8)))
+            continue
         try:
             args = {i.getName():resolve(i,set()) for i in sh.getInputs()}
             yield openpbr(args)
@@ -47,7 +52,7 @@ def materialx_surfaces(path):
             raise ValueError(f'{path}: material {sh.getNamePath()}: {exc}') from exc
 
 
-def usd_tiles(path, seconds):
+def usd_tiles(path, seconds, preview=False):
     from pxr import Usd, UsdGeom, UsdShade, Ar
     stage = Usd.Stage.Open(str(path))
     check(stage is not None, f'Failed to compose {path}')
@@ -107,6 +112,12 @@ def usd_tiles(path, seconds):
             if not sh:
                 sh = binding.ComputeSurfaceSource()[0]
             check(sh,f'No surface shader in {name}')
+            if preview:
+                # Read authored constants without loading texture graphs.
+                color = sh.GetInput('base_color') or sh.GetInput('diffuseColor')
+                value = color.Get(t) if color else None
+                mats[name] = Appearance(material(color=list(value) if value is not None else (.8, .8, .8)))
+                return mats[name]
             node = shader_node(sh,set())
             if node.op=='UsdPreviewSurface':
                 names = {'diffuseColor':'base_color','metallic':'base_metalness','roughness':'specular_roughness',
@@ -184,12 +195,12 @@ def usd_tiles(path, seconds):
                             None if uv is None else uv[used])
 
 
-def surface_tiles(path, seconds):
+def surface_tiles(path, seconds, preview=False):
     if path.suffix.lower()=='.mtlx':
         # Standalone materials on numbered, 2 m reference panels.
-        for i,mat in enumerate(materialx_surfaces(path)):
+        for i,mat in enumerate(materialx_surfaces(path, preview)):
             x = i*2.25
             points = [[x-1,1,0],[x+1,1,0],[x+1,3,0],[x-1,3,0]]
             yield make_tile(points,[0,1,2,0,2,3],mat,np.eye(4),uv=[[0,1],[1,1],[1,0],[0,0]])
     else:
-        yield from usd_tiles(path,seconds)
+        yield from usd_tiles(path,seconds,preview)

@@ -589,6 +589,14 @@ void decode(auto &in, const Block &b, Scene &s) {
 }
 } // namespace
 
+void appendScene(const std::shared_ptr<Scene> &dst, const Scene &src) {
+    require(dst && dst.get() != &src, "Invalid scene append");
+    // Graph instructions address whole 1 KiB blocks even after relocation.
+    dst->texels.resize((dst->texels.size() + 255) & ~size_t(255));
+    Batch out{dst, {}};
+    append(out, src, {{}, counts(src), 0});
+}
+
 std::uint64_t Actor::bytes() const {
     std::uint64_t n = vertices.size() * sizeof(Vertex) + indices.size() * 4 +
                       materials.size() * sizeof(Material) + texels.size() * 4;
@@ -671,7 +679,7 @@ struct Stream::Impl {
     std::shared_ptr<Batch> active, retired;
     Stats status{};
     bool stopping{}, paused{}, pending{};
-    Size generation{}, revision{};
+    Size generation{}, revision{}, pageBudget = UINT64_MAX;
     Point eye{}, prediction{};
     std::thread worker;
 
@@ -822,13 +830,13 @@ void run() {
             continue;
         }
         const Point camera = eye, ahead = prediction;
-        const auto ticket = generation;
+        const auto ticket = generation, limit = pageBudget;
         auto prev = active;
         pending = false;
         status.busy = true;
         lock.unlock();
         try {
-            refresh(camera, ahead, ticket, *prev);
+            refresh(camera, ahead, ticket, *prev, limit);
         } catch (const std::exception &) {
             std::lock_guard guard(mutex);
             ++status.errors;
@@ -840,7 +848,7 @@ void run() {
         status.busy = false;
     }
 }
-void refresh(Point origin, Point ahead, Size ticket, const Batch &prev) {
+void refresh(Point origin, Point ahead, Size ticket, const Batch &prev, Size limit) {
     std::vector<std::pair<float, U>> order;
     std::vector<U> requested(tiles.size()), lod(tiles.size());
     for (U i = 0; i < tiles.size(); ++i) {
@@ -853,7 +861,7 @@ void refresh(Point origin, Point ahead, Size ticket, const Batch &prev) {
     std::sort(order.begin(), order.end());
     const Size fixed = base->bytes() + actorBytes;
     const Size old = prev.scene == base->scene ? 0 : prev.bytes();
-    Size size = fixed, temp = 0;
+    Size size = fixed, temp = 0, loaded = 0;
     for (auto [d, i] : order) {
         for (U j = requested[i]; j > 0; --j) {
             const auto &t = tiles[i];
@@ -864,6 +872,19 @@ void refresh(Point origin, Point ahead, Size ticket, const Batch &prev) {
             auto overlap = std::max(old, next);
             if (next <= budget.max_buffer_bytes && fixed + overlap + next + scratch <= budget.ram &&
                 fixed + next + overlap <= budget.vram) {
+                const auto oldLevel = prev.slices[i].lod;
+                if (oldLevel != j && loaded && loaded + t.level[j].raw > limit) {
+                    // Carry an existing page across the next frame when it
+                    // fits the budget reserved for this tile. Otherwise its
+                    // permanently available coarse version stays visible.
+                    if (oldLevel && t.level[oldLevel].raw <= t.level[j].raw) {
+                        lod[i] = oldLevel;
+                        size = size - t.level[0].raw + t.level[oldLevel].raw;
+                    }
+                    break;
+                }
+                if (oldLevel != j)
+                    loaded += t.level[j].raw;
                 lod[i] = j;
                 size = next;
                 temp = scratch;
@@ -953,9 +974,13 @@ Stats Stream::stats() const {
     return result;
 }
 void Stream::update(float x, float y, float z, float vx, float vy, float vz) {
+    updateBudgeted(x, y, z, UINT64_MAX, vx, vy, vz);
+}
+void Stream::updateBudgeted(float x, float y, float z, Size bytes, float vx, float vy, float vz) {
     if (impl->budget.resident)
         return;
     std::lock_guard lock(impl->mutex);
+    impl->pageBudget = bytes;
     Point pos{x, y, z};
     if (distance(pos, impl->eye) > impl->budget.far_distance)
         ++impl->generation;

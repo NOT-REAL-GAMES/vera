@@ -27,6 +27,9 @@ struct VisibilityVarying {
 [shader("vertex")]
 VisibilityVarying vsVisibility(Vertex a, uint primitiveBase : SV_VulkanInstanceID) {
     VisibilityVarying o;
+#if VERA_MIXED
+    a.position -= scene.meshOrigin.xyz;
+#endif
     o.clip = mul(camera.viewProjection,float4(a.position,1));
     o.uv = a.uv;
 #ifdef VERA_TILE_COVERAGE
@@ -162,6 +165,9 @@ Varying reconstructVoxelSurface(float4 coord, out float3 n, out float3 t, out fl
             bitangent = cross(n, t);
         }
     }
+#if VERA_MIXED
+    o.material |= terrainMaterialBit;
+#endif
     o.normal = n;
     return o;
 }
@@ -232,6 +238,11 @@ Varying reconstructSurface(uint primitive, float4 coord, out float3 n, out float
     float3 a = asfloat(vertices.Load3(offset.x));
     float3 b = asfloat(vertices.Load3(offset.y));
     float3 c = asfloat(vertices.Load3(offset.z));
+#if VERA_MIXED
+    a -= scene.meshOrigin.xyz;
+    b -= scene.meshOrigin.xyz;
+    c -= scene.meshOrigin.xyz;
+#endif
     float2 ndc = coord.xy*(2.0/float2(camera.controls.zw))-1.0;
     float areaPerPixel;
     float3 bary = weights(a,b,c,ndc,areaPerPixel);

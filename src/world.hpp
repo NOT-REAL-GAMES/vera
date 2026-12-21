@@ -1,12 +1,14 @@
 #pragma once
 #include "core.hpp"
 namespace vera {
+class LiveAssets;
 class World {
     struct Impl;
     std::unique_ptr<Impl> impl;
 
   public:
     World(Context &, const VeraConfig &, VkExtent2D input, VkExtent2D out);
+    LiveAssets &live();
     ~World();
     void releaseBuildInputs(uint32_t slot) noexcept;
     VeraFullRateGI fullRateGI() const;

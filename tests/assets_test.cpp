@@ -31,6 +31,20 @@ int main(int argc, char **argv) try {
     check(stream.districts() == 1 && stream.camera(0).eye[2] == stream.camera(50).eye[2],
           "Default camera must wrap");
     auto detail = stream.snapshot();
+    Stream gradual(argv[1]);
+    auto last = gradual.stats();
+    for (unsigned i = 0; i < a.resident_pages; ++i) {
+        gradual.updateBudgeted(0, 2, 6, 1);
+        auto now = settle(gradual);
+        check(now.pages_read == last.pages_read + 1, "Overloaded frame must advance by one page");
+        last = now;
+    }
+    check(!last.fallback_pages && gradual.snapshot()->indices == detail->indices,
+          "Budgeted stream did not converge");
+    gradual.updateBudgeted(0, 0, 5000, 1);
+    settle(gradual);
+    check(gradual.snapshot() == gradual.coarse(), "Budgeted stream did not evict");
+
     Budgets pinned;
     pinned.resident = true;
     Stream fixed(argv[1], pinned);

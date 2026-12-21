@@ -1,4 +1,13 @@
 #include "world.hpp"
+#include "live_assets.hpp"
+#include "csLiveTracePlain.hpp"
+#include "csLiveTraceActors.hpp"
+#include "csLiveTraceLights.hpp"
+#include "csLiveTraceActorsLights.hpp"
+#include "csLiveResolvePlain.hpp"
+#include "csLiveResolveActors.hpp"
+#include "csLiveResolveLights.hpp"
+#include "csLiveResolveActorsLights.hpp"
 #include "voxel_world.hpp"
 #include "csVoxelPrepass.hpp"
 #include "fsVoxelPrimary.hpp"
@@ -12,6 +21,18 @@
 #include "csLightsVoxelsHDR.hpp"
 #include "csSparseLightsTraceVoxels.hpp"
 #include "csSparseLightsResolveVoxels.hpp"
+#include "vsMixedVisibility.hpp"
+#include "fsMixed.hpp"
+#include "fsMixedRT.hpp"
+#include "fsMixedLights.hpp"
+#include "csMixed.hpp"
+#include "csMixedHDR.hpp"
+#include "csMixedLights.hpp"
+#include "csMixedLightsHDR.hpp"
+#include "csMixedTrace.hpp"
+#include "csMixedTraceLights.hpp"
+#include "csMixedResolve.hpp"
+#include "csMixedResolveLights.hpp"
 #include <iostream>
 #include "sparse_sampling.hpp"
 #include "pose.hpp"
@@ -161,6 +182,7 @@
 #include "csSparseNightResolveActors.hpp"
 #include "cullCS.hpp"
 #include <vera/assets.hpp>
+#include <atomic>
 #include <glm/glm.hpp>
 #include <glm/ext.hpp>
 #include <algorithm>
@@ -268,7 +290,15 @@ struct CutoutCache {
     }
 };
 
-struct Batch {
+struct Batch : LivePayload {
+    struct Charge {
+        std::shared_ptr<std::atomic<uint64_t>> account;
+        uint64_t bytes{};
+        ~Charge() {
+            if (account)
+                account->fetch_sub(bytes);
+        }
+    } liveCharge;
     std::shared_ptr<const assets::Scene> scene;
     AtlasClusters atlasData;
     Buffer vb, ib, materials, glassIB;
@@ -712,6 +742,10 @@ struct World::Impl {
     std::unique_ptr<VoxelWorldGPU> voxelWorld;
     Image voxelSurface, voxelPrepass;
     Pipeline voxelPrimaryPipe, voxelPrepassPipe;
+    Pipeline mixedOpaque, mixedTrace, mixedResolve;
+    VkDescriptorSet spareVoxelSets[VERA_IN_FLIGHT]{};
+    std::weak_ptr<Batch> previousMesh;
+    bool previousAlone = false;
     Buffer voxelDummyVB, voxelDummyIB, voxelDummyTexels, voxelDummyLightPages;
     bool voxelDummyReady = false;
     bool voxelPrepassEnabled = true;
@@ -860,6 +894,12 @@ struct World::Impl {
     bool hasActors() const { return actorSet && !actorSet->list.empty(); }
     using Ptr = std::shared_ptr<Batch>;
     Ptr coarse, active, slots[VERA_IN_FLIGHT];
+    Ptr liveBatch;
+    bool liveAlone = false;
+    bool rawSparse() const {
+        return (config.flags & VERA_LIVE_ASSETS) && (config.flags & VERA_SPARSE_RT);
+    }
+    bool computeLighting() const { return coarse->compactHits || rawSparse(); }
     std::future<Ptr> loading;
     std::future<void> retirement;
     std::unique_ptr<Buffer> spare;
@@ -867,7 +907,7 @@ struct World::Impl {
     uint64_t failedRevision = ~uint64_t{};
     void retire(Ptr &old) {
         if (old && old != coarse && old != active && old.use_count() == 1) {
-            if (!spare)
+            if (!spare && !old->liveCharge.account)
                 spare = std::move(old->texture);
             retirement =
                 std::async(std::launch::async, [batch = std::move(old)]() mutable { batch.reset(); });
@@ -883,6 +923,9 @@ struct World::Impl {
     float lastTime = 0;
     vec4 current{1};
     bool rt, discardPending = false;
+    std::shared_ptr<std::atomic<uint64_t>> liveBytes = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t baseBytes = 0;
+    LiveAssets live; // Join all builders before releasing scene resources.
     Impl(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
         : ctx(c), config(cfg), input(in), sampling(in, cfg.flags),
           rt(cfg.flags & VERA_ENABLE_RT) {
@@ -931,7 +974,7 @@ struct World::Impl {
                 "ray filtering is incompatible with cluster ID diagnostics");
 #endif
         if (cfg.flags & VERA_SPARSE_RT)
-            require(coarse->compactHits, "sparse RT requires a scene compatible with compact ray hits");
+            require(computeLighting(), "sparse RT requires a scene compatible with compact ray hits");
         // Report the lighting mode before the filter that depends on it.
         // Scenes without compact ray hits shade point lights in the fragment
         // path: one lamp per pixel with a shadow ray, no resampling variants.
@@ -942,7 +985,7 @@ struct World::Impl {
                     "coat, fuzz, thin film, subsurface or material graphs that fits the VRAM budget");
         if (cfg.flags & VERA_DENOISE_RT)
             require(coarse->compactHits, "ray denoising needs the coherent full-rate RT path");
-        if (coarse->compactHits && cfg.temporal) {
+        if (computeLighting() && cfg.temporal) {
             if (guideBytes)
                 require(sceneBytes() <= budget.vram, "ray guide exceeds the scene budget");
             rayGuide.init(c, guideExtent, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
@@ -1062,7 +1105,7 @@ struct World::Impl {
         return std::make_shared<Batch>(
             ctx, std::move(s), rt, config.flags & VERA_NO_CULL, config.flags & VERA_COMPACT,
             config.flags & VERA_DEFERRED, std::move(storage), limit,
-            rt && budget.resident && (config.flags & VERA_DEFERRED) &&
+            rt && budget.resident && !(config.flags & VERA_LIVE_ASSETS) && (config.flags & VERA_DEFERRED) &&
                     ((config.flags & VERA_DAYLIGHT) || hasActors())
                 ? &texArray
                 : nullptr,
@@ -1116,7 +1159,7 @@ struct World::Impl {
                 {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
         if (texArray)
             bindings.push_back({16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
-        if (coarse->compactHits) {
+        if (computeLighting()) {
             if (coverageBuffers)
                 bindings.push_back({26, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT});
             // The compute pipeline uses this same set after visibility.
@@ -1137,7 +1180,7 @@ struct World::Impl {
         }
         if (lightGrid)
             bindings.push_back({20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-                                coarse->compactHits ? VK_SHADER_STAGE_COMPUTE_BIT
+                                computeLighting() ? VK_SHADER_STAGE_COMPUTE_BIT
                                                     : VK_SHADER_STAGE_FRAGMENT_BIT});
         if (directHistory)
             for (auto i : {21u, 22u})
@@ -1189,7 +1232,7 @@ struct World::Impl {
         VkPipelineLayoutCreateInfo li{
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ds.h, 1, &range};
         VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, layout.put(ctx.device)));
-        if (coarse->compactHits) {
+        if (computeLighting()) {
             range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, computeLayout.put(ctx.device)));
         }
@@ -1210,7 +1253,7 @@ struct World::Impl {
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VERA_IN_FLIGHT * (rayGuide.view.h ? 2u : 1u)}};
         VkDescriptorPoolCreateInfo pi{
             VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, VERA_IN_FLIGHT,
-            coarse->compactHits ? 6u : rt ? 5u : 4u,       sizes};
+            computeLighting() ? 6u : rt ? 5u : 4u,       sizes};
         VK(vkCreateDescriptorPool(ctx.device, &pi, nullptr, pool.put(ctx.device)));
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1,
                                        &ds.h};
@@ -1221,6 +1264,17 @@ struct World::Impl {
         if (config.flags & VERA_SPARSE_RT) {
             const bool night = bool(lightGrid);
             using Blob = std::span<const uint32_t>;
+            if (rawSparse()) {
+                const auto trace = hasActors()
+                    ? (night ? Blob(spv::csLiveTraceActorsLights) : Blob(spv::csLiveTraceActors))
+                    : (night ? Blob(spv::csLiveTraceLights) : Blob(spv::csLiveTracePlain));
+                const auto resolve = hasActors()
+                    ? (night ? Blob(spv::csLiveResolveActorsLights) : Blob(spv::csLiveResolveActors))
+                    : (night ? Blob(spv::csLiveResolveLights) : Blob(spv::csLiveResolvePlain));
+                createCompute(coherentPass, trace);
+                createCompute(sparseResolve, resolve);
+                return;
+            }
             if (hasActors()) {
                 Blob trace = night ? Blob(spv::csSparseNightTraceActors) : Blob(spv::csSparseTraceActors);
                 createCompute(coherentPass, trace);
@@ -1390,14 +1444,14 @@ struct World::Impl {
             else if (rt)
                 opaqueFragment = spv::fsDeferredRT;
             // Without compact hits the fragment shaders carry the point lights.
-            const bool lit = lightGrid && !coarse->compactHits;
+            const bool lit = lightGrid && !computeLighting();
             if (lit)
                 opaqueFragment = hasActors() ? Blob(spv::fsDeferredRTActorsLit)
                                  : texArray  ? Blob(spv::fsArrayAdaptiveLit)
                                              : Blob(spv::fsDeferredRTLit);
             graphics(ctx, opaque, layout, targetFormat, {spv::vsFull, "vsFull"},
                      {opaqueFragment, "fsDeferred"}, false, nullptr, false, true);
-            if (coarse->compactHits)
+            if (computeLighting())
                 setupCoherent();
             else if (rt && (config.flags & VERA_DAYLIGHT)) {
                 std::span<const uint32_t> dayFragment = spv::fsDayRT;
@@ -1465,7 +1519,7 @@ struct World::Impl {
                 glassFragment = spv::fsGlassActors;
         } else if (rt)
             glassFragment = spv::fsGlassRT;
-        if (lightGrid && !coarse->compactHits)
+        if (lightGrid && !computeLighting())
             glassFragment = hasActors() ? Blob(spv::fsGlassRTActorsLit) : Blob(spv::fsGlassRTLit);
         graphics(ctx, glass, layout, targetFormat, {spv::vsMain, "vsMain"}, {glassFragment, "fsGlass"}, false,
                  &vi);
@@ -1784,7 +1838,7 @@ struct World::Impl {
     }
     void drawActors(VkCommandBuffer cmd, Pipeline &p, const Camera &cam, bool visibility,
                     bool glass) {
-        if (!hasActors())
+        if (!hasActors() || liveAlone)
             return;
         Buffer &indexBuffer = glass ? actorGlassIB : actorIndices;
         if (!indexBuffer.buffer)
@@ -1924,7 +1978,82 @@ struct World::Impl {
         }
         vkUpdateDescriptorSets(ctx.device, n, w, 0, nullptr);
     }
+    void updateLive(VeraFrame view, double gpu, vec3 eye) {
+        if (!(config.flags & VERA_LIVE_ASSETS))
+            return;
+        std::copy_n(&eye.x, 3, view.eye);
+        live.update(view, gpu);
+        liveBatch = std::static_pointer_cast<Batch>(live.payload());
+        liveAlone = live.alone();
+    }
+
+    Ptr buildLive(const std::vector<LiveMesh> &meshes, bool alone, uint64_t ticket) {
+        require(config.flags & VERA_LIVE_ASSETS, "Enable VERA_LIVE_ASSETS when creating this world");
+        auto scene = std::make_shared<assets::Scene>();
+        auto base = !alone && stream ? stream->snapshot() : nullptr;
+        uint64_t vertices = 0, indices = 0, materials = 0, texels = 0;
+        auto count = [&](const assets::Scene &s) {
+            vertices += s.vertices.size();
+            indices += s.indices.size();
+            materials += s.materials.size();
+            texels = ((texels + 255) & ~uint64_t(255)) + s.texels.size();
+        };
+        if (base) count(*base);
+        for (auto &mesh : meshes) count(*mesh.scene);
+        const uint64_t bytes = vertices * sizeof(assets::Vertex) + indices * 4 +
+                               materials * sizeof(assets::Material) + texels * 4;
+        require(bytes <= budget.ram && bytes + baseBytes + liveBytes->load() <= budget.vram,
+                "Live mesh exceeds the available scene budget");
+        scene->vertices.reserve(vertices);
+        scene->indices.reserve(indices);
+        scene->materials.reserve(materials);
+        scene->texels.reserve(texels);
+        if (base)
+            assets::appendScene(scene, *base);
+        for (auto &mesh : meshes) {
+            const size_t v0 = scene->vertices.size(), i0 = scene->indices.size();
+            assets::appendScene(scene, *mesh.scene);
+            const glm::mat3 linear(mesh.transform);
+            const float det = glm::determinant(linear);
+            const auto normals = std::abs(det) > 1e-20f ? glm::transpose(glm::inverse(linear)) : linear;
+            for (size_t i = v0; i < scene->vertices.size(); ++i) {
+                auto &v = scene->vertices[i];
+                vec3 pos = mesh.transform * vec4(glm::make_vec3(v.position), 1);
+                vec3 normal = normals * glm::make_vec3(v.normal);
+                normal = glm::dot(normal, normal) > 0 ? glm::normalize(normal) : vec3(0, 1, 0);
+                std::copy_n(&pos.x, 3, v.position);
+                std::copy_n(&normal.x, 3, v.normal);
+            }
+            if (det < 0)
+                for (size_t i = i0; i < scene->indices.size(); i += 3)
+                    std::swap(scene->indices[i + 1], scene->indices[i + 2]);
+        }
+        // Keep a valid empty TLAS binding when the last standalone placement
+        // is deleted. This degenerate primitive has no coverage or ray hits.
+        if (scene->indices.empty() && !voxelWorld && rt && !actorRays) {
+            scene->vertices.resize(3, {{}, {0, 1, 0}, {}, 0});
+            scene->materials.emplace_back();
+            scene->indices = {0, 1, 2};
+        }
+        scene->revision = (uint64_t(1) << 63) | ticket;
+        auto result = std::make_shared<Batch>(
+            ctx, scene, rt, true, false, true, nullptr, std::max<uint64_t>(4, texels * 4),
+            nullptr, budget.vram, false, false, input, false);
+        auto &charge = result->liveCharge;
+        charge.account = liveBytes;
+        charge.bytes = result->bytes() + (result->rays ? result->rays->allocatedBytes() : 0);
+        const auto total = liveBytes->fetch_add(charge.bytes) + charge.bytes;
+        require(total + baseBytes <= budget.vram, "Live mesh and ray structures exceed the scene budget");
+        return result;
+    }
+
     void updateResident(uint32_t slot) {
+        if (liveBatch) {
+            slots[slot] = active = liveBatch;
+            return;
+        }
+        if (active && active->liveCharge.account)
+            active = coarse;
         retire(slots[slot]);
         if (retirement.valid() && retirement.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
             retirement.get();
@@ -2054,7 +2183,7 @@ struct World::Impl {
         vkCmdEndRendering(cmd);
     }
     void shadeCoherent(VkCommandBuffer cmd, uint32_t slot, const Camera &cam, Image &color,
-                       VkQueryPool traceQueries) {
+                       VkQueryPool traceQueries, bool mixed = false) {
         if (reservoirs || directHistory || (sparseResolve.h && guideReady)) {
             // Same queue, alternating histories. Order both write→read and read→write
             // across submissions, even after skipped frames or an invalidation.
@@ -2078,7 +2207,8 @@ struct World::Impl {
         }
         color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          directHistory && !reuseDirect ? freshPass.h
+                          mixed                         ? mixedTrace.h
+                          : directHistory && !reuseDirect ? freshPass.h
                           : sunlitTrace.h && daylight   ? sunlitTrace.h
                                                         : coherentPass.h);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
@@ -2119,7 +2249,8 @@ struct World::Impl {
             dep.pMemoryBarriers = &ready;
             vkCmdPipelineBarrier2(cmd, &dep);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              sunlitResolve.h && daylight ? sunlitResolve.h
+                              mixed && mixedResolve.h     ? mixedResolve.h
+                              : sunlitResolve.h && daylight ? sunlitResolve.h
                               : sparseResolve.h           ? sparseResolve.h
                                                           : denoisePass.h);
             vkCmdDispatch(cmd, (input.width + 7) / 8, (input.height + 7) / 8, 1);
@@ -2296,6 +2427,29 @@ struct World::Impl {
         VK(vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &ci, nullptr,
                                      voxelPrimaryPipe.put(ctx.device)));
     }
+    void setupMixedPipelines(VkFormat targetFormat) {
+        using Blob = std::span<const uint32_t>;
+        VkVertexInputBindingDescription binding{0, sizeof(assets::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                                                     {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
+                                                     {3, 0, VK_FORMAT_R32_UINT, 32}};
+        VkPipelineVertexInputStateCreateInfo vi{
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &binding, 3, attrs};
+        graphics(ctx, visibilityPipe, layout, VK_FORMAT_R32_UINT, {spv::vsMixedVisibility, "vsVisibility"},
+                 {spv::fsVisibility, "fsVisibility"}, false, &vi);
+        const auto frag = voxelLit ? Blob(spv::fsMixedLights) : rt ? Blob(spv::fsMixedRT) : Blob(spv::fsMixed);
+        graphics(ctx, mixedOpaque, layout, targetFormat, {spv::vsFull, "vsFull"}, {frag, "fsDeferred"}, false,
+                 nullptr, false, true);
+        if (sparseResolve.h) {
+            createCompute(mixedTrace, voxelLit ? Blob(spv::csMixedTraceLights) : Blob(spv::csMixedTrace));
+            createCompute(mixedResolve, voxelLit ? Blob(spv::csMixedResolveLights) : Blob(spv::csMixedResolve));
+        } else if (coherentPass.h) {
+            Blob full = config.temporal ? Blob(spv::csMixedHDR) : Blob(spv::csMixed);
+            if (voxelLit)
+                full = config.temporal ? Blob(spv::csMixedLightsHDR) : Blob(spv::csMixedLights);
+            createCompute(mixedTrace, full);
+        }
+    }
     void initVoxels(VkExtent2D out, VkExtent2D guideExtent) {
         const uint64_t seed = parseVoxelSeed(config.scene);
         auto data = generateProceduralVoxelWorld(seed);
@@ -2384,7 +2538,11 @@ struct World::Impl {
             {46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
             {47, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
             {48, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
+            {49, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allStages},
         };
+        if (rt)
+            bindings.push_back({3, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1,
+                                VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT});
         if (wantCoherent) {
             bindings.push_back({17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
             bindings.push_back({28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT});
@@ -2411,20 +2569,26 @@ struct World::Impl {
             pr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             VK(vkCreatePipelineLayout(ctx.device, &li, nullptr, computeLayout.put(ctx.device)));
         }
-        VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 * VERA_IN_FLIGHT},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 * VERA_IN_FLIGHT},
+        // Keep terrain-only sets free of mesh references. A TLAS descriptor cannot
+        // be cleared on devices without nullDescriptor support.
+        constexpr uint32_t setCount = 2 * VERA_IN_FLIGHT;
+        std::vector<VkDescriptorPoolSize> sizes = {
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 * setCount},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * setCount},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * setCount},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 * setCount},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 * setCount},
         };
+        if (rt)
+            sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, setCount});
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
-                                      VERA_IN_FLIGHT, uint32_t(std::size(sizes)), sizes};
+                                      setCount, uint32_t(sizes.size()), sizes.data()};
         VK(vkCreateDescriptorPool(ctx.device, &pi, nullptr, pool.put(ctx.device)));
         VkDescriptorSetLayout layouts[VERA_IN_FLIGHT] = {ds, ds, ds};
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool,
                                        VERA_IN_FLIGHT, layouts};
         VK(vkAllocateDescriptorSets(ctx.device, &ai, sets));
+        VK(vkAllocateDescriptorSets(ctx.device, &ai, spareVoxelSets));
 
         // Write all static voxel descriptors for each in-flight slot
         for (uint32_t s = 0; s < VERA_IN_FLIGHT; ++s) {
@@ -2496,9 +2660,13 @@ struct World::Impl {
                 wi(46, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii46),
                 wb(47, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi47),
                 wb(48, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi48),
+                wb(49, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi0),
             };
             if (wantCoherent)
                 writes.push_back(wi(28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii28));
+            vkUpdateDescriptorSets(ctx.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+            for (auto &w : writes)
+                w.dstSet = spareVoxelSets[s];
             vkUpdateDescriptorSets(ctx.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
         }
 
@@ -2527,6 +2695,8 @@ struct World::Impl {
                     createCompute(denoisePass, spv::denoiseCS);
             }
         }
+        if (config.flags & VERA_LIVE_ASSETS)
+            setupMixedPipelines(targetFormat);
         if (voxelLit)
             setLights({});
     }
@@ -2540,6 +2710,54 @@ struct World::Impl {
         eye = baseTarget + glm::dvec3(rel.x * ca - rel.z * sa, rel.y + std::sin(double(seconds) * 0.25) * 2.5,
                                       rel.x * sa + rel.z * ca);
         target = baseTarget;
+    }
+    // Called only for a free frame slot. Switch to the terrain-only descriptors
+    // before retiring the last mesh so future submissions never retain its TLAS.
+    void bindVoxelMesh(VkCommandBuffer cmd, uint32_t slot, const Ptr &mesh) {
+        if (slots[slot] == mesh)
+            return;
+        if (bool(mesh) != bool(slots[slot]))
+            std::swap(sets[slot], spareVoxelSets[slot]);
+        if (!mesh) {
+            slots[slot].reset();
+            return;
+        }
+        VkDescriptorBufferInfo buffers[] = {
+            {mesh->materials.buffer, 0, VK_WHOLE_SIZE},
+            {mesh->vb.buffer, 0, VK_WHOLE_SIZE},
+            {mesh->ib.buffer, 0, VK_WHOLE_SIZE},
+            {mesh->texture->buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[5]{};
+        constexpr uint32_t bindings[] = {0, 1, 2, 4};
+        uint32_t count = 0;
+        for (auto binding : bindings) {
+            auto &w = writes[count];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = sets[slot];
+            w.dstBinding = binding;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.descriptorCount = 1;
+            w.pBufferInfo = &buffers[count++];
+        }
+        VkAccelerationStructureKHR tlas{};
+        VkWriteDescriptorSetAccelerationStructureKHR as{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas};
+        if (rt) {
+            if (mesh->pending) {
+                mesh->rays->record(cmd, false);
+                mesh->pending = false;
+            }
+            tlas = mesh->rays->tlas();
+            auto &w = writes[count++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = sets[slot];
+            w.dstBinding = 3;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            w.descriptorCount = 1;
+            w.pNext = &as;
+        }
+        vkUpdateDescriptorSets(ctx.device, count, writes, 0, nullptr);
+        slots[slot] = mesh;
     }
     void renderVoxels(VkCommandBuffer cmd, VkQueryPool queries, uint32_t slot, Image &color, Image &depth,
                       Image &output, const VeraFrame &f, VeraMetrics &metrics, double gpu, double traceMs,
@@ -2576,7 +2794,17 @@ struct World::Impl {
         }
         const glm::dvec3 dir64 = glm::normalize(target64 - pos64);
         require(std::isfinite(dir64.x + dir64.y + dir64.z), "invalid camera");
-        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || lightsChanged ||
+        updateLive(f, gpu, vec3(pos64));
+        const bool mixed = liveBatch && !liveBatch->scene->indices.empty();
+        const bool alone = liveAlone;
+        const bool changed = previousMesh.lock() != liveBatch;
+        const bool switched = alone != previousAlone;
+        bindVoxelMesh(cmd, slot, mixed ? liveBatch : nullptr);
+        previousMesh = liveBatch;
+        previousAlone = alone;
+        // A pose edit invalidates image history, but leaves frame-budget
+        // estimates and the terrain streaming window intact.
+        const bool cut = !frame || f.camera_cut || voxelGeneratorDirty || lightsChanged || switched ||
                          glm::distance(pos64, lastPos64) > 25.0;
         voxelGeneratorDirty = false;
         lightsChanged = false;
@@ -2613,6 +2841,8 @@ struct World::Impl {
                        coherent && denoisePass.h ? 2.f
                        : filter                  ? 1.f
                                                  : 0.f)};
+        if (mixed)
+            u.probe = vec4(vec3(pos64), alone ? 0.f : 1.f);
         const glm::vec2 jitterSize{float(input.width), float(input.height)};
         const glm::vec2 curJitter = jittered ? Reconstruct::jitter(frame) / jitterSize : glm::vec2(0);
         const glm::vec2 prevJitter =
@@ -2624,7 +2854,7 @@ struct World::Impl {
             const auto priorPhase = priorGrid.offset(frame - 1);
             u.indirect.y = float(grid.step.width);
             u.indirect.z = float(grid.step.height);
-            u.reuse = {uint32_t(!cut && !motion), rayGuide.extent.height / (voxelLit ? 6 : 2),
+            u.reuse = {uint32_t(!cut && !changed && !motion), rayGuide.extent.height / (voxelLit ? 6 : 2),
                        priorGrid.step.width, priorGrid.step.height};
             u.sparseExtents = {grid.extent.width, grid.extent.height, priorGrid.extent.width,
                                priorGrid.extent.height};
@@ -2635,7 +2865,8 @@ struct World::Impl {
         }
         std::memcpy(globals[slot].mapped, &u, sizeof(u));
         const float pixelAngle = 2.0f * std::tan(glm::radians(fovDeg * 0.5f)) / float(input.height);
-        voxelWorld->updateStreaming(ctx, cmd, slot, pos64, cut);
+        if (!alone)
+            voxelWorld->updateStreaming(ctx, cmd, slot, pos64, cut);
         voxelWorld->uploadPaletteIfDirty(cmd, slot);
         const uint32_t lodFadeFlags = voxelLodFadeEnabled ? (1u | (config.temporal ? 2u : 0u)) : 0u;
         if (voxelLit) {
@@ -2668,7 +2899,7 @@ struct World::Impl {
 
         stamp(1);
         // 1/4-res conservative depth (beam) prepass
-        if (voxelPrepassEnabled) {
+        if (voxelPrepassEnabled && !alone) {
             voxelPrepass.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, voxelPrepassPipe);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout, 0, 1, &sets[slot], 0,
@@ -2708,19 +2939,37 @@ struct World::Impl {
         ri.pColorAttachments = ca;
         ri.pDepthAttachment = &da;
         vkCmdBeginRendering(cmd, &ri);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPrimaryPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
-        vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
-        viewport(cmd, input);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        if (!alone) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelPrimaryPipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
+            vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+            viewport(cmd, input);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
         vkCmdEndRendering(cmd);
+        if (mixed) {
+            // Preserve the terrain hit. Only a nearer, covered triangle can
+            // replace it, and its primitive ID addresses the same IB as RT.
+            visibility.barrier(cmd, colorAttachment, colorAttachment);
+            depth.barrier(cmd, depthAttachment, depthAttachment);
+            loadPass(cmd, visibility, depth);
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &liveBatch->vb.buffer.h, &offset);
+            vkCmdBindIndexBuffer(cmd, liveBatch->ib.buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, visibilityPipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0, nullptr);
+            vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
+            viewport(cmd, input);
+            vkCmdDrawIndexed(cmd, uint32_t(liveBatch->scene->indices.size()), 1, 0, 0, 0);
+            vkCmdEndRendering(cmd);
+        }
         visibility.barrier(cmd, colorAttachment, sample);
         voxelSurface.barrier(cmd, colorAttachment, sample);
         stamp(3);
 
         if (coherent) {
             shadeCoherent(cmd, slot, cam, color,
-                          sparseResolve.h && f.budget_ms > 0 ? queries : VK_NULL_HANDLE);
+                          sparseResolve.h && f.budget_ms > 0 ? queries : VK_NULL_HANDLE, mixed);
         } else {
             depth.barrier(cmd, depthAttachment, depthAttachment);
             color.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, colorAttachment);
@@ -2742,7 +2991,7 @@ struct World::Impl {
             dri.pColorAttachments = &a;
             dri.pDepthAttachment = &z;
             vkCmdBeginRendering(cmd, &dri);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mixed ? mixedOpaque.h : opaque.h);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[slot], 0,
                                     nullptr);
             vkCmdPushConstants(cmd, layout, stages, 0, sizeof(cam), &cam);
@@ -2758,18 +3007,26 @@ struct World::Impl {
             depth.barrier(cmd, depthAttachment, sample);
             output.barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             filter->record(cmd, slot, color.view, depth.view, output.view, prevVPInCur, vp, frame,
-                           config.temporal - 1, cut || lastMask != f.effects, config.jitter, motion,
+                           config.temporal - 1, cut || changed || lastMask != f.effects, config.jitter, motion,
                            coherent && (denoisePass.h || sparseResolve.h));
         }
         stamp(6);
 
-        metrics.revision = 1;
+        metrics.revision = mixed ? liveBatch->scene->revision : 1;
         metrics.missing_pages = 0;
         metrics.vram_bytes = voxelWorld->vramBytes +
                              uint64_t(input.width) * input.height * (4 + 16) +
                              uint64_t(voxelPrepass.extent.width) * voxelPrepass.extent.height * 4 + guideBytes +
                              gridBytes();
         metrics.ray_bytes = 0;
+        for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i) {
+            const auto &mesh = slots[i];
+            if (!mesh || std::find(slots, slots + i, mesh) != slots + i)
+                continue;
+            metrics.vram_bytes += mesh->bytes();
+            if (mesh->rays)
+                metrics.ray_bytes += mesh->rays->allocatedBytes();
+        }
         lastTime = f.seconds;
         lastPos64 = pos64;
         lastPos = vec3(pos64);
@@ -2803,6 +3060,7 @@ struct World::Impl {
         bool cut = !frame || f.camera_cut || glm::distance(pos, lastPos) > 25.f;
         auto velocity = (!cut && f.seconds > lastTime) ? (pos - lastPos) / (f.seconds - lastTime) : vec3(0);
         stream->update(pos.x, pos.y, pos.z, velocity.x, velocity.y, velocity.z);
+        updateLive(f, gpu, pos);
         updateResident(slot);
         bool changed = revision != active->scene->revision || lightsChanged;
         lightsChanged = false;
@@ -2863,7 +3121,7 @@ struct World::Impl {
             projection * glm::lookAtRH(pos, target, std::abs(dir.y) > .999 ? vec3(0, 0, 1) : vec3(0, 1, 0));
         const auto priorGrid = sampling.active();
         if (sparseResolve.h)
-            sampling.update(f.budget_ms, gpu, traceMs, cut || changed);
+            sampling.update(f.budget_ms, gpu, traceMs, cut || (changed && !liveBatch));
         Camera cam{filter && config.jitter ? Reconstruct::jitteredProjection(vp, input, frame) : vp,
                    vec4(pos, f.seconds),
                    {packControls(f.effects), frame, input.width, input.height},
@@ -2969,6 +3227,7 @@ struct World::Impl {
         }
         updateActorPose(slot, f.seconds);
         updateSet(slot, depth, color);
+        atlas->bind(slot, sets[slot]);
         deformActors(cmd, slot);
         if (hasActors())
             ++actorFrame;
@@ -2976,7 +3235,11 @@ struct World::Impl {
             const auto staticInstances = active->rays
                                              ? active->rays->instances()
                                              : std::span<const VkAccelerationStructureInstanceKHR>{};
-            actorRays->record(cmd, slot, actorOutput[actorCurrent].buffer, staticInstances, actorVisible);
+            std::vector<uint8_t> hidden;
+            if (liveAlone)
+                hidden.resize(actorVisible.size());
+            actorRays->record(cmd, slot, actorOutput[actorCurrent].buffer, staticInstances,
+                              liveAlone ? hidden : actorVisible);
         }
         stamp(1);
         atlas->record(cmd, slot, sets[slot], active->vb.buffer, active->ib.buffer, *active->scene, pos, dir,
@@ -3123,7 +3386,20 @@ struct World::Impl {
     }
 };
 World::World(Context &c, const VeraConfig &cfg, VkExtent2D in, VkExtent2D out)
-    : impl(std::make_unique<Impl>(c, cfg, in, out)) {}
+    : impl(std::make_unique<Impl>(c, cfg, in, out)) {
+    if (impl->coarse)
+        impl->baseBytes = impl->sceneBytes() + impl->actorGpuBytes +
+                          (impl->coarse->rays ? impl->coarse->rays->allocatedBytes() : 0);
+    else if (impl->voxelWorld)
+        impl->baseBytes = impl->voxelWorld->vramBytes + impl->guideBytes +
+                          uint64_t(in.width) * in.height * 20 +
+                          uint64_t(impl->voxelPrepass.extent.width) * impl->voxelPrepass.extent.height * 4;
+    impl->live.init(cfg, c.props.limits.maxStorageBufferRange,
+        [w = impl.get()](const std::vector<LiveMesh> &meshes, bool alone, uint64_t ticket) {
+            return w->buildLive(meshes, alone, ticket);
+        });
+}
+LiveAssets &World::live() { return impl->live; }
 World::~World() = default;
 void World::releaseBuildInputs(uint32_t slot) noexcept {
     auto &batch = impl->slots[slot];

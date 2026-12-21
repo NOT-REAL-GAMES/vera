@@ -6,7 +6,7 @@
 // The grid and its lamps live in world space. Voxel worlds shade relative to
 // the camera, so their grid is anchored near the lamps and shifted per frame.
 float3 lampSpace(float3 p) {
-#if VERA_VOXELS_ONLY
+#if VERA_VOXELS
     return p + voxelUniforms.lightShift;
 #else
     return p;

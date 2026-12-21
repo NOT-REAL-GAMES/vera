@@ -80,6 +80,9 @@ float3 sky(float3 d) {
 
 #if VERA_VOXELS && !defined(VERA_VOXEL_PRIMARY_PASS)
 float3 voxelApplyHorizonHaze(float3 hitPos, float3 lit) {
+#if VERA_MIXED
+    if (!scene.meshOrigin.w) return lit;
+#endif
     float3 toEye = camera.eyeTime.xyz - hitPos;
     float dist = length(toEye);
     if (dist <= 480.0)
@@ -103,6 +106,10 @@ float3 voxelApplyHorizonHaze(float3 hitPos, float3 lit) {
 }
 
 void voxelApplyL4SkirtAlbedo(float3 worldPos, float3 n, uint mat, inout float3 baseColor) {
+#if VERA_MIXED
+    if (!(mat & terrainMaterialBit)) return;
+    mat &= ~terrainMaterialBit;
+#endif
     float skirt = voxelL4SkirtBlend(worldPos);
     if (skirt > 0.0) {
         float3 horColor = voxelHorizonSampleColor(0u, worldPos.xz, n, mat);
@@ -168,7 +175,7 @@ float3 environment(float3 p, float3 d) {
 }
 
 float sunVisibility(float3 p) {
-#if VERA_VOXELS_ONLY
+#if VERA_VOXELS
     return 1.0;
 #elif VERA_SHADOW_MAP
     float4 clip = mul(scene.shadowVP,float4(p,1));
@@ -417,7 +424,13 @@ float3 shadeVoxelRay(float3 origin, float3 direction, Hit hit, out float3 normal
 Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uint seed) {
 #if VERA_VOXELS
     float cone = visibilityOnly ? 0.003 : 0.012;
+#if VERA_MIXED
+    VoxelHit vh = { -1, 0, 0, 0 };
+    if (scene.meshOrigin.w)
+        vh = voxelTrace(p, direction, 0.001, max(0.002, limit), cone, visibilityOnly);
+#else
     VoxelHit vh = voxelTrace(p, direction, 0.001, max(0.002, limit), cone, visibilityOnly);
+#endif
     Hit vhit = { vh.distance, vh.distance >= 0.0 ? packVoxelHitPrimitive(vh.face, vh.material) : 0u, float2(float(vh.lod), 0.0) };
 #if VERA_VOXELS_ONLY
     return vhit;
@@ -429,6 +442,9 @@ Hit traceScene(float3 p, float3 direction, float limit, bool visibilityOnly, uin
 #if !VERA_VOXELS_ONLY
     RayDesc ray;
     ray.Origin = p;
+#if VERA_MIXED
+    ray.Origin += scene.meshOrigin.xyz;
+#endif
     ray.Direction = direction;
     ray.TMin = 0.001;
     ray.TMax = max(0.002,limit);

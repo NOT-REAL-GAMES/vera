@@ -176,6 +176,7 @@ struct Atlas::Impl {
     Image image;
     Handle<VkSampler, vkDestroySampler> sampler;
     Buffer tableBuffers[VERA_IN_FLIGHT];
+    VkDescriptorSet prepared[VERA_IN_FLIGHT]{};
     Table table{};
     std::uint64_t revision{};
     bool ready{};
@@ -207,7 +208,6 @@ struct Atlas::Impl {
 
     void updateDescriptors(std::uint32_t slot, VkDescriptorSet set) {
         auto &dst = tableBuffers[slot];
-        std::memcpy(dst.mapped, table.data(), sizeof(Table));
         VkDescriptorImageInfo texture{sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo uniform{dst.buffer, 0, sizeof(Table)};
         VkWriteDescriptorSet writes[2]{};
@@ -242,6 +242,12 @@ Atlas::Atlas(Context &c, VkPipelineLayout layout) : impl_(std::make_unique<Impl>
 Atlas::~Atlas() = default;
 std::uint32_t Atlas::refreshedPages() const { return impl_->refreshed; }
 
+void Atlas::bind(std::uint32_t slot, VkDescriptorSet set) {
+    require(slot < VERA_IN_FLIGHT, "atlas frame slot out of range");
+    impl_->updateDescriptors(slot, set);
+    impl_->prepared[slot] = set;
+}
+
 void Atlas::record(VkCommandBuffer cmd, std::uint32_t slot, VkDescriptorSet set, VkBuffer vertices,
                    VkBuffer indices, const assets::Scene &scene, glm::vec3 eye, glm::vec3 forward,
                    const AtlasClusters &clusters, bool enabled) {
@@ -265,7 +271,12 @@ void Atlas::record(VkCommandBuffer cmd, std::uint32_t slot, VkDescriptorSet set,
             }
         }
     }
-    state.updateDescriptors(slot, set);
+    // Standalone users can record directly. When a deformation pass has
+    // already bound this set, rewriting descriptors invalidates its commands.
+    if (state.prepared[slot] != set)
+        state.updateDescriptors(slot, set);
+    state.prepared[slot] = VK_NULL_HANDLE;
+    std::memcpy(state.tableBuffers[slot].mapped, state.table.data(), sizeof(Table));
     // A daylight-only scene still needs a valid, initialized sampled image.
     if (!state.refreshed && state.ready)
         return;

@@ -25,6 +25,47 @@ class Renderer {
         if (!vera_set_scene(get(), cache, camera))
             throw std::runtime_error(vera_error());
     }
+    void submitAsset(uint64_t id, uint64_t revision, const char *pack,
+                     const float *matrix = nullptr, bool openAlone = false) {
+        if (!vera_asset_submit(get(), id, revision, pack, matrix, openAlone))
+            throw std::runtime_error(vera_error());
+    }
+    VeraAssetStatus assetStatus(uint64_t id) const {
+        VeraAssetStatus result{};
+        if (!vera_asset_status(get(), id, &result))
+            throw std::runtime_error(vera_error());
+        return result;
+    }
+    void commitAsset(uint64_t id) {
+        if (!vera_asset_commit(get(), id)) throw std::runtime_error(vera_error());
+    }
+    void cancelAsset(uint64_t id) {
+        if (!vera_asset_cancel(get(), id)) throw std::runtime_error(vera_error());
+    }
+    void clearAssets() {
+        if (!vera_asset_clear(get())) throw std::runtime_error(vera_error());
+    }
+    void removeAsset(uint64_t id) {
+        if (!vera_asset_remove(get(), id)) throw std::runtime_error(vera_error());
+    }
+    void transformAsset(uint64_t id, std::span<const float, 16> matrix) {
+        if (!vera_asset_transform(get(), id, matrix.data())) throw std::runtime_error(vera_error());
+    }
+    VeraActorInfo assetActorInfo(uint64_t id, uint32_t part) const {
+        VeraActorInfo info{};
+        if (!vera_asset_actor_info(get(), id, part, &info))
+            throw std::runtime_error(vera_error());
+        return info;
+    }
+    void playAssetActor(uint64_t id, uint32_t part, uint32_t clip, bool loop = false) {
+        if (!vera_asset_actor_play(get(), id, part, clip, loop))
+            throw std::runtime_error(vera_error());
+    }
+    void transformAssetActor(uint64_t id, uint32_t part, std::span<const float, 16> matrix,
+                             bool visible = true) {
+        if (!vera_asset_actor_transform(get(), id, part, matrix.data(), visible))
+            throw std::runtime_error(vera_error());
+    }
     VeraSceneStatus sceneStatus() const {
         VeraSceneStatus result{};
         if (!vera_scene_status(get(), &result))

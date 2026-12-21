@@ -485,7 +485,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         // Connect only a finite diffuse hit to a lamp. Store the resulting
         // incident radiance in the ordinary GI path, before AO or tone mapping.
         if (giHit.distance>=0 && any(diffuse*hitDiffuse>0)) {
-#if VERA_VOXELS_ONLY
+#if VERA_VOXELS
             float3 geometric = hitNormal;
 #elif VERA_ACTORS
             float3 geometric = hitGeometricNormalFor(giHit.primitive);

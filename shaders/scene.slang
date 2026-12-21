@@ -22,6 +22,9 @@
 #ifndef VERA_PROBE
 #define VERA_PROBE 0
 #endif
+#ifndef VERA_MIXED
+#define VERA_MIXED 0
+#endif
 #ifndef VERA_VIRTUAL_SHADOWS
 #define VERA_VIRTUAL_SHADOWS 0
 #endif
@@ -37,7 +40,13 @@ struct Camera {
 #if VERA_SHADOW_MAP || VERA_PROBE
 struct SceneUniforms {
     column_major float4x4 shadowVP;
+#if VERA_MIXED
+    // Mesh buffers and BLAS are in world space. Voxel lighting works relative
+    // to the camera. W is zero when displaying the imported mesh alone.
+    float4 meshOrigin;
+#else
     float4 probe;
+#endif
     column_major float4x4 inverseVP;
     float4 indirect; // x enables sparse gather, yz hold the gather extent or sparse RT stride, w is 0 for display, 1 for HDR, 2 for HDR with a ray guide
 #if VERA_RESTIR_GI || VERA_DI_MODE == 1 || defined(VERA_TRACE_FIELD)

@@ -25,6 +25,21 @@ float3 triple(uint id, uint offset) {
 uint3 actorTextureRegion(uint id) {
     return uint3(asuint(parameter(id, 68)), uint(parameter(id, 69)), uint(parameter(id, 70)));
 }
+#elif VERA_MIXED
+// The terrain palette can change while a mesh is live. Keep the two
+// material spaces separate without rebaking either set of indices.
+[[vk::binding(49,0)]] ByteAddressBuffer terrainMaterials;
+static const uint terrainMaterialBit = 0x40000000u;
+float parameter(uint id, uint offset) {
+    if (id & terrainMaterialBit)
+        return asfloat(terrainMaterials.Load((id & ~terrainMaterialBit) * 288 + offset * 4));
+    return asfloat(materials.Load(id * 288 + offset * 4));
+}
+float3 triple(uint id, uint offset) {
+    if (id & terrainMaterialBit)
+        return asfloat(terrainMaterials.Load3((id & ~terrainMaterialBit) * 288 + offset * 4));
+    return asfloat(materials.Load3(id * 288 + offset * 4));
+}
 #else
 float parameter(uint id, uint offset) { return asfloat(materials.Load(id * 288 + offset * 4)); }
 float3 triple(uint id, uint offset) { return asfloat(materials.Load3(id * 288 + offset * 4)); }
