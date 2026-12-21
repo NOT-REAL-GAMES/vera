@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "live_assets.hpp"
 #include "calibration.hpp"
 #include <limits>
 #ifdef VERA_HAS_WORLD
@@ -160,7 +161,7 @@ struct Vera {
         require(!sparseGrid || (cfg.flags & VERA_SPARSE_RT), "a sparse grid requires sparse RT");
         require((sparseGrid & (sparseGrid - 1u)) == 0, "sparse RT accepts at most one grid");
         if (cfg.flags & VERA_SPARSE_RT) {
-            const auto required = VERA_ENABLE_RT | (streamed?0:VERA_RESIDENT) | VERA_DEFERRED | VERA_DAYLIGHT;
+            const auto required = VERA_ENABLE_RT | (streamed ? 0u : uint32_t(VERA_RESIDENT)) | VERA_DEFERRED | VERA_DAYLIGHT;
             // Point lights imply VERA_DAYLIGHT below, which disables the route lamps.
             if (cfg.flags & VERA_POINT_LIGHTS)
                 cfg.flags |= VERA_DAYLIGHT;
@@ -311,6 +312,10 @@ struct Vera {
 #else
         (void)lastGpu;
 #endif
+#ifdef VERA_HAS_WORLD
+        if (world || stageScene)
+            (world ? world->live() : stageScene->live()).metrics(s.metrics);
+#endif
         dst.barrier(c, cfg.temporal ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         s.captured = f.capture;
@@ -379,6 +384,13 @@ struct Vera {
         return {serial, timeline, dst.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
     }
 };
+static LiveAssets &liveAssets(Vera *v) {
+#ifdef VERA_HAS_WORLD
+    if (v && v->world) return v->world->live();
+    if (v && v->stageScene) return v->stageScene->live();
+#endif
+    throw std::runtime_error("Live assets require a world");
+}
 extern "C" {
 VeraConfig vera_default_config() {
     VeraConfig c{};
@@ -416,6 +428,52 @@ Vera *vera_create_scene(const VeraConfig *config,const char*cache,const char*cam
     return v.release();
 }
 CATCH(nullptr)
+int vera_asset_submit(Vera *v, uint64_t id, uint64_t revision, const char *path, const float *matrix,
+                      uint32_t alone) try {
+    require(alone <= 1, "Invalid import mode");
+    liveAssets(v).submit(id, revision, path, matrix, alone != 0);
+    return 1;
+} CATCH(0)
+int vera_asset_status(Vera *v, uint64_t id, VeraAssetStatus *out) try {
+    require(out, "Missing asset status output");
+    *out = liveAssets(v).status(id);
+    return 1;
+} CATCH(0)
+int vera_asset_commit(Vera *v, uint64_t id) try {
+    liveAssets(v).commit(id);
+    return 1;
+} CATCH(0)
+int vera_asset_cancel(Vera *v, uint64_t id) try {
+    liveAssets(v).cancel(id);
+    return 1;
+} CATCH(0)
+int vera_asset_clear(Vera *v) try {
+    liveAssets(v).clear();
+    return 1;
+} CATCH(0)
+int vera_asset_remove(Vera *v, uint64_t id) try {
+    liveAssets(v).remove(id);
+    return 1;
+} CATCH(0)
+int vera_asset_transform(Vera *v, uint64_t id, const float *m) try {
+    liveAssets(v).transform(id, m);
+    return 1;
+} CATCH(0)
+int vera_asset_actor_info(Vera *v, uint64_t id, uint32_t part, VeraActorInfo *out) try {
+    require(out, "Missing actor information output");
+    *out = liveAssets(v).actorInfo(id, part);
+    return 1;
+} CATCH(0)
+int vera_asset_actor_play(Vera *v, uint64_t id, uint32_t part, uint32_t clip, uint32_t loop) try {
+    require(loop <= 1, "Invalid playback mode");
+    liveAssets(v).play(id, part, clip, loop != 0);
+    return 1;
+} CATCH(0)
+int vera_asset_actor_transform(Vera *v, uint64_t id, uint32_t part, const float *m, uint32_t visible) try {
+    require(visible <= 1, "Invalid visibility");
+    liveAssets(v).pose(id, part, m, visible != 0);
+    return 1;
+} CATCH(0)
 int vera_set_scene(Vera *v, const char *cache, const char *camera) try {
     require(v && cache && *cache, "scene reload requires a scene cache path");
     require(stage::isStage(cache) || (!camera || !*camera), "camera requires a USD or VERAAS03 scene");
@@ -690,6 +748,7 @@ uint32_t vera_get_voxel_palette(Vera *v, VeraVoxelMaterial *out_materials, uint3
 int vera_stream_control(Vera *v, uint32_t paused, uint32_t evict) try {
 #ifdef VERA_HAS_WORLD
     require(v && (v->world || v->stageScene), "scene required");
+    liveAssets(v).control(paused, evict);
     if(v->stageScene)v->stageScene->control(paused,evict);
     else v->world->control(paused, evict);
     return 1;

@@ -112,7 +112,7 @@ inline bool wantsCoherentRT(const Context &ctx, const VeraConfig &config) {
     constexpr uint32_t required = VERA_ENABLE_RT | VERA_RESIDENT | VERA_DEFERRED | VERA_DAYLIGHT;
     return config.scene && (config.flags & (required | VERA_REFERENCE_RT)) == required &&
            (ctx.props.vendorID == 0x10de || isRaphael(ctx.props) ||
-            (config.flags & (VERA_SPARSE_RT | VERA_POINT_LIGHTS)));
+            (config.flags & (VERA_SPARSE_RT | VERA_POINT_LIGHTS | VERA_DENOISE_RT)));
 }
 constexpr auto colorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;

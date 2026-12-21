@@ -177,7 +177,7 @@ def _write_block(out, data, raw):
     return offset, len(block), len(data)
 
 
-def pack(dest, tiles, raw=False, profile=False, workers=1, actors=None):
+def pack(dest, tiles, raw=False, profile=False, workers=1, actors=None, *, repeat_level=False):
     # Reserve directory first and fill it as we write. Memory scales with the
     # largest tile, independent of the number of fine pages.
     dest = Path(dest)
@@ -185,6 +185,8 @@ def pack(dest, tiles, raw=False, profile=False, workers=1, actors=None):
     actors = list(actors) if actors else []
     if len(tiles) > 1000000 or (not tiles and not actors):
         raise ValueError('Expected 1 to 1,000,000 tiles, or actors without tiles')
+    if repeat_level and workers > 1:
+        raise ValueError('Repeated levels require serial pack generation')
     if actors and (profile or workers > 1):
         raise ValueError('Actor packs require serial uncompressed-profile generation')
     header_size = 32 if actors else 16
@@ -205,11 +207,15 @@ def pack(dest, tiles, raw=False, profile=False, workers=1, actors=None):
                 for i,(center, radius, make) in enumerate(tiles):
                     entry = struct.pack('<4f', *center, radius)
                     for level in range(3):
-                        data = make(level).serialize()
-                        if len(data) > (512 << 20):
-                            raise ValueError('Page exceeds 512 MiB. Split source meshes')
-                        compressed = data if raw else zlib.compress(data, 1)
-                        block = data if len(compressed)>=len(data) else compressed
+                        # A draft repeats one complete page. Compress it just
+                        # once, but keep the sequential reader's contiguous
+                        # non-overlapping layout on disk.
+                        if not repeat_level or level == 0:
+                            data = make(level).serialize()
+                            if len(data) > (512 << 20):
+                                raise ValueError('Page exceeds 512 MiB. Split source meshes')
+                            compressed = data if raw else zlib.compress(data, 1)
+                            block = data if len(compressed)>=len(data) else compressed
                         entry += struct.pack('<QII', out.tell(), len(block), len(data))
                         out.write(block)
                     end = out.tell()

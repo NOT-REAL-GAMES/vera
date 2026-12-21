@@ -1526,7 +1526,7 @@ struct VoxelStreamState {
     uint8_t macroCount[VOXEL_LEVELS][MACRO_CELLS]{};
 
     // Per-slot host-visible staging ring
-    Buffer stagingBuf[VERA_IN_FLIGHT];
+    std::unique_ptr<Buffer> stagingBuf[VERA_IN_FLIGHT];
 
     // Counters
     uint64_t slabsCompleted = 0;
@@ -1924,9 +1924,10 @@ void VoxelWorldGPU::init(Context &ctx, VoxelWorldData &&data) {
             }
         }
 
-        for (uint32_t i = 0; i < VERA_IN_FLIGHT; ++i)
-            stream->stagingBuf[i].init(ctx, VoxelStreamState::INITIAL_STAGING_BYTES,
-                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        for (auto &staging : stream->stagingBuf) {
+            staging = std::make_unique<Buffer>();
+            staging->init(ctx, VoxelStreamState::INITIAL_STAGING_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        }
         stream->startWorkers();
     } else {
         uploadDeviceBuffer(ctx, brickBuf, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -2002,8 +2003,9 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
     }
 
     VoxelStreamState::FrameStager stager{};
-    stager.dst = static_cast<uint8_t *>(st.stagingBuf[slot].mapped);
-    stager.capacity = st.stagingBuf[slot].size;
+    auto &staging = st.stagingBuf[slot];
+    stager.dst = static_cast<uint8_t *>(staging->mapped);
+    stager.capacity = staging->size;
 
     if (isTeleport) {
         st.cancelAndDrainWorkers();
@@ -2143,11 +2145,14 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
                            VkDeviceSize(VOXEL_HORIZON_MIP_CELLS) * sizeof(float) + 512u;
         }
 
-        if (neededBytes > st.stagingBuf[slot].size) {
-            VkDeviceSize newCap = std::max(neededBytes, st.stagingBuf[slot].size * 2u);
-            st.stagingBuf[slot].init(ctx, newCap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-            stager.dst = static_cast<uint8_t *>(st.stagingBuf[slot].mapped);
-            stager.capacity = st.stagingBuf[slot].size;
+        if (neededBytes > staging->size) {
+            // This slot is idle. Release the old mapping and allocation only
+            // once its replacement has been created successfully.
+            auto larger = std::make_unique<Buffer>();
+            larger->init(ctx, std::max(neededBytes, staging->size * 2u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            staging = std::move(larger);
+            stager.dst = static_cast<uint8_t *>(staging->mapped);
+            stager.capacity = staging->size;
         }
 
         for (uint32_t lvl = 0; lvl < cpu.uniforms.numLevels; ++lvl) {
@@ -2286,7 +2291,7 @@ bool VoxelWorldGPU::updateStreaming(Context &ctx, VkCommandBuffer cmd, uint32_t 
     depPre.pMemoryBarriers = &pre;
     vkCmdPipelineBarrier2(cmd, &depPre);
 
-    VkBuffer srcBuf = st.stagingBuf[slot].buffer;
+    VkBuffer srcBuf = staging->buffer;
     if (!stager.brickCopies.empty())
         vkCmdCopyBuffer(cmd, srcBuf, brickBuf.buffer, uint32_t(stager.brickCopies.size()), stager.brickCopies.data());
     if (!stager.matCopies.empty())

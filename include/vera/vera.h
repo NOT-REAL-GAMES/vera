@@ -72,7 +72,9 @@ typedef enum VeraFlags {
     /* Optional starting grid for VERA_SPARSE_RT. Choose at most one. */
     VERA_SPARSE_2X4 = 1u << 28, /* the default, kept for existing callers */
     VERA_SPARSE_2X2 = 1u << 29, /* start at the densest grid */
-    VERA_SPARSE_5X4 = 1u << 30  /* start at the fallback grid */
+    VERA_SPARSE_5X4 = 1u << 30, /* start at the fallback grid */
+    // Use general hit records for pack scenes that accept arbitrary live materials.
+    VERA_LIVE_ASSETS = 1u << 31
 } VeraFlags;
 typedef struct VeraPointLight {
     float position[3], radius; /* world units, finite range */
@@ -177,6 +179,34 @@ VERA_API int vera_set_scene(Vera *, const char *scene_cache, const char *camera)
 VERA_API int vera_scene_status(Vera *, VeraSceneStatus *);
 VERA_API int vera_camera(Vera *, uint32_t index, VeraCamera *);
 VERA_API int vera_select_camera(Vera *, const char *name);
+// Live imports. Call on the submission thread between frames. A placement has
+// a stable, nonzero id. Submit increasing revisions of an immutable pack, one
+// at a time. The pack must remain readable for the lifetime of the placement.
+// Matrices are row-major affine, with translation at 3, 7, 11 (null = identity).
+// Status polls without waiting. It reports the latest revision prepared for
+// drawing, including world-space bounds. Only commit enables animation.
+// Cancel restores the placement (or whole scene with open_alone) as it was
+// before the first revision. A failed submission remains cancellable.
+typedef struct VeraAssetStatus {
+    uint64_t revision;
+    uint32_t pending, failed, committed, actor_count;
+    char error[256];
+    float center[3], radius;
+} VeraAssetStatus;
+VERA_API int vera_asset_submit(Vera *, uint64_t id, uint64_t revision, const char *pack,
+                               const float *matrix4x4, uint32_t open_alone);
+VERA_API int vera_asset_status(Vera *, uint64_t id, VeraAssetStatus *);
+VERA_API int vera_asset_commit(Vera *, uint64_t id);
+VERA_API int vera_asset_cancel(Vera *, uint64_t id);
+// Drop all live placements and reveal the original scene.
+VERA_API int vera_asset_clear(Vera *);
+VERA_API int vera_asset_remove(Vera *, uint64_t id);
+VERA_API int vera_asset_transform(Vera *, uint64_t id, const float *matrix4x4);
+// Part numbers are local to the placement. Part transforms are relative to its root.
+VERA_API int vera_asset_actor_info(Vera *, uint64_t id, uint32_t part, VeraActorInfo *);
+VERA_API int vera_asset_actor_play(Vera *, uint64_t id, uint32_t part, uint32_t clip, uint32_t loop);
+VERA_API int vera_asset_actor_transform(Vera *, uint64_t id, uint32_t part, const float *matrix4x4,
+                                        uint32_t visible);
 // Actor controls for packs containing skinned or morphing nodes. Permanent
 // functions return 0 and set vera_error() on invalid indices or arguments.
 VERA_API uint32_t vera_actor_count(Vera *);

@@ -12,7 +12,7 @@ struct Frame {
 struct Draw {
     float4 x,y,z;
     uint4 page;       // vertex base, index base, texture base, width
-    uint4 attr;       // height, stable ID, changed, alpha-tested impostor
+    uint4 attr;       // height, stable ID, changed, flags (1 cutout, 2 live page)
 };
 struct Task { float4 sphere; uint4 part; };
 [[vk::binding(0,0)]] ConstantBuffer<Frame> f;
@@ -95,13 +95,46 @@ float coverage(Draw d,float2 uv){
 }
 static const float cutoutThreshold=.3;
 float2 unpackUV(uint flags){return float2((flags>>1)&32767,flags>>16)/float2(32767,65535);}
+// A live mesh keeps its own material table and repeat UVs. The ordinary
+// streamed page layout and the on-disk cache stay unchanged.
+bool livePage(Draw d){return (d.attr.w&2u)!=0;}
+float2 vertexUV(Draw d,uint vertex){
+    uint at=d.page.x+8*vertex;
+    return livePage(d)?asfloat(uint2(arena[at+6],arena[at+7])):unpackUV(arena[at+7]);
+}
+uint materialIndex(Draw d,uint vertex){
+    if(!livePage(d))return 0;
+    return d.page.z+arena[d.page.z+vertex];
+}
+float4 liveTexel(uint mat,float2 uv){
+    float3 base=unpack(arena[mat]);
+    int2 dim=int2(arena[mat+2],arena[mat+3]);
+    if(any(dim==0))return float4(base,1);
+    uint textureBase=mat+arena[mat+1];
+    float2 xy=frac(uv)*float2(dim)-.5;
+    int2 p=int2(floor(xy));
+    float2 fxy=frac(xy);
+    float4 taps[4];
+    [unroll]for(int i=0;i<4;i++){
+        int2 q=p+int2(i&1,i>>1);
+        q=select(q<0,dim-1,select(q>=dim,int2(0),q));
+        uint rgba=arena[textureBase+q.y*dim.x+q.x];
+        taps[i]=float4(lin(unpack(rgba)),float(rgba>>24)/255.);
+    }
+    return float4(base,1)*lerp(lerp(taps[0],taps[1],fxy.x),lerp(taps[2],taps[3],fxy.x),fxy.y);
+}
+bool visibleTexel(Draw d,uint mat,float2 uv){
+    if((d.attr.w&1u)==0)return true;
+    if(livePage(d))return liveTexel(mat,uv).a>=asfloat(arena[mat+4]);
+    return coverage(d,uv)>=cutoutThreshold;
+}
 float3 xyz(uint at){return asfloat(uint3(arena[at],arena[at+1],arena[at+2]));}
 struct Varying {
     float4 clip:SV_Position;
     float3 n:TEXCOORD0;
     float3 base:TEXCOORD1;
     float2 uv:TEXCOORD2;
-    nointerpolation uint2 info:TEXCOORD3;
+    nointerpolation uint3 info:TEXCOORD3;
 };
 [shader("vertex")]
 Varying stageVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID){
@@ -112,14 +145,14 @@ Varying stageVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID){
     o.n=normal(d,xyz(at+3));
     o.base=unpack(arena[at+6]);
     uint flags=arena[at+7];
-    o.uv=unpackUV(flags);
-    o.info=uint2(id,flags&1);
+    o.uv=vertexUV(d,vertex);
+    o.info=uint3(id,livePage(d)?0u:(flags&1u),materialIndex(d,vertex));
     return o;
 }
 struct ShadowVarying {
     float4 clip:SV_Position;
     float2 uv:TEXCOORD0;
-    nointerpolation uint id:TEXCOORD1;
+    nointerpolation uint2 info:TEXCOORD1;
 };
 [shader("vertex")]
 ShadowVarying stageShadowVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInstanceID){
@@ -127,21 +160,26 @@ ShadowVarying stageShadowVS(uint vertex:SV_VulkanVertexID,uint id:SV_VulkanInsta
     uint at=d.page.x+8*vertex;
     ShadowVarying o;
     o.clip=mul(f.shadow,float4(position(d,xyz(at)),1));
-    o.uv=unpackUV(arena[at+7]);
-    o.id=id;
+    o.uv=vertexUV(d,vertex);
+    o.info=uint2(id,materialIndex(d,vertex));
     return o;
 }
 [shader("fragment")]
 void stageDepth(ShadowVarying i){
-    Draw d=draws[i.id];
-    if(d.attr.w!=0&&coverage(d,i.uv)<cutoutThreshold)discard;
+    if(!visibleTexel(draws[i.info.x],i.info.y,i.uv))discard;
 }
 [shader("fragment")]
 uint4 stageSurface(Varying i):SV_Target0{
     Draw d=draws[i.info.x];
-    if(d.attr.w!=0&&coverage(d,i.uv)<cutoutThreshold)discard;
     float3 albedo=i.base;
-    if(d.page.w!=0 && any(i.uv>0)) albedo=ptex(d,i.uv);
+    if(livePage(d)){
+        float4 tex=liveTexel(i.info.z,i.uv);
+        if(tex.a<asfloat(arena[i.info.z+4]))discard;
+        albedo=tex.rgb;
+    }else{
+        if(!visibleTexel(d,0,i.uv))discard;
+        if(d.page.w!=0 && any(i.uv>0)) albedo=ptex(d,i.uv);
+    }
     return uint4(pack(albedo),pack(normalize(i.n)*.5+.5),i.info.y|((d.attr.z==f.state.w?1u:0u)<<1),d.attr.y);
 }
 float3 world(uint2 pixel,float z){
@@ -198,14 +236,14 @@ float visibility(float3 p,float3 n){
     return lerp(lerp(vis.x,vis.y,w.x),lerp(vis.z,vis.w,w.x),w.y);
 }
 #if STAGE_RT
-// Only impostor cards are built non-opaque, so opaque geometry never reaches this test.
+// Only impostor cards and live pages with masks require candidate testing.
 bool cardHit(uint instance,uint primitive,float2 b){
     Draw d=draws[instance];
     uint first=d.page.y+3*primitive;
     float3 weights=float3(1-b.x-b.y,b);
     float2 uv=0;
-    [unroll]for(uint i=0;i<3;i++)uv+=unpackUV(arena[d.page.x+arena[first+i]*8+7])*weights[i];
-    return coverage(d,uv)>=cutoutThreshold;
+    [unroll]for(uint i=0;i<3;i++)uv+=vertexUV(d,arena[first+i])*weights[i];
+    return visibleTexel(d,materialIndex(d,arena[first]),uv);
 }
 #define STAGE_PROCEED(q) while(q.Proceed()){ \
     if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&& \
@@ -224,11 +262,14 @@ float3 trace(float3 p,float3 dir,float tmax,out float distance){
     float2 b=q.CommittedTriangleBarycentrics();
     float3 weights=float3(1-b.x-b.y,b);
     float3 albedo=0,n=0;
+    float2 uv=0;
     [unroll]for(uint i=0;i<3;i++){
         uint at=d.page.x+arena[first+i]*8;
-        albedo+=unpack(arena[at+6])*weights[i];
+        if(livePage(d))uv+=vertexUV(d,arena[first+i])*weights[i];
+        else albedo+=unpack(arena[at+6])*weights[i];
         n+=xyz(at+3)*weights[i];
     }
+    if(livePage(d))albedo=liveTexel(materialIndex(d,arena[first]),uv).rgb;
     n=normal(d,n);
     return albedo*(.25+f.power.rgb*.31831*abs(dot(n,f.sun.xyz)));
 }
@@ -316,7 +357,7 @@ float4 stageShade(float4 clip:SV_Position):SV_Target0{
         float ao=1;
         float lit=1;
         bool water=((surf.z&1)!=0)!=0;
-        if(f.state.z!=0){
+        if((f.state.z&15u)!=0){
             uint2 loc=px/f.grid.xy;
             Lighting light=field[loc.y*f.options.z+loc.x];
             float confidence=1;

@@ -23,6 +23,9 @@ struct Scene {
     std::uint64_t revision = 0;
 };
 
+// Merge a validated snapshot, relocating vertex, texel and material-program offsets.
+void appendScene(const std::shared_ptr<Scene> &dst, const Scene &src);
+
 struct ActorNode {
     std::int32_t parent = -1, gltf_index = -1;
     float translation[3]{}, rotation[4]{0, 0, 0, 1}, scale[3]{1, 1, 1};
@@ -111,6 +114,10 @@ class Stream {
     std::shared_ptr<const Scene> coarse() const;
     std::shared_ptr<const Actors> actors() const;
     void update(float x, float y, float z, float vx = 0, float vy = 0, float vz = 0);
+    // Refine nearest pages up to this many new decoded bytes per request.
+    // Always permit the first page so an oversized tile can make progress.
+    void updateBudgeted(float x, float y, float z, std::uint64_t bytes,
+                        float vx = 0, float vy = 0, float vz = 0);
     Stats stats() const;
     Camera camera(double seconds) const;
     std::uint32_t districts() const;

@@ -1,7 +1,10 @@
 // Visibility needs only the first accepted blocker. Specialize the query
 // flags and avoid materializing a closest-hit payload, even for cutouts.
 bool occludedGI(float3 origin, float3 dir, float limit) {
-#if VERA_VOXELS_ONLY
+#if !VERA_COMPACT_HITS && !VERA_VOXELS_ONLY
+    // The raw mesh hit path also applies the mesh's alpha coverage.
+    return traceScene(origin,dir,limit,true,0).distance >= 0;
+#elif VERA_VOXELS_ONLY
     return voxelTrace(origin, dir, 0.001, max(0.002, limit), 0.004, true).distance >= 0.0;
 #else
     RayDesc ray = {origin,0.001,dir,max(0.002,limit)};

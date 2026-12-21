@@ -1,4 +1,5 @@
 #include "stage.hpp"
+#include "live_assets.hpp"
 #include "reconstruct.hpp"
 #include "sparse_sampling.hpp"
 #include "stageCull.hpp"
@@ -12,9 +13,14 @@
 #include "reconstructCS.hpp"
 #include <glm/ext.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <bit>
+#include <cfloat>
+#include <cstring>
 #include <map>
 #include <fstream>
+#include <mutex>
 #include <numeric>
+#include <unordered_set>
 
 namespace vera {
 namespace {
@@ -24,6 +30,8 @@ using glm::vec3;
 using glm::vec4;
 using glm::uvec4;
 constexpr uint32_t capacity=100000;
+// Keep the full streamed working set available when adding placements.
+constexpr uint32_t liveCapacity=4096;
 constexpr uint64_t MiB=1ull<<20;
 constexpr auto storage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 constexpr auto indirect=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -49,6 +57,116 @@ struct Uniform {
 struct Draw {vec4 x,y,z;uvec4 page,attr;};
 struct Task {vec4 sphere;uvec4 part;};
 static_assert(sizeof(Draw)==80 && sizeof(Task)==32 && sizeof(Uniform)==1840);
+
+struct StagePayload final : LivePayload {
+    struct Placement {
+        std::shared_ptr<const Page> page;
+        std::array<float, 12> rows;
+        uint32_t key;
+    };
+    std::vector<Placement> placements;
+    uint64_t revision{}, bytes{};
+    bool alone{};
+};
+
+// Keep stage geometry at its native 32-byte stride. Live pages store the
+// original float UVs after the normal. The index buffer is followed by one
+// material offset per vertex, five words per material, then RGBA8 textures.
+// The stage shader uses these same offsets for primary and secondary hits.
+std::shared_ptr<Page> livePage(const assets::Scene& src, uint64_t available) {
+    const auto nv = src.vertices.size(), ni = src.indices.size(), nm = src.materials.size();
+    const uint64_t words = nv * 9 + ni + nm * 5 + src.texels.size();
+    require(nv && ni && ni % 3 == 0 && nm, "invalid live stage geometry");
+    require(words <= available / 4, "live mesh exceeds stage geometry budget");
+    auto page = std::make_shared<Page>();
+    auto& m = page->info;
+    m.vertices = uint32_t(nv);
+    m.indices = uint32_t(ni);
+    page->data.resize(words);
+    auto* data = page->data.data();
+    auto* indices = data + nv * 8;
+    auto* attributes = indices + ni;
+    auto* materials = attributes + nv;
+    auto* textures = materials + nm * 5;
+    vec3 lo(FLT_MAX), hi(-FLT_MAX);
+    for (size_t i = 0; i < nv; ++i) {
+        const auto& v = src.vertices[i];
+        require(v.material < nm, "invalid live stage material");
+        std::memcpy(data + 8*i, &v, 32);
+        attributes[i] = uint32_t(nv + v.material * 5);
+        const auto position = glm::make_vec3(v.position);
+        lo = glm::min(lo, position);
+        hi = glm::max(hi, position);
+    }
+    require(*std::max_element(src.indices.begin(), src.indices.end()) < nv, "invalid live stage index");
+    std::copy(src.indices.begin(), src.indices.end(), indices);
+    for (size_t i = 0; i < nm; ++i) {
+        using M = assets::Material;
+        const auto* v = src.materials[i].values;
+        const auto width = uint32_t(v[M::texture_width]), height = uint32_t(v[M::texture_height]);
+        const auto offset = uint32_t(v[M::texel_offset]);
+        require(offset + uint64_t(width)*height <= src.texels.size(), "invalid live stage texture");
+        auto* record = materials + i * 5;
+        for (int c = 0; c < 3; ++c) {
+            float value = v[M::base_color + c] * v[M::base_weight];
+            record[0] |= uint32_t(std::clamp(value, 0.f, 1.f)*255.f + .5f) << (8*c);
+        }
+        record[1] = uint32_t(textures - record) + offset;
+        record[2] = width;
+        record[3] = height;
+        // Stage supports deterministic cutouts. Treat blended coverage as a
+        // mask so raster, sun shadows and traversal all see the same surface.
+        const float cutoff = v[M::alpha_cutoff] < 0.f ? .5f : v[M::alpha_cutoff];
+        const float threshold = cutoff / std::max(v[M::geometry_opacity], 1.e-6f);
+        record[4] = std::bit_cast<uint32_t>(threshold);
+        m.cutout |= threshold > 1.f || (threshold > 0.f && width && height);
+    }
+    std::copy(src.texels.begin(), src.texels.end(), textures);
+    page->clusters.push_back({vec4((lo+hi)*.5f, glm::length(hi-lo)*.5f), 0, m.indices});
+    return page;
+}
+
+// This cache belongs to the preparation worker. A pose-only edit retains
+// geometry and only changes the per-instance transform and TLAS.
+struct StageBuilder {
+    uint64_t limit;
+    std::mutex guard;
+    std::map<std::weak_ptr<const assets::Scene>, std::weak_ptr<const Page>, std::owner_less<>> pages;
+    explicit StageBuilder(uint64_t bytes) : limit(bytes) {}
+    std::shared_ptr<StagePayload> operator()(const std::vector<LiveMesh>& meshes, bool alone, uint64_t revision) {
+        std::lock_guard lock(guard);
+        require(meshes.size() <= liveCapacity, "too many live stage instances");
+        auto payload = std::make_shared<StagePayload>();
+        payload->alone = alone;
+        payload->revision = revision;
+        std::erase_if(pages, [](const auto& entry) { return entry.first.expired() || entry.second.expired(); });
+        std::unordered_set<const Page*> unique;
+        for (auto& item : meshes) {
+            if (item.scene->indices.empty()) continue;
+            // Zero scale is a valid way to hide a part. Omit it from both
+            // passes because Vulkan requires invertible instance transforms.
+            const auto determinant = glm::determinant(glm::mat3(item.transform));
+            if (determinant == 0.f) continue;
+            require(std::isfinite(determinant), "invalid live stage transform");
+            auto& cached = pages[item.scene];
+            auto page = cached.lock();
+            if (!page) {
+                page = livePage(*item.scene, limit - payload->bytes);
+                cached = page;
+            }
+            if (unique.insert(page.get()).second) {
+                payload->bytes += (page->data.size()*4 + 255) & ~255ull;
+                require(payload->bytes <= limit, "live meshes exceed stage geometry budget");
+            }
+            auto& placement = payload->placements.emplace_back();
+            placement.page = std::move(page);
+            placement.key = uint32_t(item.id ^ (item.id >> 32));
+            const auto rows = glm::transpose(item.transform);
+            std::copy_n(glm::value_ptr(rows), 12, placement.rows.begin());
+        }
+        return payload;
+    }
+};
 
 struct Arena{
     Buffer buffer;
@@ -112,6 +230,7 @@ struct Slot{
     VkDescriptorSet set{};
     std::shared_ptr<AS> tlas;
     uint64_t generation{};
+    std::shared_ptr<const StagePayload> overlay;
     std::vector<std::shared_ptr<PageGPU>> pages;
     std::vector<std::shared_ptr<AS>> retained;
     std::vector<std::weak_ptr<PageGPU>> compact;
@@ -182,7 +301,11 @@ struct Acceleration {
                 auto small=std::make_shared<AS>(ctx,memory,bytes[i],VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
                 VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,nullptr,old->handle,small->handle,VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR};
                 copy(cmd,&ci);
-                page->blas=small;s.retained.push_back(old);
+                // A concurrent remap may drop this page later in the same
+                // frame. Keep both ends of the recorded copy until completion.
+                page->blas=small;
+                s.retained.push_back(std::move(old));
+                s.retained.push_back(std::move(small));
             }
             s.compact.clear();
         }
@@ -237,6 +360,7 @@ struct Stage::Impl {
     Pipeline cull,visibility,trace,shade,shadowPass;
     std::unique_ptr<Reconstruct> kru;
     std::unordered_map<uint32_t,std::weak_ptr<PageGPU>> resident;
+    std::map<std::weak_ptr<const Page>, std::weak_ptr<PageGPU>, std::owner_less<>> liveResident;
     std::unordered_map<uint64_t,std::weak_ptr<Block>> atlases;
     Slot slots[VERA_IN_FLIGHT];
     std::string cameraName;
@@ -244,6 +368,8 @@ struct Stage::Impl {
     uint64_t fixed{};
     mat4 previous{1};
     uint32_t rtQuality[4]={VERA_RT_MEDIUM,VERA_RT_MEDIUM,VERA_RT_MEDIUM,VERA_RT_MEDIUM};
+    uint64_t liveRevision{};
+    LiveAssets live;
     uint32_t packControls(uint32_t effects) const noexcept {
         uint32_t packed = (effects & 15u) | 0x1000u;
         for (uint32_t i = 0; i < 4; ++i) {
@@ -316,14 +442,20 @@ struct Stage::Impl {
         fixed=sky.size;
         for(auto&s:slots){
             s.uniform.init(ctx,sizeof(Uniform),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-            s.draws.init(ctx,capacity*sizeof(Draw),storage);
-            s.tasks.init(ctx,maxClusters*sizeof(Task),storage);
-            s.commands.init(ctx,4+maxClusters*20,storage|indirect|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            s.shadowCommands.init(ctx,capacity*20,indirect);
-            if(rt)s.instances.init(ctx,capacity*sizeof(VkAccelerationStructureInstanceKHR),buildInput);
+            s.draws.init(ctx,(capacity+liveCapacity)*sizeof(Draw),storage);
+            s.tasks.init(ctx,(maxClusters+liveCapacity)*sizeof(Task),storage);
+            s.commands.init(ctx,4+(maxClusters+liveCapacity)*20,storage|indirect|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            s.shadowCommands.init(ctx,(capacity+liveCapacity)*20,indirect);
+            if(rt)s.instances.init(ctx,(capacity+liveCapacity)*sizeof(VkAccelerationStructureInstanceKHR),buildInput);
             fixed+=s.uniform.size+s.draws.size+s.tasks.size+s.commands.size+s.instances.size+s.shadowCommands.size;
         }
         require(fixed+arena.buffer.size+(rt?acceleration->memory.buffer.size+acceleration->scratch.size:0)<=budget,"stage scene budget too small for geometry and acceleration structures");
+        // Cache has 70% of the arena. Allow a distinct live revision per
+        // frame in flight, with at least one free slot on a revision change.
+        auto builder = std::make_shared<StageBuilder>((geometry - geometry*7/10) / VERA_IN_FLIGHT);
+        live.init(cfg, limit, [builder](const auto& meshes, bool alone, uint64_t revision) {
+            return (*builder)(meshes, alone, revision);
+        });
     }
     VeraCamera selected(const Manifest&m)const{
         for(auto&c:m.cameras)if(cameraName==c.name)return c;
@@ -382,26 +514,43 @@ struct Stage::Impl {
         }
         vkUpdateDescriptorSets(ctx.device,n,writes,0,nullptr);
     }
-    void upload(VkCommandBuffer cmd,Slot&s,const Snapshot&data){
+    void upload(VkCommandBuffer cmd,Slot&s,const Snapshot&data,
+                const std::shared_ptr<const StagePayload>& overlay){
         if(rt){
             acceleration->start(cmd,s);
             if(!s.retained.empty())for(auto&slot:slots)slot.generation=0;
         }
-        if(s.generation==data.generation)return;
+        if(s.generation==data.generation && s.overlay==overlay)return;
+        s.generation=0; // A rejected remap cannot publish an unfinished slot.
         s.tlas.reset();
         // Keep old pages alive through the remap. Already submitted slots retain
         // their own shared pages and exact BLAS handles until their ticket completes.
         auto old=std::move(s.pages);
         s.pages.clear();
+        auto prior=std::move(s.overlay);
+        if (prior != overlay) {
+            // Drop this completed slot's outdated live pages before reserving
+            // space for the next version. Other slots keep their exact BLAS.
+            if (prior) {
+                std::unordered_set<const Page*> retained;
+                if (overlay)
+                    for (const auto& item : overlay->placements)
+                        retained.insert(item.page.get());
+                const auto base = old.size() - prior->placements.size();
+                for (size_t i = 0; i < prior->placements.size(); ++i)
+                    if (!retained.contains(prior->placements[i].page.get()))
+                        old[base + i].reset();
+            }
+            std::erase_if(liveResident, [](const auto& entry) { return entry.second.expired(); });
+        }
         s.clusters=s.count=0;
         auto*d=static_cast<Draw*>(s.draws.mapped);
         auto*t=static_cast<Task*>(s.tasks.mapped);
         auto*instances=static_cast<VkAccelerationStructureInstanceKHR*>(s.instances.mapped);
         auto*shadows=static_cast<VkDrawIndexedIndirectCommand*>(s.shadowCommands.mapped);
-        auto add=[&](uint32_t id,const float*matrix,uint32_t stable){
-            auto &p=*data.pages.at(id);
+        auto add=[&](const Page& p, std::weak_ptr<PageGPU>& cached, const float*matrix,uint32_t stable, bool imported){
             auto&m=p.info;
-            auto page=resident[id].lock();
+            auto page=cached.lock();
             if(!page){
                 page=std::make_shared<PageGPU>(arena,p,frame);
                 if(p.texture){
@@ -414,16 +563,16 @@ struct Stage::Impl {
                     }
                 }
                 if(rt)acceleration->bottom(cmd,s,page,m);
-                resident[id]=page;
+                cached=page;
             }
             s.pages.push_back(page);
             auto base=uint32_t(page->geometry.off/4);
             auto first=base+m.vertices*8;
             auto index=s.count++;
-            require(s.count<=capacity&&s.clusters+p.clusters.size()<=maxClusters,"stage working set overflows draw capacity");
+            require(s.count<=capacity+liveCapacity&&s.clusters+p.clusters.size()<=maxClusters+liveCapacity,"stage working set overflows draw capacity");
             Draw draw{glm::make_vec4(matrix),glm::make_vec4(matrix+4),glm::make_vec4(matrix+8),
                      {base,first,page->texture?uint32_t(page->texture->off/4):first+m.indices,m.width},
-                     {m.height,stable,page->firstFrame,m.cutout?1u:0u}};
+                     {m.height,stable,page->firstFrame,uint32_t(m.cutout) | (imported ? 2u : 0u)}};
             d[index]=draw;shadows[index]={m.indices,1,first,0,index};
             vec3 a(draw.x),b(draw.y),c(draw.z);
             // sqrt(||A||_1 ||A||_inf) bounds singular values, including nonuniform scale and shear.
@@ -442,20 +591,27 @@ struct Stage::Impl {
                 x.accelerationStructureReference=page->blas->address;
             }
         };
-        std::vector<bool> refined(data.manifest->cells.size());
-        for(auto&cell:data.detail){
-            refined[cell->cell]=true;
-            uint32_t key=cell->cell*2654435761u;
-            for(auto&item:cell->instances)add(item.mesh,item.transform,++key);
+        if (!overlay || !overlay->alone) {
+            std::vector<bool> refined(data.manifest->cells.size());
+            for(auto&cell:data.detail){
+                refined[cell->cell]=true;
+                uint32_t key=cell->cell*2654435761u;
+                for(auto&item:cell->instances)
+                    add(*data.pages.at(item.mesh),resident[item.mesh],item.transform,++key,false);
+            }
+            constexpr float identity[]={1,0,0,0,0,1,0,0,0,0,1,0};
+            for(uint32_t i=0;i<refined.size();i++){
+                auto id=data.manifest->cells[i].coarse;
+                if(id&&!refined[i])add(*data.pages.at(id),resident[id],identity,i*2654435761u,false);
+            }
         }
-        constexpr float identity[]={1,0,0,0,0,1,0,0,0,0,1,0};
-        for(uint32_t i=0;i<refined.size();i++){
-            auto id=data.manifest->cells[i].coarse;
-            if(id&&!refined[i])add(id,identity,i*2654435761u);
-        }
-        require(s.count,"scene has no resident geometry");
+        if (overlay)
+            for (auto& placement : overlay->placements)
+                add(*placement.page, liveResident[placement.page], placement.rows.data(), placement.key, true);
+        require(s.count || (overlay && overlay->alone), "scene has no resident geometry");
         if(rt)acceleration->top(cmd,s);
         s.generation=data.generation;
+        s.overlay=overlay;
     }
     void record(VkCommandBuffer cmd,VkQueryPool q,uint32_t slot,Image&color,Image&depth,Image&out,
                 const VeraFrame&f,VeraMetrics&metrics,double last,double traceTime,VkImageView motion){
@@ -480,10 +636,18 @@ struct Stage::Impl {
         projection[1][1]*=-1;
         auto vp=projection*glm::lookAtRH(eye,target,up);
         cut|=bool(f.camera_cut);
-        cache->request(eye,dir,input.height/(2*std::tan(lens*.5f)),cut);
+        auto view=f;
+        std::copy_n(glm::value_ptr(eye),3,view.eye);
+        live.update(view, last);
+        auto overlay=std::static_pointer_cast<const StagePayload>(live.payload());
+        const uint64_t revision=overlay ? overlay->revision : 0;
+        const bool changed=liveRevision!=revision;
+        if (!overlay || !overlay->alone)
+            cache->request(eye,dir,input.height/(2*std::tan(lens*.5f)),cut);
         auto&s=slots[slot];
         if(s.submitted)visible=*static_cast<uint32_t*>(s.commands.mapped);
-        upload(cmd,s,*snap);
+        upload(cmd,s,*snap,overlay);
+        liveRevision=revision;
         active=s.count;
         stamp(1);
         Uniform u{};
@@ -561,14 +725,14 @@ struct Stage::Impl {
         if(kru){
             color.barrier(cmd,colorLayout,readOnly);
             out.barrier(cmd,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL);
-            kru->record(cmd,slot,color.view,depth.view,out.view,previous,vp,frame,cfg.temporal-1,cut,cfg.jitter,motion);
+            kru->record(cmd,slot,color.view,depth.view,out.view,previous,vp,frame,cfg.temporal-1,cut||changed,cfg.jitter,motion);
         }else depth.barrier(cmd,readOnly,depthLayout);
         stamp(6);
         for(unsigned i=0;i<4;i++)metrics.rates[i]=(f.effects&(1u<<i))?float(grid.sites())/(input.width*input.height):0;
-        metrics.selected_path=VERA_INDIRECT;metrics.revision=snap->generation;
+        metrics.selected_path=VERA_INDIRECT;metrics.revision=snap->generation+revision;
         metrics.bytes_read=snap->read;metrics.missing_pages=snap->pending;
         metrics.ray_bytes=rt?acceleration->memory.used+acceleration->scratch.size:0;
-        metrics.ram_bytes=snap->ram+fixed;
+        metrics.ram_bytes=snap->ram+fixed+(overlay?overlay->bytes:0);
         metrics.vram_bytes=fixed+arena.used+metrics.ray_bytes;
         previous=vp;cut=false;frame++;s.submitted=true;
     }
@@ -576,6 +740,7 @@ struct Stage::Impl {
 Stage::Stage(Context&c,const VeraConfig&cfg,VkExtent2D in,VkExtent2D out,const char*cache,const char*camera)
     :impl(std::make_unique<Impl>(c,cfg,in,out,cache,camera)){}
 Stage::~Stage()=default;
+LiveAssets& Stage::live(){return impl->live;}
 void Stage::record(VkCommandBuffer c,VkQueryPool q,uint32_t i,Image&color,Image&depth,Image&out,
                    const VeraFrame&f,VeraMetrics&m,double last,double trace,VkImageView motion){
     impl->record(c,q,i,color,depth,out,f,m,last,trace,motion);

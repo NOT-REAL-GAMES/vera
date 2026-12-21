@@ -94,7 +94,7 @@ float3 nightTint() { return 1; }
 // point lights uses the modules built with VERA_NIGHT_MOON_RAY, and voxel
 // worlds (which have no shadow map) trace the sun at every ray site.
 bool tracesSun() {
-#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY && !VERA_VOXELS_ONLY
+#if VERA_POINT_LIGHTS && !VERA_NIGHT_MOON_RAY && !VERA_VOXELS
     return false;
 #else
     return true;
@@ -317,7 +317,7 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         // Optionally test the connection at every Nth hit. The history clamp then loses some light.
         const uint every = VERA_NIGHT_BOUNCE_EVERY;
         if (gi.distance>=0 && any(hitDiffuse>0) && hash32(seed+camera.controls.y*0x68e31da4u)%every==0) {
-#if VERA_VOXELS_ONLY
+#if VERA_VOXELS || !VERA_COMPACT_HITS
             float3 geometric = hitNormal;
 #elif VERA_ACTORS
             float3 geometric = hitGeometricNormalFor(gi.primitive);
@@ -415,6 +415,11 @@ void csFull(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 // Reconstruct direct light from the raster map at the actual receiver.
 // Bilinear weights preserve fine edges when the four nearby rays disagree.
 float rasterSun(float3 p, float3 normal) {
+#if VERA_MIXED
+    // No raster shadow map in the voxel renderer. Coverage below the
+    // support threshold falls back to unoccluded light.
+    return 1;
+#else
     // The sun uses an orthographic projection (w = 1).
     float3 ndc = mul(scene.shadowVP,float4(p,1)).xyz;
     float2 uv = ndc.xy*.5+.5;
@@ -429,6 +434,7 @@ float rasterSun(float3 p, float3 normal) {
     float bias = min(.00065,.00006+.00016*(1-cosine)/max(cosine,.05));
     float4 lit = step(ndc.z-bias,z);
     return lerp(lerp(lit.x,lit.y,f.x),lerp(lit.z,lit.w,f.x),f.y);
+#endif
 }
 
 [shader("compute")]

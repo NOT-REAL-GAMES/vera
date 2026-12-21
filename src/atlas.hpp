@@ -48,6 +48,8 @@ class Atlas final {
     ~Atlas();
     Atlas(const Atlas &) = delete;
     Atlas &operator=(const Atlas &) = delete;
+    // Publish the slot bindings before the actor deformation pass binds the same set.
+    void bind(std::uint32_t slot, VkDescriptorSet set);
     void record(VkCommandBuffer cmd, std::uint32_t slot, VkDescriptorSet set, VkBuffer vertices,
                 VkBuffer indices, const assets::Scene &scene, glm::vec3 eye, glm::vec3 forward,
                 const AtlasClusters &clusters, bool enabled = true);

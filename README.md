@@ -86,6 +86,18 @@ Serialize calls on each renderer. Vera can submit to an exclusively assigned que
 
 The four effect arrays are ordered shadows, reflections, ambient occlusion and diffuse GI. A positive frame budget allows adaptation within configured limits. Zero fixes maximum quality. Higher priority preserves a rate longer. `VERA_AUTO` currently calibrates grid paths only, and only on frames carrying `allow_calibration`. A cache file enables persistent pipeline data and calibration profiles keyed by device, driver, shader version, workload and output size.
 
+### Live asset imports
+
+For an editor, set `VERA_LIVE_ASSETS` at renderer creation. Ordinary packs then use shaders that can read newly introduced materials. Voxel and streamed worlds also support the live API. Keep calls serialized with frame submission. A minimal host can follow [the live asset test](tests/live_assets.cpp).
+
+1. Run `python3 tools/asset_progressive.py model.glb /path/to/new/empty/directory` with the converter dependencies installed. Each published pack is immutable. The converter emits a whole-model preview, an intermediate revision and a final streamable pack. It supports glTF, GLB, OpenUSD, MaterialX and Vera input.
+2. Call `submitAsset(id, revision, pack, matrix, openAlone)` with a nonzero placement ID, increasing revision and optional row-major affine transform. Poll `assetStatus(id)` **before** choosing the frame camera. When the revision is ready the next frame uses the same geometry for visibility and lighting. Keep submitting frames while pending. Retain the old view until the first ready revision of an open-alone request.
+3. After successful conversion and final readiness, call `commitAsset(id)` once. Until then `cancelAsset(id)` restores the previous placement or scene, including after a reported error. The host can transform or remove committed placements and control individual parts through `vera_asset_actor_*`. Keep the committed pack readable for streaming. `clearAssets()` returns to the original world.
+
+Fine detail is requested by camera distance. Each refresh admits up to 8 MiB of new pages, reduced to 1 MiB when GPU time exceeds the requested frame budget. One oversized page may proceed to avoid starvation. The limits govern page reads. GPU acceleration builds, copies and driver allocations can still cause frame spikes. The pack and voxel paths prepare combined geometry on workers, including CPU-sampled live animation. Stage placements reuse pages and ray structures across transform edits.
+
+Run `ctest --test-dir build -R 'live-assets|live-mixed|assets_progressive|assets_stream' --output-on-failure`. With the Khronos validation layer available, set `VERA_TEST_VALIDATE=1` for the live tests. These fixtures are synthetic and need no production dataset.
+
 ## Scope
 
 - [Lighting and materials](docs/lighting.md) cover the 41 OpenPBR inputs, analytic approximations, stochastic local lighting, cached shadow pages, hybrid refraction and inline ray queries. Input sensitivity tests do not establish complete OpenPBR conformance.

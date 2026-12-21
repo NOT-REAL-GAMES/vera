@@ -121,13 +121,13 @@ def make_lod_tile(levels):
     authored = len(levels) > 1
     pages = [levels[-1], levels[len(levels)//2], levels[0]]
 
-    def generate(level):
+    def generate(level, *, proxy=True):
         mesh = Mesh()
         parts = pages[level]
         triangles = sum(len(idx) for _,idx,_ in parts)
         # Conservative permanent proxy for large batches. Tiny meshes cost
         # less to retain exactly than to replace with a box.
-        if level == 0 and triangles > (AUTHORED_COARSE_TRIANGLES if authored else 48):
+        if proxy and level == 0 and triangles > (AUTHORED_COARSE_TRIANGLES if authored else 48):
             mesh.box(*center, *np.maximum(hi-lo, .0001), parts[0][2].to_mesh(mesh, level))
             return mesh
         offset = 0
@@ -477,8 +477,9 @@ def sample(times, data, when, kind, rotation):
 
 
 class Gltf:
-    def __init__(self, path):
+    def __init__(self, path, *, preview=False):
         self.path = path
+        self.preview = preview
         binary = None
         raw = path.read_bytes()
         if raw.startswith(b'glTF'):
@@ -584,12 +585,16 @@ class Gltf:
             thin_film_ior=film.get('iridescenceIor',1.3),
             coat_weight=coat.get('clearcoatFactor',0),coat_roughness=coat.get('clearcoatRoughnessFactor',0))
         result = Appearance(mat)
-        if 'baseColorTexture' in pbr:
+        # A first-pose preview can defer RGB decoding. Preserve cutout silhouettes
+        # for both the primary visibility pass and shadow rays.
+        if 'baseColorTexture' in pbr and (not self.preview or alpha != 'OPAQUE'):
             texinfo = pbr['baseColorTexture']
             tex = self.doc['textures'][texinfo['index']]
             image = self.doc['images'][tex['source']]
             data = local_bytes(image['uri'],self.path.parent) if 'uri' in image else self.view(image['bufferView'])
             result.image = decode_image(data)
+            if self.preview:
+                result.image.thumbnail((128, 128))
             if alpha=='OPAQUE':
                 result.image.putalpha(255)
             result.uv_transform = texinfo.get('extensions',{}).get('KHR_texture_transform',{})
@@ -988,6 +993,10 @@ class Gltf:
             joint_nodes=[node_map[g] for g in joints_gltf], inverse_bind=ibm,
             mesh_node=node_map[node_index], clips=self.clips_for_nodes(needed, node_index),
             gltf_joint_nodes=joints_gltf)
+        # Preview actors are immediately baked at time zero. Computing bounds
+        # over every clip here would delay the first on-screen geometry.
+        if self.preview:
+            return actor
         rest = actor.global_matrices(actor.rest_trs())
         actor.bind_center, actor.bind_radius = actor.bounds_for(rest, actor.default_weights)
         lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
@@ -1045,6 +1054,7 @@ class Gltf:
         return (center, radius, lambda level: mesh)
 
     def scene(self, seconds, bake_pose=False):
+        check(not self.preview or bake_pose, 'A preview must use a static pose')
         doc = self.doc
         nodes = doc.get('nodes',[])
         stand_ins = self.lod_nodes()
@@ -1091,6 +1101,14 @@ class Gltf:
             placed = self.instances(n)
             lower = [nodes[j] for j in self.lods(n,len(nodes),'node')]
             for local in [np.eye(4)] if placed is None else placed:
+                if self.preview:
+                    if lower:
+                        low = lower[-1]
+                        yield make_lod_tile([parts(low, parent @ transform(low) @ local)])
+                    else:
+                        for part in parts(n, world @ local):
+                            yield make_lod_tile([[part]])
+                    continue
                 if lower:
                     # Lower levels are siblings: they share the parent and the placements.
                     yield make_lod_tile([parts(n, world @ local)] +

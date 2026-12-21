@@ -1172,9 +1172,9 @@ struct ActorRays::Impl {
         top.ranges[0].primitiveCount = slot.currentInstances;
         const VkAccelerationStructureBuildRangeInfoKHR *topRange = top.ranges.data();
         cmdBuild(commands, 1, &top.build, &topRange);
-        dependency(commands,
-                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+        // Actors use inline queries. Ray-generation pipelines are unsupported
+        // for actor scenes and are optional on the host device.
+        dependency(commands, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
         slot.sinceRebuild = rebuild ? 0 : slot.sinceRebuild + 1;
         slot.first = false;
