@@ -404,7 +404,9 @@ struct Batch : LivePayload {
 #if VERA_OPT_REMAP
         remap = true;
 #endif
-        if (remap && cache && coherent && simple) {
+        // An actor-only scene has no static geometry. A zero-sized buffer is
+        // invalid in Vulkan and crashes RADV, so fill() supplies a placeholder.
+        if (remap && cache && coherent && simple && !empty) {
             mapping = firstUseMap(s.vertices.size(), indices);
             auto vbBytes = s.vertices.size() * sizeof(assets::Vertex);
             auto ibBytes = indices.size() * sizeof(uint32_t);
