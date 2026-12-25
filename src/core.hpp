@@ -144,7 +144,8 @@ struct Grid {
     Pool pool;
     Layout layout;
     Pipeline pipelines[2];
-    VkShaderEXT objects[3]{};
+    // Vertex, mesh, fragment, and the fragment shader linked to the mesh shader.
+    VkShaderEXT objects[4]{};
     PFN_vkCmdDrawMeshTasksEXT drawMesh{};
     PFN_vkCmdBindShadersEXT bind{};
     PFN_vkCmdSetVertexInputEXT setVertexInput{};

@@ -19,6 +19,8 @@ Both workloads submit one million visible triangles. One uses a single grid and 
 
 The grid gate requires native 3440 × 1440, at least 1,000 measured frames and at least 1,000 FPS of wall-clock throughput for each selected workload and path. The interval percentiles are diagnostics here. The default workload is both. `--path all` compares indexed, mesh, indexed shader object and mesh shader object draws. It includes individual and indirect draws for patches. Repeating reverses the path order on even runs.
 
+The mesh shader object path links its mesh and fragment shaders. RADV on the Raphael iGPU (Mesa 26.0.3) hangs the GPU when an unlinked mesh shader object writes a per-primitive output, and the grid's mesh shader writes the primitive ID that way. Linked objects and pipelines run the same shader correctly. On the RTX 4080 the linked and unlinked pairs timed the same (0.131 ms GPU median for both). `VERA_LINK_MESH_OBJECTS=0` restores the unlinked pair, for comparisons and for retesting a newer driver. Expect a GPU reset if the driver still has the bug.
+
 `--path auto --calibrate` samples alternatives during warmup. The timed phase disables further sampling. The CSV shows the selected path ID and completed calibration samples for each frame. A cache supplied with `--cache` can retain a previous choice. Use a fresh filename to measure a fresh calibration.
 
 ## Native scene qualification

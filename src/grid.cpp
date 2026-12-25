@@ -3,6 +3,7 @@
 #include "gridMS.hpp"
 #include "gridFS.hpp"
 #include "checkFS.hpp"
+#include <cstdlib>
 namespace vera {
 namespace {
 constexpr auto gridStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
@@ -84,13 +85,14 @@ void Grid::init(bool v, bool enableObjects) {
     setColorWriteMask = ctx.fn<PFN_vkCmdSetColorWriteMaskEXT>("vkCmdSetColorWriteMaskEXT");
     auto create = ctx.fn<PFN_vkCreateShadersEXT>("vkCreateShadersEXT");
     bind = ctx.fn<PFN_vkCmdBindShadersEXT>("vkCmdBindShadersEXT");
-    for (int i = 0; i < 3; i++) {
+    auto describe = [&](int i, VkShaderCreateFlagsEXT flags) {
         VkShaderCreateInfoEXT info{VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
+        info.flags = flags;
         info.stage = i == 0   ? VK_SHADER_STAGE_VERTEX_BIT
                      : i == 1 ? VK_SHADER_STAGE_MESH_BIT_EXT
                               : VK_SHADER_STAGE_FRAGMENT_BIT;
         if (i == 1)
-            info.flags = VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
+            info.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
         info.nextStage = i == 2 ? 0 : VK_SHADER_STAGE_FRAGMENT_BIT;
         info.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
         info.codeSize = code[i].bytes.size_bytes();
@@ -100,8 +102,29 @@ void Grid::init(bool v, bool enableObjects) {
         info.pSetLayouts = &ds.h;
         info.pushConstantRangeCount = 1;
         info.pPushConstantRanges = &push;
+        return info;
+    };
+    // RADV on the Raphael iGPU (Mesa 26.0.3) hangs the GPU when an unlinked
+    // mesh shader object writes a per-primitive output. The same shader runs
+    // in a pipeline and as a linked object, so the mesh shader is linked to a
+    // fragment shader of its own. VERA_LINK_MESH_OBJECTS=0 restores the
+    // unlinked pair for comparisons and for retesting newer drivers.
+    const char *link = std::getenv("VERA_LINK_MESH_OBJECTS");
+    const bool linkMesh = !link || std::strcmp(link, "0") != 0;
+    for (int i = 0; i < 3; i++) {
+        if (i == 1 && linkMesh)
+            continue;
+        auto info = describe(i, 0);
         VK(create(ctx.device, 1, &info, nullptr, &objects[i]));
     }
+    if (!linkMesh)
+        return;
+    VkShaderCreateInfoEXT linked[] = {describe(1, VK_SHADER_CREATE_LINK_STAGE_BIT_EXT),
+                                      describe(2, VK_SHADER_CREATE_LINK_STAGE_BIT_EXT)};
+    VkShaderEXT pair[2]{};
+    VK(create(ctx.device, 2, linked, nullptr, pair));
+    objects[1] = pair[0];
+    objects[3] = pair[1];
 }
 Grid::~Grid() {
     for (auto object : objects)
@@ -113,7 +136,7 @@ void Grid::dynamic(VkCommandBuffer cmd, VkExtent2D e, bool mesh) {
     VkShaderStageFlagBits stages[] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_MESH_BIT_EXT,
                                       VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
     VkShaderEXT shaders[] = {mesh ? VK_NULL_HANDLE : objects[0], mesh ? objects[1] : VK_NULL_HANDLE,
-                             objects[2], VK_NULL_HANDLE};
+                             objects[mesh && objects[3] ? 3 : 2], VK_NULL_HANDLE};
     bind(cmd, (ctx.enabled & VERA_CAP_GEOMETRY) ? 4 : 3, stages, shaders);
     viewport(cmd, e, true);
     vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
